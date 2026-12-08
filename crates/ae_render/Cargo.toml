@@ -1,0 +1,9 @@
+[package]
+name = "ae_render"
+description = "a.engine backends: terminal (crossterm) and headless; GPU comes in M1"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ae_core = { path = "../ae_core" }
+crossterm.workspace = true

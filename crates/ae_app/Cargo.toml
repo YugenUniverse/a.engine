@@ -1,0 +1,9 @@
+[package]
+name = "ae_app"
+description = "a.engine app runner: game loop, input state, backend selection"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ae_core = { path = "../ae_core" }
+ae_render = { path = "../ae_render" }

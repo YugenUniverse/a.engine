@@ -1,0 +1,8 @@
+[package]
+name = "ae_core"
+description = "a.engine core: cells, colors, grids, layers, drawing"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bitflags.workspace = true

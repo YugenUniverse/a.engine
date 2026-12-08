@@ -1,0 +1,22 @@
+[package]
+name = "aengine"
+description = "a.engine: an engine for ASCII games and art"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ae_core = { path = "crates/ae_core" }
+ae_render = { path = "crates/ae_render" }
+ae_app = { path = "crates/ae_app" }
+
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+bitflags = "2"
+crossterm = "0.29"

@@ -1,0 +1,38 @@
+//! # a.engine
+//!
+//! An engine for ASCII games and art. Everything is a grid of cells
+//! (glyph + foreground + background); you draw into the grid, and a backend
+//! shows it in a terminal (now) or a GPU window (milestone M1).
+//!
+//! ```no_run
+//! use aengine::prelude::*;
+//!
+//! struct Hello;
+//! impl Game for Hello {
+//!     fn update(&mut self, ctx: &mut Ctx) {
+//!         if ctx.pressed(Key::Escape) { ctx.quit(); }
+//!     }
+//!     fn draw(&mut self, _ctx: &Ctx, s: &mut Grid) {
+//!         s.frame(s.rect(), BoxStyle::Rounded, Rgba::CYAN, Rgba::TRANSPARENT);
+//!         s.print_markup(pt(2, 1), "hello [#f80]ASCII[/] world", Rgba::WHITE, Rgba::TRANSPARENT);
+//!     }
+//! }
+//! aengine::run(Config::default(), Hello).unwrap();
+//! ```
+
+pub use ae_app as app;
+pub use ae_core as core;
+pub use ae_render as render;
+
+pub use ae_app::{BackendKind, Config, Ctx, Game, run, run_with};
+
+/// Everything a typical game needs.
+pub mod prelude {
+    pub use ae_app::{BackendKind, Config, Ctx, Game};
+    pub use ae_core::boxdraw::BoxStyle;
+    pub use ae_core::geom::line;
+    pub use ae_core::{
+        Blend, Cell, CellFlags, Event, Grid, Key, KeyEvent, KeyState, Layers, Mods, MouseButton,
+        MouseEvent, MouseKind, Point, Rect, Rgba, pt, rgb,
+    };
+}
