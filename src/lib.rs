@@ -2,7 +2,7 @@
 //!
 //! An engine for ASCII games and art. Everything is a grid of cells
 //! (glyph + foreground + background); you draw into the grid, and a backend
-//! shows it in a terminal (now) or a GPU window (milestone M1).
+//! shows it in a GPU window or a terminal.
 //!
 //! ```no_run
 //! use aengine::prelude::*;
@@ -22,13 +22,14 @@
 
 pub use ae_app as app;
 pub use ae_core as core;
+pub use ae_font as font;
 pub use ae_render as render;
 
-pub use ae_app::{BackendKind, Config, Ctx, Game, run, run_with};
+pub use ae_app::{BackendKind, Config, Ctx, FontSpec, Game, PostFx, run, run_with};
 
 /// Everything a typical game needs.
 pub mod prelude {
-    pub use ae_app::{BackendKind, Config, Ctx, Game};
+    pub use ae_app::{BackendKind, Config, Ctx, FontSpec, Game, PostFx};
     pub use ae_core::boxdraw::BoxStyle;
     pub use ae_core::geom::line;
     pub use ae_core::{

@@ -1,0 +1,11 @@
+[package]
+name = "ae_font"
+description = "a.engine fonts: TTF, CP437 sheets, built-in 8x8, procedural box/block/braille glyphs, glyph atlas"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ae_core = { path = "../ae_core" }
+fontdue = "0.9"
+font8x8 = "0.3"
+image = { version = "0.25", default-features = false, features = ["png"] }

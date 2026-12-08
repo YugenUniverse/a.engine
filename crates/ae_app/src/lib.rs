@@ -19,17 +19,25 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use ae_core::{Cell, Event, Grid, Key, KeyState, MouseKind, Point};
+pub use ae_font::FontSpec;
 use ae_render::Backend;
+pub use ae_render::PostFx;
+use ae_render::gpu::{GpuBackend, WindowOptions};
 use ae_render::headless::Headless;
 use ae_render::terminal::TermBackend;
 
 /// Which backend to run on.
+///
+/// Overrides, so any game can be switched without code changes:
+/// - `--gpu` / `--term` on the command line, or `AE_BACKEND=gpu|term`;
+/// - `AE_HEADLESS=N`: run N frames without output and print the last one
+///   as text (add `AE_SNAPSHOT=out.png` to also save it as an image).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BackendKind {
-    /// GPU window when available (M1), else the terminal. `AE_HEADLESS=N`
-    /// forces a headless run of N frames that prints the last frame.
+    /// GPU window when a display is available, else the terminal.
     #[default]
     Auto,
+    Gpu,
     Terminal,
     /// No output; run this many frames, then print the last one as text.
     Headless(u32),
@@ -46,6 +54,17 @@ pub struct Config {
     pub backend: BackendKind,
     /// What the screen is cleared to before each `draw`.
     pub clear: Cell,
+    /// Font for the GPU window (and snapshots). Override with `AE_FONT`,
+    /// e.g. `AE_FONT=8x8`, `AE_FONT=default:20`, `AE_FONT=my.ttf:18@16x16`.
+    pub font: FontSpec,
+    /// GPU window: prefer a vsynced present mode. The loop runs at `fps`
+    /// either way, and frames are only presented when the compositor is ready.
+    pub vsync: bool,
+    /// Initial screen effects (GPU window only). Change at runtime with
+    /// [`Ctx::set_post_fx`].
+    pub post_fx: PostFx,
+    /// Stop after this many frames (smoke tests). `AE_EXIT_AFTER=N` sets it.
+    pub max_frames: Option<u64>,
 }
 
 impl Default for Config {
@@ -57,6 +76,10 @@ impl Default for Config {
             fps: 60,
             backend: BackendKind::Auto,
             clear: Cell::BLANK,
+            font: FontSpec::default(),
+            vsync: true,
+            post_fx: PostFx::NONE,
+            max_frames: None,
         }
     }
 }
@@ -80,10 +103,12 @@ pub struct Ctx {
     size: Point,
     quit: bool,
     backend: &'static str,
+    backend_info: String,
+    post_fx: PostFx,
 }
 
 impl Ctx {
-    fn new(size: Point, key_release: bool, backend: &'static str) -> Self {
+    fn new(size: Point, key_release: bool, backend: &'static str, post_fx: PostFx) -> Self {
         Self {
             dt: 0.0,
             time: 0.0,
@@ -96,6 +121,8 @@ impl Ctx {
             size,
             quit: false,
             backend,
+            backend_info: backend.to_string(),
+            post_fx,
         }
     }
 
@@ -110,10 +137,10 @@ impl Ctx {
             match e {
                 Event::Key(k) => match k.state {
                     KeyState::Pressed | KeyState::Repeat => {
-                        self.down.insert(k.key);
+                        self.down.insert(fold(k.key));
                     }
                     KeyState::Released => {
-                        self.down.remove(&k.key);
+                        self.down.remove(&fold(k.key));
                     }
                 },
                 Event::Mouse(m) => {
@@ -159,6 +186,10 @@ impl Ctx {
     pub fn backend(&self) -> &'static str {
         self.backend
     }
+    /// Backend details, e.g. `gpu · Intel(R) UHD Graphics 620 · Gl`.
+    pub fn backend_info(&self) -> &str {
+        &self.backend_info
+    }
     /// All input events of this frame, in order.
     pub fn events(&self) -> &[Event] {
         &self.events
@@ -184,9 +215,10 @@ impl Ctx {
     }
 
     /// The key is held. Exact with key-release support; otherwise true only
-    /// on frames where the key was pressed or repeated.
+    /// on frames where the key was pressed or repeated. Letters ignore case,
+    /// so releasing Shift before `A` does not leave `a` stuck.
     pub fn down(&self, key: Key) -> bool {
-        self.down.contains(&key)
+        self.down.contains(&fold(key))
     }
 
     /// True if [`Ctx::down`] is exact on this backend.
@@ -203,28 +235,108 @@ impl Ctx {
     pub fn quit(&mut self) {
         self.quit = true;
     }
+
+    /// Current screen effects.
+    pub fn post_fx(&self) -> PostFx {
+        self.post_fx
+    }
+
+    /// Change screen effects (GPU window; ignored elsewhere).
+    pub fn set_post_fx(&mut self, fx: PostFx) {
+        self.post_fx = fx;
+    }
 }
 
-/// The backend to use, and whether it is headless.
-fn make_backend(kind: BackendKind) -> io::Result<(Box<dyn Backend>, bool)> {
-    let headless_env = std::env::var("AE_HEADLESS").ok().and_then(|v| v.parse::<u32>().ok());
-    Ok(match (kind, headless_env) {
-        (BackendKind::Headless(n), _) | (BackendKind::Auto, Some(n)) => {
-            (Box::new(Headless::new(n)), true)
-        }
-        (BackendKind::Auto | BackendKind::Terminal, _) => (Box::new(TermBackend::new()?), false),
+/// Case-fold letter keys for held-key tracking.
+fn fold(key: Key) -> Key {
+    match key {
+        Key::Char(c) => Key::Char(c.to_ascii_lowercase()),
+        k => k,
+    }
+}
+
+fn env(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+/// The backend asked for by config, command line and environment.
+fn choose_kind(config: &Config) -> BackendKind {
+    if let Some(n) = env("AE_HEADLESS").and_then(|v| v.parse().ok()) {
+        return BackendKind::Headless(n);
+    }
+    let args: Vec<String> = std::env::args().collect();
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    match env("AE_BACKEND").as_deref() {
+        Some("gpu") => return BackendKind::Gpu,
+        Some("term" | "terminal") => return BackendKind::Terminal,
+        _ => {}
+    }
+    if flag("--gpu") {
+        BackendKind::Gpu
+    } else if flag("--term") {
+        BackendKind::Terminal
+    } else {
+        config.backend
+    }
+}
+
+/// True if a window could plausibly be opened.
+fn has_display() -> bool {
+    if cfg!(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")) {
+        env("WAYLAND_DISPLAY").is_some() || env("DISPLAY").is_some()
+    } else {
+        true
+    }
+}
+
+fn make_backend(config: &Config, kind: BackendKind) -> io::Result<Box<dyn Backend>> {
+    let gpu = || {
+        GpuBackend::new(WindowOptions {
+            title: config.title.clone(),
+            cols: config.cols,
+            rows: config.rows,
+            font: config.font.clone(),
+            vsync: config.vsync,
+        })
+    };
+    Ok(match kind {
+        BackendKind::Headless(n) => Box::new(Headless::new(n)),
+        BackendKind::Terminal => Box::new(TermBackend::new()?),
+        BackendKind::Gpu => Box::new(gpu()?),
+        BackendKind::Auto if has_display() => match gpu() {
+            Ok(b) => Box::new(b),
+            Err(e) => {
+                eprintln!("a.engine: GPU window unavailable ({e}); using the terminal");
+                Box::new(TermBackend::new()?)
+            }
+        },
+        BackendKind::Auto => Box::new(TermBackend::new()?),
     })
 }
 
 /// Run the game loop until the game quits (or a headless run ends).
 ///
-/// A headless run prints the last frame to stdout as plain text.
-pub fn run<G: Game>(config: Config, game: G) -> io::Result<()> {
-    let (mut backend, headless) = make_backend(config.backend)?;
+/// A headless run prints the last frame to stdout as plain text. With
+/// `AE_SNAPSHOT=path.png` the last frame is also saved as an image.
+pub fn run<G: Game>(mut config: Config, game: G) -> io::Result<()> {
+    if let Some(spec) = env("AE_FONT") {
+        config.font = FontSpec::parse(&spec).map_err(io::Error::other)?;
+    }
+    if let Some(n) = env("AE_EXIT_AFTER").and_then(|v| v.parse().ok()) {
+        config.max_frames = Some(n);
+    }
+    let kind = choose_kind(&config);
+    let mut backend = make_backend(&config, kind)?;
     let last = run_with(&config, game, backend.as_mut())?;
-    drop(backend); // restores the terminal before anything is printed
-    if headless {
+    drop(backend); // closes the window / restores the terminal before printing
+    if let BackendKind::Headless(_) = kind {
         print!("{}", last.to_text());
+    }
+    if let Some(path) = env("AE_SNAPSHOT") {
+        let font = config.font.load().map_err(io::Error::other)?;
+        let img = ae_font::software::render(&last, &mut ae_font::Atlas::new(font));
+        img.upscale(2).save_png(&path).map_err(io::Error::other)?;
+        eprintln!("a.engine: saved {path}");
     }
     Ok(())
 }
@@ -232,7 +344,11 @@ pub fn run<G: Game>(config: Config, game: G) -> io::Result<()> {
 /// Run on a backend you made yourself. Returns the last frame drawn.
 pub fn run_with<G: Game>(config: &Config, mut game: G, backend: &mut dyn Backend) -> io::Result<Grid> {
     let mut screen = Grid::filled(config.cols, config.rows, config.clear);
-    let mut ctx = Ctx::new(screen.size(), backend.supports_key_release(), backend.name());
+    let mut ctx =
+        Ctx::new(screen.size(), backend.supports_key_release(), backend.name(), config.post_fx);
+    ctx.backend_info = backend.info();
+    let mut applied_fx = config.post_fx;
+    backend.set_post_fx(applied_fx);
     let frame_time = Duration::from_secs_f64(1.0 / config.fps.max(1) as f64);
     let mut events = Vec::new();
     let mut last = Instant::now();
@@ -256,10 +372,14 @@ pub fn run_with<G: Game>(config: &Config, mut game: G, backend: &mut dyn Backend
         if ctx.quit {
             break;
         }
+        if ctx.post_fx != applied_fx {
+            applied_fx = ctx.post_fx;
+            backend.set_post_fx(applied_fx);
+        }
         screen.clear(config.clear);
         game.draw(&ctx, &mut screen);
         backend.present(&screen)?;
-        if backend.finished() {
+        if backend.finished() || config.max_frames.is_some_and(|n| ctx.frame >= n) {
             break;
         }
     }

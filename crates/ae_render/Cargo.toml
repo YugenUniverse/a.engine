@@ -7,3 +7,9 @@ edition.workspace = true
 [dependencies]
 ae_core = { path = "../ae_core" }
 crossterm.workspace = true
+ae_font = { path = "../ae_font" }
+wgpu = "31"
+winit = "0.30"
+pollster = "1"
+bytemuck = { version = "1", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png"] }

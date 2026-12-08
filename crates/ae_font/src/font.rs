@@ -1,0 +1,337 @@
+//! Fonts: where glyph shapes come from.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use ae_core::cp437;
+
+use crate::mask::Mask;
+use crate::procedural;
+
+/// The bundled default font (Noto Sans Mono, SIL Open Font License 1.1).
+pub const DEFAULT_TTF: &[u8] = include_bytes!("../../../assets/fonts/NotoSansMono-Regular.ttf");
+/// Default pixel size for TTF fonts.
+pub const DEFAULT_PX: f32 = 16.0;
+
+#[derive(Debug)]
+pub enum FontError {
+    Io(PathBuf, std::io::Error),
+    Ttf(String),
+    Image(String),
+    Spec(String),
+}
+
+impl fmt::Display for FontError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FontError::Io(p, e) => write!(f, "cannot read font {}: {e}", p.display()),
+            FontError::Ttf(e) => write!(f, "bad TTF font: {e}"),
+            FontError::Image(e) => write!(f, "bad font sheet: {e}"),
+            FontError::Spec(e) => write!(f, "bad font spec: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for FontError {}
+
+/// Where glyphs come from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FontSource {
+    /// The bundled Noto Sans Mono at [`DEFAULT_PX`]: tall cells, readable text.
+    Default,
+    /// Built-in 8×8 bitmap font (public domain, from `font8x8`): square cells.
+    Builtin8x8,
+    /// A TrueType/OpenType file rasterized at `px` pixels.
+    Ttf { path: PathBuf, px: f32 },
+    /// TTF data compiled into the program.
+    TtfBytes { bytes: &'static [u8], px: f32 },
+    /// A 16×16 CP437 glyph sheet image (PNG), the classic roguelike format.
+    Sheet { path: PathBuf },
+}
+
+/// A font choice that can be loaded later; cheap to clone and store in configs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontSpec {
+    pub source: FontSource,
+    /// Force a cell size; glyphs are centered in it. `None` = the font's own.
+    pub cell: Option<(u32, u32)>,
+    /// Draw box/block/braille glyphs procedurally (seamless). Default on.
+    pub procedural: bool,
+}
+
+impl Default for FontSpec {
+    fn default() -> Self {
+        Self { source: FontSource::Default, cell: None, procedural: true }
+    }
+}
+
+impl FontSpec {
+    pub fn builtin_8x8() -> Self {
+        Self { source: FontSource::Builtin8x8, ..Default::default() }
+    }
+    pub fn ttf(path: impl Into<PathBuf>, px: f32) -> Self {
+        Self { source: FontSource::Ttf { path: path.into(), px }, ..Default::default() }
+    }
+    pub fn ttf_bytes(bytes: &'static [u8], px: f32) -> Self {
+        Self { source: FontSource::TtfBytes { bytes, px }, ..Default::default() }
+    }
+    pub fn sheet(path: impl Into<PathBuf>) -> Self {
+        Self { source: FontSource::Sheet { path: path.into() }, ..Default::default() }
+    }
+    /// The default font at another pixel size.
+    pub fn default_px(px: f32) -> Self {
+        Self::ttf_bytes(DEFAULT_TTF, px)
+    }
+    /// Force the cell size (e.g. square 16×16 cells from a TTF).
+    pub fn cell(mut self, w: u32, h: u32) -> Self {
+        self.cell = Some((w, h));
+        self
+    }
+    pub fn procedural(mut self, on: bool) -> Self {
+        self.procedural = on;
+        self
+    }
+
+    /// Parse a spec string: `default`, `default:20`, `8x8`, `file.ttf`,
+    /// `file.ttf:18`, `sheet.png`, each optionally followed by `@WxH`.
+    pub fn parse(s: &str) -> Result<Self, FontError> {
+        let bad = || FontError::Spec(s.to_string());
+        let (src, cell) = match s.rsplit_once('@') {
+            Some((a, c)) => {
+                let (w, h) = c.split_once('x').ok_or_else(bad)?;
+                (a, Some((w.parse().map_err(|_| bad())?, h.parse().map_err(|_| bad())?)))
+            }
+            None => (s, None),
+        };
+        let (name, px) = match src.rsplit_once(':') {
+            Some((n, p)) if p.parse::<f32>().is_ok() => (n, Some(p.parse::<f32>().unwrap())),
+            _ => (src, None),
+        };
+        let lower = name.to_lowercase();
+        let mut spec = match lower.as_str() {
+            "default" | "noto" => FontSpec::default_px(px.unwrap_or(DEFAULT_PX)),
+            "8x8" | "builtin" | "builtin8x8" => FontSpec::builtin_8x8(),
+            _ if lower.ends_with(".png") => FontSpec::sheet(name),
+            _ if lower.ends_with(".ttf") || lower.ends_with(".otf") => {
+                FontSpec::ttf(name, px.unwrap_or(DEFAULT_PX))
+            }
+            _ => return Err(bad()),
+        };
+        spec.cell = cell;
+        Ok(spec)
+    }
+
+    pub fn load(&self) -> Result<Font, FontError> {
+        let kind = match &self.source {
+            FontSource::Default => Kind::ttf(DEFAULT_TTF, DEFAULT_PX)?,
+            FontSource::TtfBytes { bytes, px } => Kind::ttf(bytes, *px)?,
+            FontSource::Ttf { path, px } => {
+                let data = std::fs::read(path).map_err(|e| FontError::Io(path.clone(), e))?;
+                Kind::ttf(&data, *px)?
+            }
+            FontSource::Builtin8x8 => Kind::Builtin8x8,
+            FontSource::Sheet { path } => Kind::sheet(path)?,
+        };
+        let natural = kind.natural_cell();
+        let (cw, ch) = self.cell.unwrap_or(natural);
+        Ok(Font { kind, natural, cell: (cw.max(1), ch.max(1)), procedural: self.procedural })
+    }
+}
+
+enum Kind {
+    Ttf { font: Box<fontdue::Font>, px: f32, baseline: f32, advance: f32, cell: (u32, u32) },
+    Builtin8x8,
+    /// 256 glyphs indexed by CP437 code.
+    Sheet { glyphs: Vec<Mask>, cell: (u32, u32) },
+}
+
+impl Kind {
+    fn ttf(data: &[u8], px: f32) -> Result<Kind, FontError> {
+        let font = fontdue::Font::from_bytes(data, fontdue::FontSettings::default())
+            .map_err(|e| FontError::Ttf(e.to_string()))?;
+        let lm = font
+            .horizontal_line_metrics(px)
+            .ok_or_else(|| FontError::Ttf("font has no horizontal metrics".into()))?;
+        let advance = font.metrics('M', px).advance_width;
+        let cell = (advance.round().max(1.0) as u32, (lm.ascent - lm.descent).ceil().max(1.0) as u32);
+        Ok(Kind::Ttf { font: Box::new(font), px, baseline: lm.ascent.round(), advance, cell })
+    }
+
+    fn sheet(path: &Path) -> Result<Kind, FontError> {
+        let img = image::open(path).map_err(|e| FontError::Image(format!("{}: {e}", path.display())))?;
+        let img = img.to_rgba8();
+        let (w, h) = img.dimensions();
+        if w % 16 != 0 || h % 16 != 0 || w == 0 || h == 0 {
+            return Err(FontError::Image(format!("{w}×{h} is not a 16×16 glyph grid")));
+        }
+        let (cw, ch) = (w / 16, h / 16);
+        let has_alpha = img.pixels().any(|p| p[3] < 255);
+        let magenta = |p: &image::Rgba<u8>| p[0] > 250 && p[1] < 5 && p[2] > 250;
+        let keyed = !has_alpha && magenta(img.get_pixel(0, 0));
+        let glyphs = (0..256u32)
+            .map(|code| {
+                let (gx, gy) = ((code % 16) * cw, (code / 16) * ch);
+                let mut m = Mask::new(cw, ch);
+                for y in 0..ch {
+                    for x in 0..cw {
+                        let p = img.get_pixel(gx + x, gy + y);
+                        let lum = ((p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) / 256) as u8;
+                        let v = if has_alpha {
+                            p[3]
+                        } else if keyed && magenta(p) {
+                            0
+                        } else {
+                            lum
+                        };
+                        m.data[(y * cw + x) as usize] = v;
+                    }
+                }
+                m
+            })
+            .collect();
+        Ok(Kind::Sheet { glyphs, cell: (cw, ch) })
+    }
+
+    fn natural_cell(&self) -> (u32, u32) {
+        match self {
+            Kind::Ttf { cell, .. } | Kind::Sheet { cell, .. } => *cell,
+            Kind::Builtin8x8 => (8, 8),
+        }
+    }
+
+    /// The glyph at the font's natural cell size, or `None` if missing.
+    fn glyph(&self, ch: char) -> Option<Mask> {
+        match self {
+            Kind::Ttf { font, px, baseline, advance, cell } => {
+                if ch != ' ' && font.lookup_glyph_index(ch) == 0 {
+                    return None;
+                }
+                let (metrics, bitmap) = font.rasterize(ch, *px);
+                let mut m = Mask::new(cell.0, cell.1);
+                let src = Mask { w: metrics.width as u32, h: metrics.height as u32, data: bitmap };
+                // Center by advance so slightly narrow/wide glyphs stay in the cell.
+                let ox = metrics.xmin + ((cell.0 as f32 - advance) / 2.0).round() as i32;
+                let oy = *baseline as i32 - metrics.height as i32 - metrics.ymin;
+                m.blit(&src, ox, oy);
+                Some(m)
+            }
+            Kind::Builtin8x8 => {
+                use font8x8::UnicodeFonts;
+                let rows = font8x8::BASIC_FONTS
+                    .get(ch)
+                    .or_else(|| font8x8::LATIN_FONTS.get(ch))
+                    .or_else(|| font8x8::GREEK_FONTS.get(ch))
+                    .or_else(|| font8x8::BOX_FONTS.get(ch))
+                    .or_else(|| font8x8::BLOCK_FONTS.get(ch))
+                    .or_else(|| font8x8::MISC_FONTS.get(ch))
+                    .or_else(|| font8x8::HIRAGANA_FONTS.get(ch))?;
+                let mut m = Mask::new(8, 8);
+                for (y, row) in rows.iter().enumerate() {
+                    for x in 0..8 {
+                        if row & (1 << x) != 0 {
+                            m.data[y * 8 + x] = 255;
+                        }
+                    }
+                }
+                Some(m)
+            }
+            Kind::Sheet { glyphs, .. } => cp437::from_char(ch).map(|c| glyphs[c as usize].clone()),
+        }
+    }
+}
+
+/// A loaded font: turns characters into cell-sized coverage masks.
+pub struct Font {
+    kind: Kind,
+    natural: (u32, u32),
+    cell: (u32, u32),
+    procedural: bool,
+}
+
+impl Font {
+    /// Cell size in pixels.
+    pub fn cell_size(&self) -> (u32, u32) {
+        self.cell
+    }
+
+    /// A cell-sized coverage mask for `ch`, or `None` if the font lacks it.
+    pub fn rasterize(&self, ch: char) -> Option<Mask> {
+        let (cw, chh) = self.cell;
+        if ch == ' ' {
+            return Some(Mask::new(cw, chh));
+        }
+        if self.procedural
+            && let Some(m) = procedural::draw(ch, cw, chh)
+        {
+            return Some(m);
+        }
+        let g = self.kind.glyph(ch).or_else(|| {
+            // Fall back to procedural even when off, rather than tofu.
+            procedural::draw(ch, self.natural.0, self.natural.1)
+        })?;
+        if (g.w, g.h) == self.cell {
+            return Some(g);
+        }
+        let mut m = Mask::new(cw, chh);
+        m.blit(&g, (cw as i32 - g.w as i32) / 2, (chh as i32 - g.h as i32) / 2);
+        Some(m)
+    }
+
+    /// The mask used for characters the font does not have: a hollow box.
+    pub fn tofu(&self) -> Mask {
+        let (w, h) = self.cell;
+        let mut m = Mask::new(w, h);
+        let (x0, y0, x1, y1) = (1, (h / 6) as i32, w as i32 - 1, h as i32 - (h / 6) as i32);
+        m.fill(x0, y0, x1, y0 + 1);
+        m.fill(x0, y1 - 1, x1, y1);
+        m.fill(x0, y0, x0 + 1, y1);
+        m.fill(x1 - 1, y0, x1, y1);
+        m
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_font_loads() {
+        let f = FontSpec::default().load().unwrap();
+        let (w, h) = f.cell_size();
+        assert!((8..=12).contains(&w) && (18..=26).contains(&h), "cell {w}×{h}");
+        assert!(!f.rasterize('@').unwrap().is_empty());
+        assert!(f.rasterize(' ').unwrap().is_empty());
+        assert!(f.rasterize('\u{10FFFD}').is_none());
+    }
+
+    #[test]
+    fn builtin_8x8() {
+        let f = FontSpec::builtin_8x8().load().unwrap();
+        assert_eq!(f.cell_size(), (8, 8));
+        let a = f.rasterize('A').unwrap();
+        assert!(!a.is_empty());
+        // Procedural lines fill the cell edge to edge.
+        let line = f.rasterize('─').unwrap();
+        assert!(line.get(0, 3) > 0 && line.get(7, 3) > 0);
+    }
+
+    #[test]
+    fn forced_cell_centers_glyph() {
+        let f = FontSpec::builtin_8x8().cell(12, 12).load().unwrap();
+        assert_eq!(f.cell_size(), (12, 12));
+        let m = f.rasterize('#').unwrap();
+        assert_eq!((m.w, m.h), (12, 12));
+        assert!((0..12).all(|y| m.get(0, y) == 0 && m.get(11, y) == 0));
+    }
+
+    #[test]
+    fn parse_specs() {
+        assert_eq!(FontSpec::parse("8x8").unwrap(), FontSpec::builtin_8x8());
+        assert_eq!(FontSpec::parse("default:20").unwrap(), FontSpec::default_px(20.0));
+        let s = FontSpec::parse("fonts/x.ttf:14@10x20").unwrap();
+        assert_eq!(s.source, FontSource::Ttf { path: "fonts/x.ttf".into(), px: 14.0 });
+        assert_eq!(s.cell, Some((10, 20)));
+        assert!(matches!(FontSpec::parse("tiles.png").unwrap().source, FontSource::Sheet { .. }));
+        assert!(FontSpec::parse("what").is_err());
+    }
+}

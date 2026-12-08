@@ -7,6 +7,7 @@
 pub mod boxdraw;
 pub mod cell;
 pub mod color;
+pub mod cp437;
 pub mod geom;
 pub mod grid;
 pub mod input;

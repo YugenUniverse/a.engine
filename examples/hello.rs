@@ -1,7 +1,9 @@
-//! a.engine M0 demo: move the `@` with arrows / WASD / hjkl, hover with the mouse,
-//! quit with q, Esc or Ctrl+C.
+//! a.engine demo: move the `@` with arrows / WASD / hjkl, hover with the mouse,
+//! F2 toggles a CRT effect (GPU window), quit with q or Esc.
 //!
-//!     cargo run --example hello
+//!     cargo run --example hello              # GPU window (terminal if no display)
+//!     cargo run --example hello -- --term    # force the terminal
+//!     AE_FONT=8x8 cargo run --example hello  # classic square 8×8 font
 //!     AE_HEADLESS=3 cargo run --example hello   # prints a frame as text
 
 use aengine::prelude::*;
@@ -33,6 +35,10 @@ impl Game for Hello {
     fn update(&mut self, ctx: &mut Ctx) {
         if ctx.pressed_any(&[Key::Char('q'), Key::Escape]) {
             ctx.quit();
+        }
+        if ctx.pressed(Key::F(2)) {
+            let fx = if ctx.post_fx().is_none() { PostFx::CRT } else { PostFx::NONE };
+            ctx.set_post_fx(fx);
         }
         let mut d = Point::ZERO;
         if ctx.pressed_any(&[Key::Up, Key::Char('w'), Key::Char('k')]) {
@@ -95,28 +101,33 @@ impl Game for Hello {
 
         let x = PANEL.x + 2;
         let lines = [
-            "[#fd6]Milestone M0[/]",
-            "grid · colors · boxes",
-            "[#8f8]markup[/] · [#f88]layers[/] · input",
-            "terminal backend",
-            "GPU window: [#888]M1[/]",
+            "[#fd6]Milestone M1[/]",
+            "GPU window + terminal",
+            "[#8f8]TTF[/] · [#f88]CP437[/] · [#88f]8x8[/] fonts",
+            "seamless ░▒▓█ ⣿ ╬═╗",
+            "CRT post effect",
         ];
         for (i, l) in lines.iter().enumerate() {
             s.print_markup(pt(x, PANEL.y + 1 + i as i32), l, Rgba::LIGHT_GRAY, none);
         }
 
         let mouse = ctx.mouse().map_or("-".to_string(), |m| format!("{},{}", m.x, m.y));
+        let crt = if ctx.post_fx().is_none() { "off" } else { "on" };
         let info = [
             format!("pos   [#ff6]{},{}[/]", self.player.x, self.player.y),
             format!("steps [#ff6]{}[/]", self.steps),
             format!("mouse [#6ff]{mouse}[/]"),
-            format!("keyup [#6ff]{}[/]", if ctx.supports_key_release() { "yes" } else { "no" }),
+            format!("keyup [#6ff]{}[/] crt [#6ff]{crt}[/]", if ctx.supports_key_release() { "yes" } else { "no" }),
         ];
         for (i, l) in info.iter().enumerate() {
             s.print_markup(pt(x, PANEL.y + 8 + i as i32), l, Rgba::GRAY, none);
         }
 
-        let help = ["[#fff]arrows[/]/[#fff]wasd[/]/[#fff]hjkl[/] move", "[#fff]mouse[/] hover", "[#fff]q[/] / [#fff]esc[/] quit"];
+        let help = [
+            "[#fff]arrows[/]/[#fff]wasd[/]/[#fff]hjkl[/] move",
+            "[#fff]mouse[/] hover · [#fff]F2[/] crt",
+            "[#fff]q[/] / [#fff]esc[/] quit",
+        ];
         for (i, l) in help.iter().enumerate() {
             s.print_markup(pt(x, PANEL.y + 14 + i as i32), l, Rgba::GRAY, none);
         }
@@ -127,7 +138,7 @@ impl Game for Hello {
             s.put(pt(x, 22), '▀', Rgba::from_hsv(h, 0.9, 1.0), Rgba::from_hsv(h, 0.9, 0.45));
         }
 
-        let status = format!(" {} · {:>3.0} fps · frame {} ", ctx.backend(), ctx.fps(), ctx.frame());
+        let status = format!(" {} · {:>3.0} fps · frame {} ", ctx.backend_info(), ctx.fps(), ctx.frame());
         s.print(pt(1, 23), &status, Rgba::DARK_GRAY.scale(1.8), none);
     }
 }

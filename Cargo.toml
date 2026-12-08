@@ -6,6 +6,7 @@ edition.workspace = true
 
 [dependencies]
 ae_core = { path = "crates/ae_core" }
+ae_font = { path = "crates/ae_font" }
 ae_render = { path = "crates/ae_render" }
 ae_app = { path = "crates/ae_app" }
 

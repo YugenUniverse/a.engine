@@ -120,13 +120,16 @@ No ECS imposed: games bring their own structure (hecs or bevy_ecs if wanted). Ke
 
 ## Part 3: Milestones
 
-**M0: Foundation (hello grid)**
+**M0: Foundation (hello grid)** ✅ done
 - Workspace, `ae_core` Grid/Cell/Color/drawing, terminal backend, `examples/hello`
 - Unit tests for grid ops, clipping and box joining
 
-**M1: GPU backend**
+**M1: GPU backend** ✅ done
 - `ae_font` CP437 sheet + TTF atlas, wgpu instanced renderer, winit app loop, unified input (keys incl. key-up, mouse in cell coords)
 - Same `hello` runs in both backends; add a `colors` example
+- As built: procedural box/block/braille glyphs (seamless at any cell size), a CPU
+  software renderer that the GPU output is tested against pixel for pixel, a CRT post
+  pass (scanlines, curvature, vignette), and `AE_FONT` / `AE_SNAPSHOT` / `AE_EXIT_AFTER` switches
 
 **M2: Roguelike toolkit (first focus)**
 - Layers + blending, sprites, `ae_rogue` (shadowcasting FOV, colored lighting, A*, Dijkstra maps, BSP and cave generators)

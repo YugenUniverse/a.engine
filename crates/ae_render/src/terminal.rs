@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ae_core::{
-    Cell, CellFlags, Event, Grid, Key, KeyEvent, KeyState, Mods, MouseButton, MouseEvent,
+    CellFlags, Event, Grid, Key, KeyEvent, KeyState, Mods, MouseButton, MouseEvent,
     MouseKind, Point, Rgba, pt,
 };
 use crossterm::{cursor, event as ct, queue, style, terminal};
@@ -69,13 +69,6 @@ pub fn rgb_to_ansi256(c: Rgba) -> u8 {
     } else {
         cube_idx as u8
     }
-}
-
-/// The final opaque colors a terminal can show for a cell.
-fn resolve(cell: &Cell) -> (Rgba, Rgba) {
-    let bg = cell.bg.over(Rgba::BLACK);
-    let fg = cell.fg.over(bg);
-    if cell.flags.contains(CellFlags::REVERSE) { (bg, fg) } else { (fg, bg) }
 }
 
 /// Glyphs a terminal cell can safely show (no control characters).
@@ -154,13 +147,13 @@ impl TermRenderer {
                 if cursor != Some(at) {
                     queue!(out, cursor::MoveTo(at.x as u16, at.y as u16))?;
                 }
-                let flags = cell.flags - CellFlags::REVERSE;
+                // REVERSE and DIM are already applied to the colors.
+                let flags = cell.flags - CellFlags::REVERSE - CellFlags::DIM;
                 if flags != cur_flags {
                     // Resetting attributes also resets colors.
                     queue!(out, style::SetAttribute(style::Attribute::Reset))?;
                     for (f, a) in [
                         (CellFlags::BOLD, style::Attribute::Bold),
-                        (CellFlags::DIM, style::Attribute::Dim),
                         (CellFlags::ITALIC, style::Attribute::Italic),
                         (CellFlags::UNDERLINE, style::Attribute::Underlined),
                         (CellFlags::BLINK, style::Attribute::SlowBlink),
@@ -173,7 +166,7 @@ impl TermRenderer {
                     cur_fg = None;
                     cur_bg = None;
                 }
-                let (fg, bg) = resolve(cell);
+                let (fg, bg) = cell.display_colors();
                 if cur_fg != Some(fg) {
                     queue!(out, style::SetForegroundColor(self.color(fg)))?;
                     cur_fg = Some(fg);

@@ -2,15 +2,18 @@
 //!
 //! - [`terminal::TermBackend`]: a real terminal via crossterm (ANSI, truecolor).
 //! - [`headless::Headless`]: no output; scripted input. For tests and CI.
-//! - GPU window (wgpu + font atlas): milestone M1.
+//! - [`gpu::GpuBackend`]: a native window drawn with wgpu (glyph atlas + post FX).
 
 use std::io;
 use std::time::Duration;
 
 use ae_core::{Event, Grid};
 
+pub mod gpu;
 pub mod headless;
 pub mod terminal;
+
+pub use gpu::PostFx;
 
 /// Anything that can show a grid and report input.
 pub trait Backend {
@@ -28,6 +31,14 @@ pub trait Backend {
         false
     }
 
+    /// Screen effects; backends that cannot do them ignore this.
+    fn set_post_fx(&mut self, _fx: PostFx) {}
+
     /// Short name, for logs and the debug overlay.
     fn name(&self) -> &'static str;
+
+    /// Longer description (e.g. GPU adapter and graphics API).
+    fn info(&self) -> String {
+        self.name().to_string()
+    }
 }

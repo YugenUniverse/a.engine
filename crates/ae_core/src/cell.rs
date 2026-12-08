@@ -38,6 +38,17 @@ impl Cell {
         Self { flags, ..self }
     }
 
+    /// The opaque `(fg, bg)` a renderer should show: background composited
+    /// over black, foreground over that, then `DIM` and `REVERSE` applied.
+    pub fn display_colors(&self) -> (Rgba, Rgba) {
+        let bg = self.bg.over(Rgba::BLACK);
+        let mut fg = self.fg.over(bg);
+        if self.flags.contains(CellFlags::DIM) {
+            fg = bg.lerp(fg, 0.55);
+        }
+        if self.flags.contains(CellFlags::REVERSE) { (bg, fg) } else { (fg, bg) }
+    }
+
     /// True if blitting this cell with `Blend::Over` would change nothing.
     pub fn is_transparent(&self) -> bool {
         self.glyph == ' ' && self.bg.a == 0
