@@ -15,7 +15,7 @@ use ae_font::{Atlas, FontSpec, Image};
 use bytemuck::Zeroable;
 use wgpu::util::DeviceExt;
 
-pub use window::{GpuBackend, WindowOptions};
+pub use window::{GpuBackend, MAX_ZOOM, WindowOptions};
 
 /// Screen effects applied when the grid is scaled into the window.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -172,11 +172,7 @@ fn pipeline(
             module: &module,
             entry_point: Some("fs"),
             compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
         }),
         multiview_mask: None,
         cache: None,
@@ -206,10 +202,7 @@ impl GpuRenderer {
         });
         let cell_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ae cells"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                texture_entry(1),
-            ],
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT), texture_entry(1)],
         });
         let atlas_view = atlas_tex.create_view(&Default::default());
         let cell_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -217,10 +210,7 @@ impl GpuRenderer {
             layout: &cell_bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&atlas_view),
-                },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
             ],
         });
         let instance_layout = wgpu::VertexBufferLayout {
@@ -258,8 +248,7 @@ impl GpuRenderer {
                 },
             ],
         });
-        let post_pipeline =
-            pipeline(device, "ae post", include_str!("post.wgsl"), &post_bgl, &[], target_format);
+        let post_pipeline = pipeline(device, "ae post", include_str!("post.wgsl"), &post_bgl, &[], target_format);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ae nearest"),
             mag_filter: wgpu::FilterMode::Nearest,

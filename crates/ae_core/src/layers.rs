@@ -24,12 +24,7 @@ impl Layers {
     /// `count` transparent layers of `w × h` cells.
     pub fn new(w: i32, h: i32, count: usize) -> Self {
         let layers = (0..count)
-            .map(|_| Layer {
-                grid: Grid::transparent(w, h),
-                blend: Blend::Over,
-                visible: true,
-                offset: Point::ZERO,
-            })
+            .map(|_| Layer { grid: Grid::transparent(w, h), blend: Blend::Over, visible: true, offset: Point::ZERO })
             .collect();
         Self { layers }
     }

@@ -129,9 +129,9 @@ fn arms(ax: &mut Axis, main: i32, cross: i32, t1: i32, t2: i32, near: u8, far: u
             3 => {
                 for (pos, s, o) in [(c_lo, lo, hi), (c_hi, hi, lo)] {
                     let ext = match (s, o) {
-                        (3, _) => (m_lo + t1, m_hi),            // inner corner
+                        (3, _) => (m_lo + t1, m_hi), // inner corner
                         (1 | 2, _) => meet_single(th(s)),
-                        (0, 3) => (m_hi + t1, m_lo),            // outer corner
+                        (0, 3) => (m_hi + t1, m_lo), // outer corner
                         (0, 1 | 2) => meet_single(th(o)),
                         _ => (m_hi + t1, m_lo),
                     };
@@ -182,7 +182,11 @@ fn arc(m: &mut Mask, sx: f32, sy: f32) {
     }
     // Straight parts from the arc ends to the cell edges.
     let ey = ccy.round() as i32;
-    if sy > 0.0 { m.fill(px, ey, px + t1, h) } else { m.fill(px, 0, px + t1, ey) }
+    if sy > 0.0 {
+        m.fill(px, ey, px + t1, h)
+    } else {
+        m.fill(px, 0, px + t1, ey)
+    }
     let ex = ccx.round() as i32;
     if sx > 0.0 { m.fill(ex, py, w, py + t1) } else { m.fill(0, py, ex, py + t1) }
 }
@@ -246,23 +250,31 @@ fn block(m: &mut Mask, c: u32) {
     let eighth = |len: i32, k: i32| ((len * k) as f32 / 8.0).round() as i32;
     let (hx, hy) = (w / 2, h / 2);
     let quads = |m: &mut Mask, bits: u8| {
-        if bits & 1 != 0 { m.fill(0, 0, hx, hy) }
-        if bits & 2 != 0 { m.fill(hx, 0, w, hy) }
-        if bits & 4 != 0 { m.fill(0, hy, hx, h) }
-        if bits & 8 != 0 { m.fill(hx, hy, w, h) }
+        if bits & 1 != 0 {
+            m.fill(0, 0, hx, hy)
+        }
+        if bits & 2 != 0 {
+            m.fill(hx, 0, w, hy)
+        }
+        if bits & 4 != 0 {
+            m.fill(0, hy, hx, h)
+        }
+        if bits & 8 != 0 {
+            m.fill(hx, hy, w, h)
+        }
     };
     match c {
-        0x2580 => m.fill(0, 0, w, hy),                                  // ▀
+        0x2580 => m.fill(0, 0, w, hy),                                          // ▀
         0x2581..=0x2588 => m.fill(0, h - eighth(h, (c - 0x2580) as i32), w, h), // ▁..█
         0x2589..=0x258F => m.fill(0, 0, eighth(w, (0x2590 - c) as i32), h),     // ▉..▏
-        0x2590 => m.fill(hx, 0, w, h),                                  // ▐
+        0x2590 => m.fill(hx, 0, w, h),                                          // ▐
         0x2591..=0x2593 => {
             for y in 0..h {
                 for x in 0..w {
                     let on = match c {
-                        0x2591 => x % 2 == 0 && y % 2 == 0,              // ░ 25%
-                        0x2592 => (x + y) % 2 == 0,                       // ▒ 50%
-                        _ => !(x % 2 == 1 && y % 2 == 1),                 // ▓ 75%
+                        0x2591 => x % 2 == 0 && y % 2 == 0, // ░ 25%
+                        0x2592 => (x + y) % 2 == 0,         // ▒ 50%
+                        _ => !(x % 2 == 1 && y % 2 == 1),   // ▓ 75%
                     };
                     if on {
                         m.plot(x, y, 255);
@@ -270,8 +282,8 @@ fn block(m: &mut Mask, c: u32) {
                 }
             }
         }
-        0x2594 => m.fill(0, 0, w, eighth(h, 1)),                         // ▔
-        0x2595 => m.fill(w - eighth(w, 1), 0, w, h),                     // ▕
+        0x2594 => m.fill(0, 0, w, eighth(h, 1)),     // ▔
+        0x2595 => m.fill(w - eighth(w, 1), 0, w, h), // ▕
         _ => {
             // Quadrants ▖▗▘▙▚▛▜▝▞▟ (bits: UL=1, UR=2, LL=4, LR=8).
             const Q: [u8; 10] = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14];
@@ -316,10 +328,7 @@ mod tests {
     #[test]
     fn double_corner_nests() {
         // Outer line meets outer, inner meets inner.
-        assert_eq!(
-            txt('╔', 8, 8),
-            "........\n........\n..######\n..#.....\n..#.####\n..#.#...\n..#.#...\n..#.#...\n"
-        );
+        assert_eq!(txt('╔', 8, 8), "........\n........\n..######\n..#.....\n..#.####\n..#.#...\n..#.#...\n..#.#...\n");
     }
 
     #[test]

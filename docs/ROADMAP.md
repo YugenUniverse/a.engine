@@ -131,12 +131,14 @@ No ECS imposed: games bring their own structure (hecs or bevy_ecs if wanted). Ke
   software renderer that the GPU output is tested against pixel for pixel, a CRT post
   pass (scanlines, curvature, vignette), and `AE_FONT` / `AE_SNAPSHOT` / `AE_EXIT_AFTER` switches
 
-**M2: Roguelike toolkit (first focus)**
+**M2: Roguelike toolkit (first focus)** ✅ done
 - Layers + blending, sprites, `ae_rogue` (shadowcasting FOV, colored lighting, A*, Dijkstra maps, BSP and cave generators)
 - `ae_fx` particles + tweens, UI helpers (panels, message log, menus)
 - **`examples/rogue_demo`**: a playable small dungeon with FOV, lighting and particles. This is the proof the engine works.
+- Added along the way: `Camera2D` (world zoom, follow, bounds, picking), output zoom, and a grid that follows the window size (see "Cameras and zoom" below)
 
 **M3: Raster→ASCII (second focus)**
+- `Camera3D` (see "Cameras and zoom"), drawing into a view rectangle like `Camera2D`
 - `ae_raster` pixel buffer + CPU triangle rasterizer + z-buffer + simple camera/mesh (OBJ loading)
 - Converters: luminance ramp, edge glyphs (Sobel/DoG), shape-matching, half-block, quadrant, braille; color + dithering options
 - **`examples/donut3d`**, **`examples/ascii_shader`** (a rotating lit mesh with edge glyphs), and `ae_cli convert` for images
@@ -150,6 +152,33 @@ No ECS imposed: games bring their own structure (hecs or bevy_ecs if wanted). Ke
 - Post-FX shader pass, WASM/web build, optional scripting (Rhai/Lua), docs + a book-style tutorial, audio hook
 
 Each milestone ends with a runnable example; that example drives the API design.
+
+---
+
+## Cameras and zoom
+
+"Zoom" means three different things, and the engine keeps them separate so they combine cleanly.
+
+**1. Output zoom: how big a cell is on screen** (`ae_app` / `ae_render`)
+- An integer pixel scale of the font (1–8×) in the GPU window. `Config::zoom` sets the start value (0 = largest that fits the monitor), and `Ctx::set_zoom` changes it.
+- Built-in keys: Ctrl + wheel and Ctrl + `=` / `-` / `0`. Turn them off with `Config::zoom_keys = false`.
+- `Config::fit_window = true` makes the grid follow the output. Resizing or zooming changes how many cells there are; the game gets `Event::Resize` and reads `Ctx::size()`. This works in a terminal too, where the terminal size counts.
+- `fit_window = false` keeps a fixed `cols × rows` grid scaled to fit the window, with letterboxing.
+- `Ctx::cell_aspect()` gives the cell width/height (≈0.5 for most fonts, 1.0 for square fonts). Motion, circles and 3D projection use it so things look round.
+
+**2. World camera: which part of the world is shown** (`ae_core::Camera2D`)
+- World coordinates are floats in tile units. The camera draws into a *view rectangle* of the grid, so several cameras can share one screen (split screen, minimap, picture-in-picture).
+- `zoom` is cells per tile: 2 means a tile spans 2×2 cells; 0.5 means one cell covers 2×2 tiles, and `cell_tiles` tells the game which tiles to summarize into that cell.
+- `world_to_screen` / `screen_to_world` / `screen_to_tile` handle drawing and mouse picking. `visible_tiles` is for culling.
+- `follow` with a dead zone, `look_at`, `bounds` clamping (small worlds are centered), and `zoom_by(factor, anchor)`, which keeps the point under the mouse fixed.
+- `smoothing` glides the position. `zoom_smoothing` is off by default, because in-between zooms make tiles cover uneven cell counts on a grid.
+- `offset` is in screen cells, for screen shake. It is not affected by zoom.
+
+**3. 3D camera (planned, M3)** (`ae_raster::Camera3D`)
+- Position plus orientation (yaw/pitch/roll or look-at), perspective (fov) or orthographic, near/far planes.
+- It renders into the same kind of view rectangle as `Camera2D`, at cells × subcells (e.g. 2×4 for braille, 1×2 for half blocks). Its aspect ratio = view cells × `cell_aspect`, so a sphere stays round on tall terminal cells and on square fonts alike.
+- `screen_to_ray` for picking, the counterpart of `screen_to_tile`. Orbit, fly and follow controllers are helpers on top, not built in.
+- Zoom in 3D is fov (perspective) or scale (orthographic), and output zoom still applies on top. A 2D UI and a 3D view can share one screen: each camera owns a view rectangle.
 
 ---
 

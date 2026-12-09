@@ -109,12 +109,7 @@ impl Rgba {
         let da = dst.a as f32 / 255.0;
         let oa = sa + da * (1.0 - sa);
         let ch = |s: u8, d: u8| ((s as f32 * sa + d as f32 * da * (1.0 - sa)) / oa).round() as u8;
-        Rgba::new(
-            ch(self.r, dst.r),
-            ch(self.g, dst.g),
-            ch(self.b, dst.b),
-            (oa * 255.0).round() as u8,
-        )
+        Rgba::new(ch(self.r, dst.r), ch(self.g, dst.g), ch(self.b, dst.b), (oa * 255.0).round() as u8)
     }
 }
 

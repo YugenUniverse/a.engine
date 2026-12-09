@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use std::io;
 use std::time::{Duration, Instant};
 
-use ae_core::{Cell, Event, Grid, Key, KeyState, MouseKind, Point};
+use ae_core::{Cell, Event, Grid, Key, KeyState, Mods, MouseKind, Point, pt};
 pub use ae_font::FontSpec;
 use ae_render::Backend;
 pub use ae_render::PostFx;
@@ -31,7 +31,8 @@ use ae_render::terminal::TermBackend;
 /// Overrides, so any game can be switched without code changes:
 /// - `--gpu` / `--term` on the command line, or `AE_BACKEND=gpu|term`;
 /// - `AE_HEADLESS=N`: run N frames without output and print the last one
-///   as text (add `AE_SNAPSHOT=out.png` to also save it as an image).
+///   as text (add `AE_SNAPSHOT=out.png` to also save it as an image, and
+///   `AE_KEYS="5:Right 9:a 12:Enter"` to press keys on given frames).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BackendKind {
     /// GPU window when a display is available, else the terminal.
@@ -65,6 +66,16 @@ pub struct Config {
     pub post_fx: PostFx,
     /// Stop after this many frames (smoke tests). `AE_EXIT_AFTER=N` sets it.
     pub max_frames: Option<u64>,
+    /// The grid follows the output size: resizing the window or terminal, or
+    /// zooming, changes how many cells there are (`Event::Resize` reports it).
+    /// `cols`/`rows` are then only the initial size. Otherwise the grid stays
+    /// `cols × rows` and is scaled to fit.
+    pub fit_window: bool,
+    /// Initial output zoom (font pixel scale) for the GPU window; 0 = pick
+    /// the largest that fits the monitor.
+    pub zoom: u32,
+    /// Built-in zoom keys: Ctrl + `=`/`-`/`0` and Ctrl + mouse wheel.
+    pub zoom_keys: bool,
 }
 
 impl Default for Config {
@@ -80,6 +91,9 @@ impl Default for Config {
             vsync: true,
             post_fx: PostFx::NONE,
             max_frames: None,
+            fit_window: false,
+            zoom: 0,
+            zoom_keys: true,
         }
     }
 }
@@ -105,6 +119,8 @@ pub struct Ctx {
     backend: &'static str,
     backend_info: String,
     post_fx: PostFx,
+    zoom: u32,
+    cell_aspect: f32,
 }
 
 impl Ctx {
@@ -123,6 +139,8 @@ impl Ctx {
             backend,
             backend_info: backend.to_string(),
             post_fx,
+            zoom: 1,
+            cell_aspect: 0.5,
         }
     }
 
@@ -197,9 +215,7 @@ impl Ctx {
 
     /// The key was pressed (or auto-repeated) this frame.
     pub fn pressed(&self, key: Key) -> bool {
-        self.events.iter().any(|e| {
-            matches!(e, Event::Key(k) if k.key == key && k.state != KeyState::Released)
-        })
+        self.events.iter().any(|e| matches!(e, Event::Key(k) if k.key == key && k.state != KeyState::Released))
     }
 
     /// Any of the keys was pressed this frame.
@@ -209,9 +225,7 @@ impl Ctx {
 
     /// The key was released this frame (needs `supports_key_release`).
     pub fn released(&self, key: Key) -> bool {
-        self.events
-            .iter()
-            .any(|e| matches!(e, Event::Key(k) if k.key == key && k.state == KeyState::Released))
+        self.events.iter().any(|e| matches!(e, Event::Key(k) if k.key == key && k.state == KeyState::Released))
     }
 
     /// The key is held. Exact with key-release support; otherwise true only
@@ -236,6 +250,23 @@ impl Ctx {
         self.quit = true;
     }
 
+    /// Output zoom: font pixels per screen pixel (GPU window).
+    pub fn zoom(&self) -> u32 {
+        self.zoom
+    }
+
+    /// Change the output zoom (1..=8). With `fit_window` this changes how
+    /// many cells fit; otherwise the GPU window ignores it.
+    pub fn set_zoom(&mut self, zoom: u32) {
+        self.zoom = zoom.clamp(1, ae_render::gpu::MAX_ZOOM);
+    }
+
+    /// Cell width / height (≈0.5 for typical fonts, 1.0 for square cells).
+    /// Use it to make motion and 3D projection look round.
+    pub fn cell_aspect(&self) -> f32 {
+        self.cell_aspect
+    }
+
     /// Current screen effects.
     pub fn post_fx(&self) -> PostFx {
         self.post_fx
@@ -247,12 +278,61 @@ impl Ctx {
     }
 }
 
+/// Zoom change requested by one event (Ctrl + `=`/`+`/`-`/`0`, Ctrl + wheel).
+/// `to_reset` is the step that would return to the starting zoom.
+fn zoom_step(e: &Event, to_reset: i32) -> i32 {
+    match e {
+        Event::Key(k) if k.mods.contains(Mods::CTRL) && k.state != KeyState::Released => match k.key {
+            Key::Char('=' | '+') => 1,
+            Key::Char('-') => -1,
+            Key::Char('0') => to_reset,
+            _ => 0,
+        },
+        Event::Mouse(m) if m.mods.contains(Mods::CTRL) => match m.kind {
+            MouseKind::ScrollUp => 1,
+            MouseKind::ScrollDown => -1,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
 /// Case-fold letter keys for held-key tracking.
 fn fold(key: Key) -> Key {
     match key {
         Key::Char(c) => Key::Char(c.to_ascii_lowercase()),
         k => k,
     }
+}
+
+/// Feed `AE_KEYS="frame:key ..."` presses to a headless run (scripted tests).
+/// Keys: a single character, or Up Down Left Right Enter Esc Space Tab F1..F12.
+fn scripted_keys(mut h: Headless) -> Headless {
+    let Some(spec) = env("AE_KEYS") else { return h };
+    for item in spec.split_whitespace() {
+        let Some((frame, name)) = item.split_once(':') else {
+            continue;
+        };
+        let Ok(frame) = frame.parse() else { continue };
+        let key = match name {
+            "Up" => Key::Up,
+            "Down" => Key::Down,
+            "Left" => Key::Left,
+            "Right" => Key::Right,
+            "Enter" => Key::Enter,
+            "Esc" => Key::Escape,
+            "Space" => Key::Char(' '),
+            "Tab" => Key::Tab,
+            f if f.len() > 1 && f.starts_with('F') => match f[1..].parse() {
+                Ok(n) => Key::F(n),
+                Err(_) => continue,
+            },
+            c if c.chars().count() == 1 => Key::Char(c.chars().next().unwrap()),
+            _ => continue,
+        };
+        h = h.with_event(frame, Event::press(key));
+    }
+    h
 }
 
 fn env(key: &str) -> Option<String> {
@@ -297,10 +377,12 @@ fn make_backend(config: &Config, kind: BackendKind) -> io::Result<Box<dyn Backen
             rows: config.rows,
             font: config.font.clone(),
             vsync: config.vsync,
+            fit_window: config.fit_window,
+            zoom: config.zoom,
         })
     };
     Ok(match kind {
-        BackendKind::Headless(n) => Box::new(Headless::new(n)),
+        BackendKind::Headless(n) => Box::new(scripted_keys(Headless::new(n))),
         BackendKind::Terminal => Box::new(TermBackend::new()?),
         BackendKind::Gpu => Box::new(gpu()?),
         BackendKind::Auto if has_display() => match gpu() {
@@ -343,10 +425,14 @@ pub fn run<G: Game>(mut config: Config, game: G) -> io::Result<()> {
 
 /// Run on a backend you made yourself. Returns the last frame drawn.
 pub fn run_with<G: Game>(config: &Config, mut game: G, backend: &mut dyn Backend) -> io::Result<Grid> {
-    let mut screen = Grid::filled(config.cols, config.rows, config.clear);
-    let mut ctx =
-        Ctx::new(screen.size(), backend.supports_key_release(), backend.name(), config.post_fx);
+    let fit_size = |b: &dyn Backend| b.output_cells().filter(|_| config.fit_window);
+    let initial = fit_size(backend).unwrap_or(pt(config.cols, config.rows));
+    let mut screen = Grid::filled(initial.x, initial.y, config.clear);
+    let mut ctx = Ctx::new(screen.size(), backend.supports_key_release(), backend.name(), config.post_fx);
     ctx.backend_info = backend.info();
+    ctx.zoom = backend.zoom();
+    ctx.cell_aspect = backend.cell_aspect();
+    let start_zoom = ctx.zoom;
     let mut applied_fx = config.post_fx;
     backend.set_post_fx(applied_fx);
     let frame_time = Duration::from_secs_f64(1.0 / config.fps.max(1) as f64);
@@ -362,8 +448,27 @@ pub fn run_with<G: Game>(config: &Config, mut game: G, backend: &mut dyn Backend
         if now > next_frame + frame_time {
             next_frame = now; // fell behind (debugger, slow frame): don't try to catch up
         }
-        let dt = (now - last).as_secs_f32().min(0.25);
+        let dt = if backend.fixed_step() { frame_time.as_secs_f32() } else { (now - last).as_secs_f32().min(0.25) };
         last = now;
+
+        if config.zoom_keys {
+            let mut z = ctx.zoom as i32;
+            for e in &events {
+                z += zoom_step(e, start_zoom as i32 - z);
+            }
+            ctx.set_zoom(z.max(1) as u32);
+        }
+        if ctx.zoom != backend.zoom() {
+            backend.set_zoom(ctx.zoom);
+            ctx.zoom = backend.zoom();
+        }
+        if let Some(size) = fit_size(backend)
+            && size != screen.size()
+        {
+            screen = Grid::filled(size.x, size.y, config.clear);
+            ctx.size = size;
+            events.push(Event::Resize { cols: size.x, rows: size.y });
+        }
 
         ctx.begin_frame(dt, &mut events);
         if !ctx.quit {
@@ -414,9 +519,7 @@ mod tests {
 
     #[test]
     fn scripted_input_moves_player() {
-        let mut b = Headless::new(5)
-            .with_event(1, Event::press(Key::Right))
-            .with_event(3, Event::press(Key::Right));
+        let mut b = Headless::new(5).with_event(1, Event::press(Key::Right)).with_event(3, Event::press(Key::Right));
         let last = run_with(&cfg(), Mover { p: pt(0, 0) }, &mut b).unwrap();
         assert_eq!(last.to_text(), "  @\n");
     }

@@ -7,8 +7,10 @@ edition.workspace = true
 [dependencies]
 ae_core = { path = "crates/ae_core" }
 ae_font = { path = "crates/ae_font" }
+ae_fx = { path = "crates/ae_fx" }
 ae_render = { path = "crates/ae_render" }
 ae_app = { path = "crates/ae_app" }
+ae_rogue = { path = "crates/ae_rogue" }
 
 [workspace]
 members = ["crates/*"]

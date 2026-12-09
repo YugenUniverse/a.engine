@@ -84,7 +84,10 @@ pub enum Event {
     Key(KeyEvent),
     Mouse(MouseEvent),
     /// The output area changed size (terminal columns/rows or window cells).
-    Resize { cols: i32, rows: i32 },
+    Resize {
+        cols: i32,
+        rows: i32,
+    },
     Focus(bool),
     /// Pasted text.
     Paste(String),

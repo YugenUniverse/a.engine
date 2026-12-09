@@ -23,7 +23,9 @@
 pub use ae_app as app;
 pub use ae_core as core;
 pub use ae_font as font;
+pub use ae_fx as fx;
 pub use ae_render as render;
+pub use ae_rogue as rogue;
 
 pub use ae_app::{BackendKind, Config, Ctx, FontSpec, Game, PostFx, run, run_with};
 
@@ -33,7 +35,7 @@ pub mod prelude {
     pub use ae_core::boxdraw::BoxStyle;
     pub use ae_core::geom::line;
     pub use ae_core::{
-        Blend, Cell, CellFlags, Event, Grid, Key, KeyEvent, KeyState, Layers, Mods, MouseButton,
-        MouseEvent, MouseKind, Point, Rect, Rgba, pt, rgb,
+        Array2D, Blend, Camera2D, Cell, CellFlags, Event, Grid, Key, KeyEvent, KeyState, Layers, MessageLog, Mods,
+        MouseButton, MouseEvent, MouseKind, Point, Rect, Rgba, Rng, pt, rgb,
     };
 }

@@ -1,0 +1,8 @@
+[package]
+name = "ae_rogue"
+description = "a.engine roguelike toolkit: field of view, lighting, pathfinding, map generation"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ae_core = { path = "../ae_core" }

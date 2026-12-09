@@ -58,6 +58,10 @@ impl Backend for Headless {
         false
     }
 
+    fn fixed_step(&self) -> bool {
+        true
+    }
+
     fn finished(&self) -> bool {
         self.frame >= self.frames
     }

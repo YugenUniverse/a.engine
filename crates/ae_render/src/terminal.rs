@@ -10,8 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ae_core::{
-    CellFlags, Event, Grid, Key, KeyEvent, KeyState, Mods, MouseButton, MouseEvent,
-    MouseKind, Point, Rgba, pt,
+    CellFlags, Event, Grid, Key, KeyEvent, KeyState, Mods, MouseButton, MouseEvent, MouseKind, Point, Rgba, pt,
 };
 use crossterm::{cursor, event as ct, queue, style, terminal};
 
@@ -49,9 +48,7 @@ impl ColorMode {
 /// Nearest xterm-256 palette index for an RGB color.
 pub fn rgb_to_ansi256(c: Rgba) -> u8 {
     const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
-    let nearest_level = |v: u8| {
-        (0..6).min_by_key(|&i| (LEVELS[i] as i32 - v as i32).abs()).unwrap()
-    };
+    let nearest_level = |v: u8| (0..6).min_by_key(|&i| (LEVELS[i] as i32 - v as i32).abs()).unwrap();
     let (ri, gi, bi) = (nearest_level(c.r), nearest_level(c.g), nearest_level(c.b));
     let cube = (LEVELS[ri], LEVELS[gi], LEVELS[bi]);
     let cube_idx = 16 + 36 * ri + 6 * gi + bi;
@@ -64,11 +61,7 @@ pub fn rgb_to_ansi256(c: Rgba) -> u8 {
         let d = |a: u8, b: u8| (a as i32 - b as i32).pow(2);
         d(r, c.r) + d(g, c.g) + d(b, c.b)
     };
-    if dist((gray_v, gray_v, gray_v)) < dist(cube) {
-        232 + gray_i
-    } else {
-        cube_idx as u8
-    }
+    if dist((gray_v, gray_v, gray_v)) < dist(cube) { 232 + gray_i } else { cube_idx as u8 }
 }
 
 /// Glyphs a terminal cell can safely show (no control characters).
@@ -88,6 +81,11 @@ pub struct TermRenderer {
 impl TermRenderer {
     pub fn new(mode: ColorMode, term_size: Point) -> Self {
         Self { mode, prev: None, term_size, origin: Point::ZERO }
+    }
+
+    /// Terminal size in cells.
+    pub fn term_size(&self) -> Point {
+        self.term_size
     }
 
     /// Where the grid's top-left cell is drawn in the terminal.
@@ -115,10 +113,8 @@ impl TermRenderer {
 
     pub fn render<W: Write>(&mut self, out: &mut W, grid: &Grid) -> io::Result<()> {
         let full = self.prev.as_ref().is_none_or(|p| p.size() != grid.size());
-        self.origin = pt(
-            ((self.term_size.x - grid.width()) / 2).max(0),
-            ((self.term_size.y - grid.height()) / 2).max(0),
-        );
+        self.origin =
+            pt(((self.term_size.x - grid.width()) / 2).max(0), ((self.term_size.y - grid.height()) / 2).max(0));
         if full {
             queue!(
                 out,
@@ -233,13 +229,7 @@ impl TermBackend {
 
         terminal::enable_raw_mode()?;
         let mut out = BufWriter::with_capacity(1 << 16, io::stdout());
-        queue!(
-            out,
-            terminal::EnterAlternateScreen,
-            cursor::Hide,
-            ct::EnableMouseCapture,
-            ct::EnableBracketedPaste
-        )?;
+        queue!(out, terminal::EnterAlternateScreen, cursor::Hide, ct::EnableMouseCapture, ct::EnableBracketedPaste)?;
         // Key-release events need the kitty keyboard protocol.
         let key_release = matches!(terminal::supports_keyboard_enhancement(), Ok(true));
         if key_release {
@@ -319,6 +309,10 @@ impl Backend for TermBackend {
 
     fn supports_key_release(&self) -> bool {
         self.key_release
+    }
+
+    fn output_cells(&self) -> Option<Point> {
+        Some(self.renderer.term_size())
     }
 
     fn name(&self) -> &'static str {

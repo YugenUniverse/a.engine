@@ -26,21 +26,11 @@ pub enum BoxStyle {
 }
 
 // Indexed by mask: UP=1, DOWN=2, LEFT=4, RIGHT=8.
-const LIGHT: [char; 16] = [
-    ' ', '╵', '╷', '│', '╴', '┘', '┐', '┤', '╶', '└', '┌', '├', '─', '┴', '┬', '┼',
-];
-const ROUNDED: [char; 16] = [
-    ' ', '╵', '╷', '│', '╴', '╯', '╮', '┤', '╶', '╰', '╭', '├', '─', '┴', '┬', '┼',
-];
-const HEAVY: [char; 16] = [
-    ' ', '╹', '╻', '┃', '╸', '┛', '┓', '┫', '╺', '┗', '┏', '┣', '━', '┻', '┳', '╋',
-];
-const DOUBLE: [char; 16] = [
-    ' ', '║', '║', '║', '═', '╝', '╗', '╣', '═', '╚', '╔', '╠', '═', '╩', '╦', '╬',
-];
-const ASCII: [char; 16] = [
-    ' ', '|', '|', '|', '-', '+', '+', '+', '-', '+', '+', '+', '-', '+', '+', '+',
-];
+const LIGHT: [char; 16] = [' ', '╵', '╷', '│', '╴', '┘', '┐', '┤', '╶', '└', '┌', '├', '─', '┴', '┬', '┼'];
+const ROUNDED: [char; 16] = [' ', '╵', '╷', '│', '╴', '╯', '╮', '┤', '╶', '╰', '╭', '├', '─', '┴', '┬', '┼'];
+const HEAVY: [char; 16] = [' ', '╹', '╻', '┃', '╸', '┛', '┓', '┫', '╺', '┗', '┏', '┣', '━', '┻', '┳', '╋'];
+const DOUBLE: [char; 16] = [' ', '║', '║', '║', '═', '╝', '╗', '╣', '═', '╚', '╔', '╠', '═', '╩', '╦', '╬'];
+const ASCII: [char; 16] = [' ', '|', '|', '|', '-', '+', '+', '+', '-', '+', '+', '+', '-', '+', '+', '+'];
 
 impl BoxStyle {
     fn table(self) -> &'static [char; 16] {
@@ -64,14 +54,10 @@ impl BoxStyle {
 /// ASCII `+-|` only count when `ascii` is true, so plain text such as
 /// "-" in a sentence is not treated as a line.
 pub fn decode(ch: char, ascii: bool) -> Option<u8> {
-    let tables: &[&[char; 16]] =
-        if ascii { &[&ASCII] } else { &[&LIGHT, &ROUNDED, &HEAVY, &DOUBLE] };
+    let tables: &[&[char; 16]] = if ascii { &[&ASCII] } else { &[&LIGHT, &ROUNDED, &HEAVY, &DOUBLE] };
     // A glyph can appear for several masks (`║` is a stub and a full line):
     // pick the mask with the most connections.
-    tables
-        .iter()
-        .flat_map(|t| (1u8..16).filter(move |&m| t[m as usize] == ch))
-        .max_by_key(|m| m.count_ones())
+    tables.iter().flat_map(|t| (1u8..16).filter(move |&m| t[m as usize] == ch)).max_by_key(|m| m.count_ones())
 }
 
 /// The glyph that results from adding `mask` connections to `existing`.

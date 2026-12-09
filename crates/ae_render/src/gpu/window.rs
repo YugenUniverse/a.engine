@@ -6,9 +6,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ae_core::{
-    Event, Grid, Key, KeyEvent, KeyState, Mods, MouseButton, MouseEvent, MouseKind, pt,
-};
+use ae_core::{Event, Grid, Key, KeyEvent, KeyState, Mods, MouseButton, MouseEvent, MouseKind, pt};
 use ae_font::{Atlas, FontSpec};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -31,7 +29,15 @@ pub struct WindowOptions {
     /// Prefer a vsynced present mode. The loop itself always runs at the
     /// configured fps; presents are paced by the compositor either way.
     pub vsync: bool,
+    /// The grid follows the window: resizing or zooming changes how many
+    /// cells there are. Otherwise the fixed grid is scaled to fit.
+    pub fit_window: bool,
+    /// Initial pixel zoom; 0 picks the largest that fits the monitor.
+    pub zoom: u32,
 }
+
+/// Largest pixel zoom.
+pub const MAX_ZOOM: u32 = 8;
 
 struct Gfx {
     info: String,
@@ -54,6 +60,9 @@ struct App {
     cursor: Option<(f64, f64)>,
     buttons: Vec<MouseButton>,
     viewport: Viewport,
+    /// Size of the last presented grid, in cells (for mouse mapping).
+    grid_cells: (i32, i32),
+    zoom: u32,
     /// The compositor is ready for a new frame. On Wayland a hidden window
     /// gets no frame callbacks, and presenting anyway blocks inside
     /// `eglSwapBuffers`, freezing the loop ("application not responding").
@@ -63,23 +72,48 @@ struct App {
 }
 
 impl App {
-    fn grid_px(&self) -> (u32, u32) {
-        let (cw, ch) = match (&self.gfx, &self.atlas) {
+    fn cell_px(&self) -> (u32, u32) {
+        match (&self.gfx, &self.atlas) {
             (Some(g), _) => g.renderer.cell_size(),
             (None, Some(a)) => a.cell_size(),
             _ => (8, 16),
-        };
-        (self.opts.cols as u32 * cw, self.opts.rows as u32 * ch)
-    }
-
-    fn update_viewport(&mut self) {
-        if let Some(g) = &self.gfx {
-            self.viewport = Viewport::fit(self.grid_px(), (g.config.width, g.config.height));
         }
     }
 
-    fn init(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
+    fn grid_px(&self) -> (u32, u32) {
+        let (cw, ch) = self.cell_px();
+        (self.grid_cells.0.max(1) as u32 * cw, self.grid_cells.1.max(1) as u32 * ch)
+    }
+
+    fn window_px(&self) -> (u32, u32) {
+        self.gfx.as_ref().map_or((1, 1), |g| (g.config.width, g.config.height))
+    }
+
+    fn update_viewport(&mut self) {
+        if self.gfx.is_none() {
+            return;
+        }
         let (gw, gh) = self.grid_px();
+        let (ww, wh) = self.window_px();
+        self.viewport = if self.opts.fit_window {
+            // Exact zoom; the grid was sized to fit, so only a sliver remains.
+            let (w, h) = ((gw * self.zoom) as f32, (gh * self.zoom) as f32);
+            Viewport { x: ((ww as f32 - w) / 2.0).floor().max(0.0), y: ((wh as f32 - h) / 2.0).floor().max(0.0), w, h }
+        } else {
+            Viewport::fit((gw, gh), (ww, wh))
+        };
+    }
+
+    /// Cells that fit the window at the current zoom.
+    fn fitting_cells(&self) -> (i32, i32) {
+        let (cw, ch) = self.cell_px();
+        let (ww, wh) = self.window_px();
+        (((ww / (cw * self.zoom)) as i32).max(1), ((wh / (ch * self.zoom)) as i32).max(1))
+    }
+
+    fn init(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
+        let (cw, ch) = self.cell_px();
+        let (gw, gh) = (self.opts.cols.max(1) as u32 * cw, self.opts.rows.max(1) as u32 * ch);
         // Largest integer scale that fits comfortably on the monitor.
         let scale = el
             .primary_monitor()
@@ -89,11 +123,13 @@ impl App {
                 ((s.width as f32 * 0.85 / gw as f32).min(s.height as f32 * 0.85 / gh as f32)).floor()
             })
             .unwrap_or(1.0)
-            .max(1.0) as u32;
+            .clamp(1.0, MAX_ZOOM as f32) as u32;
+        let scale = if self.opts.zoom > 0 { self.opts.zoom.min(MAX_ZOOM) } else { scale };
+        self.zoom = scale;
         let attrs = Window::default_attributes()
             .with_title(self.opts.title.clone())
             .with_inner_size(PhysicalSize::new(gw * scale, gh * scale))
-            .with_min_inner_size(PhysicalSize::new(gw / 2, gh / 2));
+            .with_min_inner_size(PhysicalSize::new(cw * 8, ch * 4));
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
         let surface = self.instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
         let adapter = pollster::block_on(self.instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -144,7 +180,7 @@ impl App {
 
     fn mouse_cell(&self) -> Option<ae_core::Point> {
         let (x, y) = self.cursor?;
-        let (cx, cy) = self.viewport.cell_at(x, y, self.opts.cols, self.opts.rows);
+        let (cx, cy) = self.viewport.cell_at(x, y, self.grid_cells.0, self.grid_cells.1);
         Some(pt(cx, cy))
     }
 }
@@ -285,9 +321,10 @@ impl GpuBackend {
         let err = |e: String| io::Error::other(e);
         let font = opts.font.load().map_err(|e| err(e.to_string()))?;
         let event_loop = EventLoop::new().map_err(|e| err(e.to_string()))?;
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
-            Box::new(event_loop.owned_display_handle()),
-        ));
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(
+            event_loop.owned_display_handle(),
+        )));
+        let (opts_cols, opts_rows) = (opts.cols, opts.rows);
         let app = App {
             opts,
             instance,
@@ -299,6 +336,8 @@ impl GpuBackend {
             cursor: None,
             buttons: Vec::new(),
             viewport: Viewport { x: 0.0, y: 0.0, w: 1.0, h: 1.0 },
+            grid_cells: (opts_cols, opts_rows),
+            zoom: 1,
             can_present: true,
         };
         let mut b = Self { event_loop, app, fx: PostFx::NONE, start: Instant::now(), exited: false };
@@ -317,15 +356,20 @@ impl GpuBackend {
         }
         Ok(b)
     }
-
 }
 
 impl Backend for GpuBackend {
     fn present(&mut self, grid: &Grid) -> io::Result<()> {
-        let Some(g) = &mut self.app.gfx else { return Ok(()) };
-        if !self.app.can_present {
-            return Ok(()); // the compositor hasn't asked for a frame (e.g. window hidden)
+        if self.app.gfx.is_none() || !self.app.can_present {
+            return Ok(()); // no window yet, or the compositor hasn't asked for a frame (hidden)
         }
+        if self.app.grid_cells != (grid.width(), grid.height()) {
+            self.app.grid_cells = (grid.width(), grid.height());
+            self.app.update_viewport();
+        }
+        let Some(g) = &mut self.app.gfx else {
+            return Ok(());
+        };
         let frame = match g.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -368,6 +412,30 @@ impl Backend for GpuBackend {
 
     fn set_post_fx(&mut self, fx: PostFx) {
         self.fx = fx;
+    }
+
+    fn output_cells(&self) -> Option<ae_core::Point> {
+        self.app.opts.fit_window.then(|| {
+            let (c, r) = self.app.fitting_cells();
+            pt(c, r)
+        })
+    }
+
+    fn zoom(&self) -> u32 {
+        self.app.zoom
+    }
+
+    fn set_zoom(&mut self, zoom: u32) {
+        let z = zoom.clamp(1, MAX_ZOOM);
+        if z != self.app.zoom {
+            self.app.zoom = z;
+            self.app.update_viewport();
+        }
+    }
+
+    fn cell_aspect(&self) -> f32 {
+        let (cw, ch) = self.app.cell_px();
+        cw as f32 / ch as f32
     }
 
     fn name(&self) -> &'static str {

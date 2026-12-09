@@ -112,9 +112,7 @@ impl FontSpec {
             "default" | "noto" => FontSpec::default_px(px.unwrap_or(DEFAULT_PX)),
             "8x8" | "builtin" | "builtin8x8" => FontSpec::builtin_8x8(),
             _ if lower.ends_with(".png") => FontSpec::sheet(name),
-            _ if lower.ends_with(".ttf") || lower.ends_with(".otf") => {
-                FontSpec::ttf(name, px.unwrap_or(DEFAULT_PX))
-            }
+            _ if lower.ends_with(".ttf") || lower.ends_with(".otf") => FontSpec::ttf(name, px.unwrap_or(DEFAULT_PX)),
             _ => return Err(bad()),
         };
         spec.cell = cell;
@@ -139,19 +137,27 @@ impl FontSpec {
 }
 
 enum Kind {
-    Ttf { font: Box<fontdue::Font>, px: f32, baseline: f32, advance: f32, cell: (u32, u32) },
+    Ttf {
+        font: Box<fontdue::Font>,
+        px: f32,
+        baseline: f32,
+        advance: f32,
+        cell: (u32, u32),
+    },
     Builtin8x8,
     /// 256 glyphs indexed by CP437 code.
-    Sheet { glyphs: Vec<Mask>, cell: (u32, u32) },
+    Sheet {
+        glyphs: Vec<Mask>,
+        cell: (u32, u32),
+    },
 }
 
 impl Kind {
     fn ttf(data: &[u8], px: f32) -> Result<Kind, FontError> {
         let font = fontdue::Font::from_bytes(data, fontdue::FontSettings::default())
             .map_err(|e| FontError::Ttf(e.to_string()))?;
-        let lm = font
-            .horizontal_line_metrics(px)
-            .ok_or_else(|| FontError::Ttf("font has no horizontal metrics".into()))?;
+        let lm =
+            font.horizontal_line_metrics(px).ok_or_else(|| FontError::Ttf("font has no horizontal metrics".into()))?;
         let advance = font.metrics('M', px).advance_width;
         let cell = (advance.round().max(1.0) as u32, (lm.ascent - lm.descent).ceil().max(1.0) as u32);
         Ok(Kind::Ttf { font: Box::new(font), px, baseline: lm.ascent.round(), advance, cell })
