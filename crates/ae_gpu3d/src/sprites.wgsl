@@ -8,7 +8,7 @@ struct SpriteStyle {
     c: vec4<f32>,   // rgb = emissive, w = style id (normal alpha, for the ASCII pass)
     d: vec4<f32>,   // rgb = tint, w = lean sensitivity
     e: vec4<f32>,   // x = root brightness (gradient; 1 = flat), y/z = fade near/far, w = fade on
-    f: vec4<f32>,   // x = first input sprite, y = count, z = first light slot (the lighting pass)
+    f: vec4<f32>,   // x = first input sprite, y = count, z = first light slot (the lighting pass), w = ground field on
 };
 
 @group(1) @binding(2) var<uniform> st: SpriteStyle;
@@ -51,13 +51,47 @@ fn value_noise(p: vec2<f32>) -> f32 {
 // Horizontal push of the wind at a point, per unit of height (same as
 // `Wind::at` on the CPU): gusts travel along the wind, plus a flutter.
 fn wind_at(p: vec3<f32>, phase: f32) -> vec3<f32> {
-    let dir = g.wind.xy;
-    let strength = g.wind.z;
-    let t = g.wind2.y;
-    let gust = value_noise(p.xz * g.wind.w - dir * t * g.wind2.x);
-    let flutter = sin(t * 2.7 + phase * 6.2831853) * g.wind2.z;
-    let push = strength * (0.25 + 0.75 * gust + flutter);
-    return vec3<f32>(dir.x, 0.0, dir.y) * push;
+    return gust_at(p) + flutter_at(phase);
+}
+
+// How hard wind `k` blows at a point, 0..1 (same as `Wind::gust`):
+// drifting gust patches mixed with rolling crests.
+fn wind_gust(k: u32, xz: vec2<f32>) -> f32 {
+    let a = g.winds[2u * k];
+    let b = g.winds[2u * k + 1u];
+    let t = g.time.x;
+    // Everything rides along with the wind.
+    let moving = xz - a.xy * t * b.x;
+    let noise = value_noise(moving * a.w);
+    if (b.z <= 0.0) {
+        return noise;
+    }
+    let warp = value_noise(moving * 0.13 + vec2<f32>(17.0)) * 3.0;
+    let phase = dot(moving, a.xy) / max(b.w, 1e-3) * 6.2831853 + warp;
+    let crest = 0.5 + 0.5 * sin(phase);
+    let rolling = crest * crest * (0.6 + 0.4 * noise);
+    return mix(noise, rolling, clamp(b.z, 0.0, 1.0));
+}
+
+// The traveling gusts of all winds (what the ground field follows).
+fn gust_at(p: vec3<f32>) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    for (var k = 0u; k < u32(g.time.y); k = k + 1u) {
+        let a = g.winds[2u * k];
+        sum = sum + vec3<f32>(a.x, 0.0, a.y) * a.z * (0.25 + 0.75 * wind_gust(k, p.xz));
+    }
+    return sum;
+}
+
+// Each blade's own flutter.
+fn flutter_at(phase: f32) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    let w = sin(g.time.x * 2.7 + phase * 6.2831853);
+    for (var k = 0u; k < u32(g.time.y); k = k + 1u) {
+        let a = g.winds[2u * k];
+        sum = sum + vec3<f32>(a.x, 0.0, a.y) * a.z * w * g.winds[2u * k + 1u].y;
+    }
+    return sum;
 }
 
 // Distance thinning: a stable per-sprite random number against the share
@@ -95,8 +129,18 @@ fn sprite_frame(pos: vec3<f32>, size: f32, phase: f32) -> SpriteFrame {
         f.up = cross(f.right, g.forward.xyz);
         f.normal = -g.forward.xyz;
     }
-    // The wind bends the top; the blade shortens a little as it leans.
-    let bend = wind_at(pos, phase) * st.b.y * size;
+    // The wind bends the top; the blade shortens a little as it leans. On
+    // the ground field the bend comes from it (gusts, ripples, trampling).
+    // (Only one of the two is worked out: the wind is the dear one.)
+    var push: vec3<f32>;
+    let fuv = field_uv(pos);
+    if (st.f.w > 0.5 && fuv.x >= 0.0) {
+        let b = textureSampleLevel(field_state, field_samp, fuv, 0.0).xy;
+        push = vec3<f32>(b.x, 0.0, b.y) + flutter_at(phase);
+    } else {
+        push = wind_at(pos, phase);
+    }
+    let bend = push * st.b.y * size;
     let lean = min(length(bend) / size, 0.9);
     f.top = pos + f.up * size * sqrt(1.0 - lean * lean) + bend;
     return f;
@@ -127,6 +171,8 @@ fn cs_sprite_light(@builtin(global_invocation_id) id: vec3<u32>) {
     var m: Mat;
     m.color = vec4<f32>(1.0, 1.0, 1.0, 0.0);
     m.emissive = vec4<f32>(st.c.rgb, 1.0);
+    // On the ground field the point light comes from its grass light map.
+    m.extra = vec4<f32>(0.0, 0.0, select(0.0, 2.0, st.f.w > 0.5), 0.0);
     // Glyph sprites are thin: light wraps around them.
     sprite_lit[out] = vec4<f32>(shade(mix(pos, f.top, 0.5), f.normal, tint, m, 1.0), 1.0);
 }

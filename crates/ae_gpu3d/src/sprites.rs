@@ -67,6 +67,10 @@ pub struct SpriteStyle {
     /// (no flicker as the camera moves). Distant blades cost the most and
     /// show the least; let the ground carry the far field. `None` = all.
     pub fade: Option<(f32, f32)>,
+    /// Read the ground field (see [`crate::GroundField`]): bend from its
+    /// simulation (gusts, ripples, trampling) and point light from its
+    /// light map. Off the field (or with none), the plain wind and lights.
+    pub field: bool,
     /// Coverage below which glyph pixels are cut out (0.5 is crisp).
     pub cutoff: f32,
     /// Multiplies every sprite's color.
@@ -89,6 +93,7 @@ impl SpriteStyle {
             gradient: 1.0,
             wind: 0.0,
             fade: None,
+            field: false,
             cutoff: 0.5,
             tint: Vec3::ONE,
             emissive: Vec3::ZERO,
@@ -99,7 +104,7 @@ impl SpriteStyle {
 
     /// Grass: upright, bent by the wind, glyph picked by lean, dark roots.
     pub fn grass(set: GlyphSetId, lean_steps: u32) -> Self {
-        Self { lean_steps, wind: 1.0, gradient: 0.35, ..Self::new(set) }
+        Self { lean_steps, wind: 1.0, gradient: 0.35, field: true, ..Self::new(set) }
     }
 
     /// Glowing particles facing the camera.
@@ -117,29 +122,63 @@ pub struct Wind {
     pub strength: f32,
     /// Gust size: higher = smaller patches of moving grass.
     pub gust_scale: f32,
-    /// How fast gusts travel (world units per second).
+    /// How fast gusts and wave crests travel (world units per second).
     pub speed: f32,
     /// Per-blade wobble on top of the gusts.
     pub flutter: f32,
+    /// How much the wind rolls in waves: 0 = patchy gusts only, 1 = long
+    /// crests sweeping across the field like swells on water (bent by the
+    /// gust noise, so they never look ruled).
+    pub waves: f32,
+    /// Distance between wave crests (world units).
+    pub wavelength: f32,
 }
 
 impl Default for Wind {
     fn default() -> Self {
-        Self { dir: Vec2::new(1.0, 0.3), strength: 0.35, gust_scale: 0.35, speed: 1.5, flutter: 0.15 }
+        Self {
+            dir: Vec2::new(1.0, 0.3),
+            strength: 0.35,
+            gust_scale: 0.35,
+            speed: 3.0,
+            flutter: 0.15,
+            waves: 0.7,
+            wavelength: 6.0,
+        }
     }
 }
 
 impl Wind {
-    pub const CALM: Wind = Wind { dir: Vec2::X, strength: 0.0, gust_scale: 0.35, speed: 0.0, flutter: 0.0 };
+    pub const CALM: Wind =
+        Wind { dir: Vec2::X, strength: 0.0, gust_scale: 0.35, speed: 0.0, flutter: 0.0, waves: 0.0, wavelength: 6.0 };
+
+    /// How hard the wind blows at `p` at time `t`, 0..1 (same formula as
+    /// the GPU): drifting gust patches mixed with rolling crests.
+    pub fn gust(&self, p: Vec3, t: f32) -> f32 {
+        let dir = self.dir.normalize_or(Vec2::X);
+        let xz = Vec2::new(p.x, p.z);
+        // Everything rides along with the wind.
+        let moving = xz - dir * t * self.speed;
+        let noise = value_noise(moving * self.gust_scale);
+        if self.waves <= 0.0 {
+            return noise;
+        }
+        // Crests across the wind, bent by a slow noise so they meander.
+        let warp = value_noise(moving * 0.13 + Vec2::splat(17.0)) * 3.0;
+        let phase = moving.dot(dir) / self.wavelength.max(1e-3) * std::f32::consts::TAU + warp;
+        let crest = 0.5 + 0.5 * phase.sin();
+        let rolling = crest * crest * (0.6 + 0.4 * noise);
+        noise + (rolling - noise) * self.waves.clamp(0.0, 1.0)
+    }
 
     /// The horizontal push at `p` at time `t`, per unit of height, for
     /// sprites with `phase` (same formula as the GPU): use it to move
-    /// other things (leaves, particles, cloth) with the same wind.
+    /// other things (leaves, particles, cloth) with the same wind. Several
+    /// winds add up: see [`crate::Gpu3D::wind_at`].
     pub fn at(&self, p: Vec3, t: f32, phase: f32) -> Vec3 {
         let dir = self.dir.normalize_or(Vec2::X);
-        let gust = value_noise(Vec2::new(p.x, p.z) * self.gust_scale - dir * t * self.speed);
         let flutter = (t * 2.7 + phase * std::f32::consts::TAU).sin() * self.flutter;
-        let push = self.strength * (0.25 + 0.75 * gust + flutter);
+        let push = self.strength * (0.25 + 0.75 * self.gust(p, t) + flutter);
         Vec3::new(dir.x, 0.0, dir.y) * push
     }
 }
@@ -217,7 +256,7 @@ impl SpriteStyleRaw {
                 Some((near, far)) => [s.gradient, near, far.max(near + 1e-3), 1.0],
                 None => [s.gradient, 0.0, 0.0, 0.0],
             },
-            f: [first as f32, count as f32, lit as f32, 0.0],
+            f: [first as f32, count as f32, lit as f32, if s.field { 1.0 } else { 0.0 }],
         }
     }
 }
@@ -260,5 +299,23 @@ mod tests {
         let (lo, hi) = pushes.iter().fold((f32::MAX, f32::MIN), |(l, h), &p| (l.min(p), h.max(p)));
         assert!(hi - lo > 0.1, "gusts should vary over the field ({lo}..{hi})");
         assert_eq!(Wind::CALM.at(Vec3::ONE, 3.0, 0.5), Vec3::ZERO);
+    }
+
+    /// Rolling crests travel downwind at the wind's speed: the gust a
+    /// moment later, further along, is the same (with patchy noise turned
+    /// off by a zero gust scale, the crests are all there is).
+    #[test]
+    fn wave_crests_roll_downwind() {
+        let w = Wind { dir: Vec2::new(1.0, 0.0), speed: 2.0, gust_scale: 0.0, waves: 1.0, ..Wind::default() };
+        for i in 0..20 {
+            let p = Vec3::new(i as f32 * 0.37, 0.0, i as f32 * 0.11);
+            let later = p + Vec3::new(2.0 * 0.5, 0.0, 0.0);
+            assert!((w.gust(p, 1.0) - w.gust(later, 1.5)).abs() < 1e-4, "crest at {p} should move downwind");
+        }
+        // And they vary across the wind's path (crests and troughs).
+        let along: Vec<f32> = (0..30).map(|i| w.gust(Vec3::new(i as f32 * 0.4, 0.0, 0.0), 0.0)).collect();
+        let (lo, hi) = along.iter().fold((f32::MAX, f32::MIN), |(l, h), &g| (l.min(g), h.max(g)));
+        // (Peaks reach 0.6 here: crests are scaled by 0.6 + 0.4 × the gust noise, 0 with it off.)
+        assert!(lo < 0.1 && hi > 0.55, "crests {lo}..{hi}");
     }
 }

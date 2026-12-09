@@ -133,6 +133,15 @@ pub struct Material {
     /// pixel output draws them (`Gpu3D::render_layer`); the screen-grid
     /// paths and the CPU renderer shade the surface plainly.
     pub glyphs: Option<SurfaceGlyphs>,
+    /// GPU (`ae_gpu3d`): take point lights from the ground field's light
+    /// map instead of trying each light per pixel: one texture read however
+    /// many small lights there are. For ground at the field's height (it
+    /// assumes an upward normal). The CPU renderer lights it as usual.
+    pub field_lit: bool,
+    /// GPU (`ae_gpu3d`): whether the surface moves with the ground field
+    /// (water waves, dents in snow or sand). Use an upward-facing, finely
+    /// divided mesh. The CPU renderer draws it flat.
+    pub field_surface: FieldSurface,
 }
 
 /// A glyph set registered with a renderer (`Gpu3D::add_glyph_set`).
@@ -208,6 +217,22 @@ impl SurfaceGlyphs {
     }
 }
 
+/// How a surface follows the GPU ground field (see `ae_gpu3d::GroundField`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum FieldSurface {
+    /// Stays as modelled.
+    #[default]
+    Solid,
+    /// Rises and falls with the water layer (ripples, splashes, swells
+    /// from the winds) and takes its normals from it. `reflect` is the
+    /// color mirrored from the sky, strongest at grazing angles (Fresnel),
+    /// so every ripple shows as a change of light.
+    Water { reflect: Vec3 },
+    /// Sinks where pushed (footprints, tracks): up to `depth` world units
+    /// at a full dent, filling back in over time.
+    Soft { depth: f32 },
+}
+
 impl Default for Material {
     fn default() -> Self {
         Self {
@@ -221,6 +246,8 @@ impl Default for Material {
             uv_scale: Vec2::ONE,
             alpha_cutoff: 0.0,
             glyphs: None,
+            field_lit: false,
+            field_surface: FieldSurface::Solid,
         }
     }
 }

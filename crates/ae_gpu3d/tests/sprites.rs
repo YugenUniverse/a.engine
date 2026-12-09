@@ -22,7 +22,7 @@ fn setup() -> Option<(GpuContext, Gpu3D)> {
     g.camera = cam;
     g.lights.clear();
     g.ambient = Vec3::ONE;
-    g.wind = Wind::CALM;
+    g.winds = vec![Wind::CALM];
     g.fit_pixels(Rect::new(0, 0, 50, 50), SIZE);
     Some((ctx, g))
 }
@@ -72,8 +72,8 @@ fn wind_lean_picks_the_matching_stroke() {
     let set = g.add_glyph_set_ordered("\\|/", 1.0).unwrap();
     // Strong steady wind to +x (to the right on screen). With no gusts the
     // push is the base 25% of the strength: the CPU formula says so too.
-    g.wind = Wind { dir: Vec2::X, strength: 3.0, gust_scale: 0.0, speed: 0.0, flutter: 0.0 };
-    assert!((g.wind.at(Vec3::ZERO, 0.0, 0.0).x - 0.75).abs() < 1e-6);
+    g.winds = vec![Wind { dir: Vec2::X, strength: 3.0, gust_scale: 0.0, speed: 0.0, flutter: 0.0, waves: 0.0, wavelength: 6.0 }];
+    assert!((g.wind_at(Vec3::ZERO, 0.0).x - 0.75).abs() < 1e-6);
     let blade = GlyphSprite::new(Vec3::ZERO, 1.0, Vec3::ONE);
     let shot = |g: &mut Gpu3D, style: &SpriteStyle, glyph: u32| {
         g.begin(Vec3::ZERO);
@@ -88,7 +88,7 @@ fn wind_lean_picks_the_matching_stroke() {
     assert_eq!(by_lean.rgba, forced.rgba, "leaning right should pick '/'");
 
     // Calm: upright, '|'.
-    g.wind = Wind::CALM;
+    g.winds = vec![Wind::CALM];
     let calm = shot(&mut g, &SpriteStyle { lean_steps: 3, ..base }, 0);
     let bar = shot(&mut g, &base, 1);
     assert_eq!(calm.rgba, bar.rgba, "no wind should pick '|'");
@@ -98,7 +98,7 @@ fn wind_lean_picks_the_matching_stroke() {
 fn batches_draw_like_frame_sprites() {
     let Some((ctx, mut g)) = setup() else { return };
     let set = g.add_glyph_set_ordered("/(|)\\", 1.0).unwrap();
-    g.wind = Wind::default();
+    g.winds = vec![Wind::default()];
     g.time = 1.3;
     let field: Vec<GlyphSprite> = (0..60)
         .map(|i| GlyphSprite {

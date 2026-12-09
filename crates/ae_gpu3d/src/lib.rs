@@ -15,19 +15,22 @@ use ae_core::{Grid, Point, Rect};
 use ae_raster::ascii::Style;
 use ae_raster::glam::{Mat3, Mat4, Vec3};
 use ae_raster::{
-    Camera3D, Fog, GlyphMapping, GlyphSetId, Light, Material, Mesh, Raster, Ray, Shadow, Texture, TextureId,
+    Camera3D, FieldSurface, Fog, GlyphMapping, GlyphSetId, Light, Material, Mesh, Raster, Ray, Shadow, Texture,
+    TextureId,
 };
 pub use ae_render::{GpuContext, Layer};
 use bytemuck::{Pod, Zeroable};
 
 mod ascii_pass;
 mod clusters;
+mod field;
 mod gbuffer;
 mod glyphs;
 mod layer_pass;
 mod sprites;
 
 use ascii_pass::AsciiPass;
+pub use field::{FieldLayers, FieldPush, GrassLayer, GroundField, MAX_FIELD_PUSHES, SoftLayer, WaterLayer};
 use gbuffer::Targets;
 use glyphs::GlyphAtlas;
 pub use glyphs::MAX_SURFACE_GLYPHS;
@@ -35,6 +38,9 @@ pub use layer_pass::Bloom;
 use layer_pass::LayerPass;
 pub use sprites::{Facing, GlyphSprite, SpriteBatch, SpriteStyle, Wind};
 use sprites::{SPRITE_LIT_STRIDE, SPRITE_STRIDE, SpriteDraw, SpriteRaw, SpriteSource, SpriteStyleRaw};
+
+/// Most winds blowing at once (see [`Gpu3D::winds`]).
+pub const MAX_WINDS: usize = 4;
 
 /// Most lights per frame (directional and point together). Point lights
 /// are culled per screen cluster, so hundreds of small ones stay cheap:
@@ -91,10 +97,12 @@ struct Globals {
     fog: [f32; 4],
     fog2: [f32; 4],
     glyph: [f32; 4],
-    wind: [f32; 4],
-    wind2: [f32; 4],
+    time: [f32; 4],
     cluster: [f32; 4],
     cluster2: [f32; 4],
+    field: [f32; 4],
+    field2: [f32; 4],
+    winds: [[f32; 4]; 2 * MAX_WINDS],
 }
 
 #[repr(C)]
@@ -119,6 +127,8 @@ struct MaterialRaw {
     glyph_uv: [f32; 4],
     ink: [f32; 4],
     paper: [f32; 4],
+    /// Field surfaces: rgb = color reflected from the sky (water).
+    surf: [f32; 4],
 }
 
 /// Where a material's glyph set lives and how big UV units are.
@@ -135,8 +145,26 @@ impl MaterialRaw {
         let mut raw = Self {
             color: [m.color.x, m.color.y, m.color.z, m.specular],
             emissive: [m.emissive.x, m.emissive.y, m.emissive.z, m.shininess],
-            extra: [if m.unlit { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
-            uv: [m.uv_scale.x, m.uv_scale.y, m.alpha_cutoff, 0.0],
+            extra: [
+                if m.unlit { 1.0 } else { 0.0 },
+                0.0,
+                if m.field_lit { 1.0 } else { 0.0 },
+                match m.field_surface {
+                    FieldSurface::Solid => 0.0,
+                    FieldSurface::Water { .. } => 1.0,
+                    FieldSurface::Soft { .. } => 2.0,
+                },
+            ],
+            uv: [
+                m.uv_scale.x,
+                m.uv_scale.y,
+                m.alpha_cutoff,
+                if let FieldSurface::Soft { depth } = m.field_surface { depth } else { 0.0 },
+            ],
+            surf: match m.field_surface {
+                FieldSurface::Water { reflect } => [reflect.x, reflect.y, reflect.z, 0.0],
+                _ => [0.0; 4],
+            },
             glyph: [0.0; 4],
             glyph2: [0.0; 4],
             glyph_uv: [0.0; 4],
@@ -201,8 +229,14 @@ pub struct Gpu3D {
     /// The biggest single lever on a weak GPU; drive it from frame time
     /// for dynamic resolution.
     pub render_scale: f32,
-    /// The wind bending glyph sprites.
-    pub wind: Wind,
+    /// The ground field grass and field-lit ground read (bend and point
+    /// light per cell; see [`GroundField`]). `None` = off.
+    pub field: Option<GroundField>,
+    /// The winds blowing (up to [`MAX_WINDS`]; they add up): grass,
+    /// flowers, the ground field and water all follow them. A steady
+    /// breeze plus a crossing gusty one, a whirl from a spell… Empty =
+    /// calm.
+    pub winds: Vec<Wind>,
     /// Seconds, for the wind (set it from the game clock each frame).
     pub time: f32,
     pub stats: Stats,
@@ -238,7 +272,15 @@ pub struct Gpu3D {
     pipe_shadow: wgpu::RenderPipeline,
     shadow_layout: wgpu::BindGroupLayout,
     /// The shadow map (size, depth view, bind group for the scene pass).
-    shadow_target: (u32, wgpu::TextureView, wgpu::BindGroup),
+    shadow_target: (u32, wgpu::TextureView),
+    /// Group 2, the environment: shadow map and ground field, one bind group
+    /// per field state texture (the simulation ping-pongs between them).
+    env: [wgpu::BindGroup; 2],
+    shadow_cmp: wgpu::Sampler,
+    linear: wgpu::Sampler,
+    /// 1×1 stand-ins while there is no ground field.
+    field_dummy: wgpu::TextureView,
+    field_pass: field::FieldPass,
     /// The pixel output: copy (+ bloom) passes, and the layer texture.
     layer_pass: LayerPass,
     layer: Option<(wgpu::Texture, Layer)>,
@@ -390,6 +432,17 @@ impl Gpu3D {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                env_texture(2),
+                env_texture(3),
+                env_texture(4),
+                env_texture(6),
+                env_texture(7),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT.union(wgpu::ShaderStages::COMPUTE),
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let glyph_atlas = GlyphAtlas::new(&device);
@@ -507,7 +560,21 @@ impl Gpu3D {
             multiview_mask: None,
             cache: None,
         });
-        let shadow_target = make_shadow_target(&device, &shadow_layout, 1);
+        let shadow_target = make_shadow_target(&device, 1);
+        let shadow_cmp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ae shadow compare"),
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default() // nearest, clamp to edge
+        });
+        let linear = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ae ground field"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let field_dummy = field_dummy(&device, &queue);
+        let env = [0, 1]
+            .map(|_| env_bind(&device, &shadow_layout, &shadow_target.1, &shadow_cmp, &linear, [&field_dummy; 5]));
         let buf = |label, size, usage| {
             device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
         };
@@ -532,6 +599,7 @@ impl Gpu3D {
         let bind = Self::make_bind(&device, &bind_layout, &globals, &lights_buf, &materials_buf, &clusters_buf);
         let light_globals_bind =
             light_globals_bind(&device, &light_globals_layout, &globals, &lights_buf, &clusters_buf);
+        let field_pass = field::FieldPass::new(&device, &light_globals_layout);
         let ascii = AsciiPass::new(&device);
         let layer_pass = LayerPass::new(&device);
         let white = make_texture(&device, &queue, &tex_layout, &sampler, &Texture::solid(ae_raster::glam::Vec4::ONE));
@@ -575,8 +643,13 @@ impl Gpu3D {
             pipe_shadow,
             shadow_layout,
             shadow_target,
+            env,
+            shadow_cmp,
+            linear,
+            field_dummy,
+            field: None,
             bloom: None,
-            wind: Wind::default(),
+            winds: vec![Wind::default()],
             time: 0.0,
             layer_pass,
             layer: None,
@@ -598,6 +671,7 @@ impl Gpu3D {
             render_scale: 1.0,
             out_size: (1, 1),
             pipe_sprite_light,
+            field_pass,
             sprite_light_layout,
             light_globals_layout,
             light_globals_bind,
@@ -872,12 +946,28 @@ impl Gpu3D {
             (Some(s), Some((i, dir))) => {
                 let size = s.resolution();
                 if self.shadow_target.0 != size {
-                    self.shadow_target = make_shadow_target(&self.device, &self.shadow_layout, size);
+                    self.shadow_target = make_shadow_target(&self.device, size);
+                    self.rebuild_env();
                 }
                 let off = s.normal_offset * s.texel_world();
                 (s.view_proj(dir), [1.0, s.depth_bias(), off, s.strength], [i as f32, size as f32, 0.0, 0.0])
             }
             _ => (Mat4::IDENTITY, [0.0; 4], [0.0; 4]),
+        };
+        let (field, field2) = match self.field {
+            Some(f) => {
+                if self.field_pass.ensure(&self.device, &f) {
+                    self.rebuild_env();
+                }
+                self.field_pass.prepare(&self.queue, &f, self.time);
+                let o = f.origin();
+                let cells = f.resolution.clamp(8, 2048) as f32;
+                ([o.x, o.y, f.size.max(1e-3), 1.0], [f.height, cells, f.water.swell, 0.0])
+            }
+            None => {
+                self.field_pass.pushes.clear();
+                ([0.0; 4], [0.0; 4])
+            }
         };
         let (fog, fog2) = match self.fog {
             Some(f) => ([f.color.x, f.color.y, f.color.z, f.density], [f.start, 1.0, 0.0, 0.0]),
@@ -895,13 +985,20 @@ impl Gpu3D {
             fog,
             fog2,
             glyph: [if self.glyph_pass { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
-            wind: {
-                let d = self.wind.dir.normalize_or(ae_raster::glam::Vec2::X);
-                [d.x, d.y, self.wind.strength, self.wind.gust_scale]
-            },
-            wind2: [self.wind.speed, self.time, self.wind.flutter, 0.0],
+            time: [self.time, self.winds.len().min(MAX_WINDS) as f32, 0.0, 0.0],
             cluster,
             cluster2: [cluster2[0], cluster2[1], 0.0, 0.0],
+            field,
+            field2,
+            winds: {
+                let mut w = [[0.0; 4]; 2 * MAX_WINDS];
+                for (k, wind) in self.winds.iter().take(MAX_WINDS).enumerate() {
+                    let d = wind.dir.normalize_or(ae_raster::glam::Vec2::X);
+                    w[2 * k] = [d.x, d.y, wind.strength, wind.gust_scale];
+                    w[2 * k + 1] = [wind.speed, wind.flutter, wind.waves, wind.wavelength];
+                }
+                w
+            },
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         if !lights.is_empty() {
@@ -997,7 +1094,7 @@ impl Gpu3D {
         }
         pass.set_pipeline(&self.pipe_sprite);
         pass.set_bind_group(0, &self.bind, &[]);
-        pass.set_bind_group(2, &self.shadow_target.2, &[]);
+        pass.set_bind_group(2, self.env_bind(), &[]);
         pass.set_bind_group(3, &self.glyph_atlas.bind, &[]);
         for d in &self.sprite_draws {
             let offset = (d.style as u64 * self.sprite_style_align) as u32;
@@ -1018,7 +1115,11 @@ impl Gpu3D {
     }
 
     /// Record the shadow pass (when shadows are on) and the scene pass.
-    fn encode_scene(&self, encoder: &mut wgpu::CommandEncoder) {
+    fn encode_scene(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        // The ground field steps first: everything after reads its state.
+        if self.field.is_some() {
+            self.field_pass.encode(encoder, &self.light_globals_bind);
+        }
         if self.shadow.is_some() && self.shadow_target.0 > 1 {
             self.encode_shadow(encoder);
         }
@@ -1063,11 +1164,42 @@ impl Gpu3D {
         });
         pass.set_pipeline(&self.pipe_sprite_light);
         pass.set_bind_group(0, &self.light_globals_bind, &[]);
-        pass.set_bind_group(2, &self.shadow_target.2, &[]);
+        pass.set_bind_group(2, self.env_bind(), &[]);
         for (d, bind) in self.sprite_draws.iter().zip(&binds) {
             let offset = (d.style as u64 * self.sprite_style_align) as u32;
             pass.set_bind_group(1, bind, &[offset]);
             pass.dispatch_workgroups(d.count.div_ceil(64), 1, 1);
+        }
+    }
+
+    /// Group 2 with the latest field state (the step just run wrote it).
+    fn env_bind(&self) -> &wgpu::BindGroup {
+        &self.env[if self.field.is_some() { self.field_pass.current } else { 0 }]
+    }
+
+    fn rebuild_env(&mut self) {
+        let make = |k: usize| {
+            let views = match &self.field_pass.textures {
+                Some(t) => [&t.state[k], &t.light_grass, &t.light_ground, &t.trample[k], &t.water[k]],
+                None => [&self.field_dummy; 5],
+            };
+            env_bind(&self.device, &self.shadow_layout, &self.shadow_target.1, &self.shadow_cmp, &self.linear, views)
+        };
+        self.env = [make(0), make(1)];
+    }
+
+    /// The summed push of all winds at `p` (CPU twin of the shaders): move
+    /// particles, leaves or cloth with the same wind as the grass.
+    pub fn wind_at(&self, p: Vec3, phase: f32) -> Vec3 {
+        self.winds.iter().take(MAX_WINDS).map(|w| w.at(p, self.time, phase)).sum()
+    }
+
+    /// Bend the ground field this frame (see [`FieldPush`]): call every
+    /// frame while the push lasts (a foot on the grass, a passing cart).
+    /// Up to [`MAX_FIELD_PUSHES`] per frame; ignored with no field.
+    pub fn push_field(&mut self, push: FieldPush) {
+        if self.field.is_some() && self.field_pass.pushes.len() < MAX_FIELD_PUSHES {
+            self.field_pass.pushes.push(push);
         }
     }
 
@@ -1145,7 +1277,7 @@ impl Gpu3D {
             multiview_mask: None,
         });
         pass.set_bind_group(0, &self.bind, &[]);
-        pass.set_bind_group(2, &self.shadow_target.2, &[]);
+        pass.set_bind_group(2, self.env_bind(), &[]);
         pass.set_bind_group(3, &self.glyph_atlas.bind, &[]);
         // Sprites first: grass is cheap to shade (lit per vertex) and hides
         // much of the ground, which the depth test then skips shading.
@@ -1359,11 +1491,7 @@ fn make_texture(
 }
 
 /// A square depth texture for the shadow map and its bind group.
-fn make_shadow_target(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    size: u32,
-) -> (u32, wgpu::TextureView, wgpu::BindGroup) {
+fn make_shadow_target(device: &wgpu::Device, size: u32) -> (u32, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("ae shadow map"),
         size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
@@ -1375,21 +1503,70 @@ fn make_shadow_target(
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
-    let view = tex.create_view(&Default::default());
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("ae shadow compare"),
-        compare: Some(wgpu::CompareFunction::LessEqual),
-        ..Default::default() // nearest, clamp to edge
-    });
-    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("ae shadow map"),
+    (size, tex.create_view(&Default::default()))
+}
+
+fn env_texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT.union(wgpu::ShaderStages::COMPUTE),
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+/// Group 2: shadow map + compare sampler, ground field state, light maps,
+/// sampler, dents and water.
+fn env_bind(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    shadow: &wgpu::TextureView,
+    cmp: &wgpu::Sampler,
+    linear: &wgpu::Sampler,
+    field: [&wgpu::TextureView; 5],
+) -> wgpu::BindGroup {
+    let view = |v| wgpu::BindingResource::TextureView(v);
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("ae environment"),
         layout,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+            wgpu::BindGroupEntry { binding: 0, resource: view(shadow) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(cmp) },
+            wgpu::BindGroupEntry { binding: 2, resource: view(field[0]) },
+            wgpu::BindGroupEntry { binding: 3, resource: view(field[1]) },
+            wgpu::BindGroupEntry { binding: 4, resource: view(field[2]) },
+            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(linear) },
+            wgpu::BindGroupEntry { binding: 6, resource: view(field[3]) },
+            wgpu::BindGroupEntry { binding: 7, resource: view(field[4]) },
         ],
-    });
-    (size, view, bind)
+    })
+}
+
+/// A 1×1 zero texture standing in for the field maps when there is none.
+fn field_dummy(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    use wgpu::util::DeviceExt;
+    device
+        .create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("ae no field"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &[0u8; 8],
+        )
+        .create_view(&Default::default())
 }
 
 fn sprite_pipeline(

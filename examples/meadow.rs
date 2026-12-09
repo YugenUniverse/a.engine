@@ -1,29 +1,44 @@
 //! A night meadow in glyphs (M4 style test, first part): wind-swept stroke
-//! grass with flowers, a mossy stone pillar in surface glyphs, a campfire
+//! grass with flowers, a mossy stone pillar in surface glyphs, two fires
 //! with rising embers and warm glow, fireflies that each light the grass
-//! around them (clustered point lights), a glyph moon and fog.
+//! around them (clustered point lights), a glyph moon and fog. The grass
+//! and ground read a ground field: the grass sways as one fluid-like layer,
+//! and a wandering `@` with a lantern tramples a trail through it. A pond
+//! on the same field ripples where stones and water bugs land, and swells
+//! roll along with each wind.
 //!
 //!     cargo run --release --example meadow
 //!
 //! Mouse: drag to orbit, wheel to zoom (from the whole field down to single
-//! glyphs). w: wind (calm / breeze / gale) · g: grass on/off · l: firefly
-//! and ember lights on/off · r: render scale (100 / 75 / 50% of the window
+//! glyphs). w: wind (calm / breeze / gale) · x: a second, crossing wind ·
+//! g: grass on/off · l: firefly and ember lights on/off · e: shockwave from
+//! the walker · p: throw a stone into the pond · r: render scale (100 / 75 / 50% of the window
 //! pixels; 75% by default) · b: bloom · f: fog · space: pause · q: quit.
 //!
 //! Needs the GPU window (the picture goes straight to the screen); in a
 //! terminal it says so and quits.
 
-use aengine::gpu3d::{Bloom, GlyphSprite, Gpu3D, MeshId, SpriteBatch, SpriteStyle, Wind};
+use aengine::gpu3d::{
+    Bloom, Facing, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId, SpriteBatch,
+    SpriteStyle, WaterLayer, Wind,
+};
 use aengine::prelude::*;
-use aengine::raster::glam::{Mat4, Vec3, Vec4};
+use aengine::raster::glam::{Mat4, Vec2, Vec3, Vec4};
 use aengine::raster::{
-    Fog, GlyphMapping, GlyphSetId, Light, Material, Mesh, Orbit, Shadow, SurfaceGlyphs, Texture, TextureId,
+    FieldSurface, Fog, GlyphMapping, GlyphSetId, Light, Material, Mesh, Orbit, Shadow, SurfaceGlyphs, Texture,
+    TextureId, Vertex,
 };
 
 const GRASS: usize = 90_000;
 const FIELD: f32 = 14.0;
-const FIRE: Vec3 = Vec3::new(-1.6, 0.0, 1.2);
+/// The campfire, and a bonfire on the far shore of the pond (its light
+/// falls across the water toward the camera, where water mirrors it).
+const FIRES: [Vec3; 2] = [Vec3::new(-1.6, 0.0, 1.2), Vec3::new(-9.2, 0.0, -4.7)];
 const PILLAR: Vec3 = Vec3::new(2.2, 0.0, -1.5);
+const POND: Vec3 = Vec3::new(-7.6, 0.0, -2.0);
+/// Seconds a thrown stone is in the air.
+const FLIGHT: f32 = 0.9;
+const POND_RADIUS: f32 = 2.4;
 const FIREFLIES: usize = 140;
 const SCALES: [f32; 3] = [1.0, 0.75, 0.5];
 
@@ -40,9 +55,18 @@ impl Rng {
     }
 }
 
+/// A stone the walker throws into the pond.
+struct Stone {
+    from: Vec3,
+    to: Vec2,
+    t0: f32,
+}
+
 struct Scene {
     r: Gpu3D,
     ground: MeshId,
+    pond: MeshId,
+    water: GlyphSetId,
     pillar: MeshId,
     rock: MeshId,
     moon: MeshId,
@@ -51,6 +75,9 @@ struct Scene {
     grass_set: GlyphSetId,
     flower_set: GlyphSetId,
     spark_set: GlyphSetId,
+    walker_set: GlyphSetId,
+    /// `o` for stones, then droplets.
+    throw_set: GlyphSetId,
     ramp: GlyphSetId,
     stone: GlyphSetId,
     soil: GlyphSetId,
@@ -70,6 +97,12 @@ struct Meadow {
     bloom: bool,
     fog: bool,
     paused: bool,
+    /// When the last shockwave started.
+    blast: Option<f32>,
+    crosswind: bool,
+    /// Stones in the air or just landed.
+    stones: Vec<Stone>,
+    rng: Rng,
     t: f32,
 }
 
@@ -88,9 +121,12 @@ impl Scene {
         let grass_set = r.add_glyph_set_ordered("\\|/(|)`!'", 0.4)?;
         let flower_set = r.add_glyph_set_ordered("*.o+", 1.0)?;
         let spark_set = r.add_glyph_set_ordered("*'.^,", 1.2)?;
+        let walker_set = r.add_glyph_set_ordered("@", 1.6)?;
+        let throw_set = r.add_glyph_set_ordered("o'.,", 1.3)?;
         let ramp = r.add_glyph_set_weighted(" .:-=+*#%@", 1.5)?;
         let stone = r.add_glyph_set_weighted(" .,:;-=+*%#&$@WMQB8bdpqNDO0", 1.5)?;
         let soil = r.add_glyph_set_weighted(" .,'`:;", 1.0)?;
+        let water = r.add_glyph_set_weighted(" .-~=", 1.4)?;
         let moss = r.add_texture(&moss_texture());
 
         let mut rng = Rng(7);
@@ -99,7 +135,7 @@ impl Scene {
         while grass.len() < GRASS {
             let p = Vec3::new(rng.range(-FIELD, FIELD), 0.0, rng.range(-FIELD, FIELD));
             // Clearings around the fire and the pillar.
-            if p.distance(FIRE) < 1.3 || p.distance(PILLAR) < 1.25 {
+            if FIRES.iter().any(|f| p.distance(*f) < 1.3) || p.distance(PILLAR) < 1.25 || p.distance(POND) < POND_RADIUS + 0.15 {
                 continue;
             }
             // Mostly deep green, some lighter, a few dry yellow-green.
@@ -125,7 +161,9 @@ impl Scene {
             }
         }
         Ok(Self {
-            ground: r.upload(&Mesh::plane(FIELD * 2.0, 1)),
+            ground: r.upload(&ground_mesh()),
+            pond: r.upload(&disc(POND_RADIUS, 48, 160)),
+            water,
             pillar: r.upload(&Mesh::cylinder(0.8, 3.6, 32)),
             rock: r.upload(&Mesh::cube(1.0)),
             moon: r.upload(&Mesh::sphere(1.0, 32, 20)),
@@ -135,6 +173,8 @@ impl Scene {
             grass_set,
             flower_set,
             spark_set,
+            walker_set,
+            throw_set,
             ramp,
             stone,
             soil,
@@ -148,7 +188,7 @@ impl Meadow {
         Self {
             scene: None,
             error: None,
-            orbit: Orbit { distance: 9.0, pitch: -0.55, yaw: 0.6, target: Vec3::new(0.0, 0.6, 0.0), ..Orbit::default() },
+            orbit: Orbit { distance: 10.0, pitch: -0.55, yaw: 0.6, target: Vec3::new(-2.4, 0.6, -0.8), ..Orbit::default() },
             drag: None,
             wind: 1,
             grass_on: true,
@@ -157,17 +197,82 @@ impl Meadow {
             bloom: true,
             fog: true,
             paused: false,
+            blast: None,
+            crosswind: false,
+            stones: Vec::new(),
+            rng: Rng(99),
             t: 0.0,
         }
     }
 }
 
-fn wind(level: usize) -> Wind {
-    match level {
+/// Where the walker is at time `t`, and which way it heads: a slow loop
+/// around the fire and the pillar, swaying a little.
+fn walker_at(t: f32) -> (Vec3, Vec3) {
+    let at = |t: f32| {
+        let a = t * 0.16;
+        Vec3::new(a.cos() * 4.2 + (a * 3.0).sin() * 0.8, 0.0, a.sin() * 3.4 + (a * 2.0).cos() * 0.6)
+    };
+    let p = at(t);
+    (p, (at(t + 0.05) - p).normalize_or(Vec3::X))
+}
+
+/// The meadow floor: flat, with a smooth bowl dug for the pond.
+fn ground_mesh() -> Mesh {
+    let mut m = Mesh::plane(FIELD * 2.0, 200);
+    for v in &mut m.vertices {
+        let d = Vec2::new(v.pos.x - POND.x, v.pos.z - POND.z).length() / (POND_RADIUS + 0.3);
+        if d < 1.0 {
+            v.pos.y -= 0.45 * (1.0 - d * d).powi(2);
+        }
+    }
+    m.compute_normals(true);
+    m
+}
+
+/// A flat disc (radius, rings, segments) facing up: a surface fine enough
+/// for the water to move.
+fn disc(radius: f32, rings: u32, segments: u32) -> Mesh {
+    let mut m = Mesh::default();
+    for j in 0..=rings {
+        let r = radius * j as f32 / rings as f32;
+        for i in 0..=segments {
+            let a = std::f32::consts::TAU * i as f32 / segments as f32;
+            let p = Vec3::new(a.cos() * r, 0.0, -a.sin() * r);
+            m.vertices.push(Vertex::new(p, Vec3::Y).with_uv(Vec2::new(p.x, p.z) / (2.0 * radius) + 0.5));
+        }
+    }
+    let w = segments + 1;
+    for j in 0..rings {
+        for i in 0..segments {
+            let (a, b, c, d) = (j * w + i, j * w + i + 1, (j + 1) * w + i + 1, (j + 1) * w + i);
+            m.indices.extend([a, d, c, a, c, b]);
+        }
+    }
+    m
+}
+
+/// The winds: the main one at `level`, and with `cross` a second, gusty
+/// wind crossing it at an angle (their gusts and swells add up).
+fn winds(level: usize, cross: bool) -> Vec<Wind> {
+    let main = match level {
         0 => Wind { strength: 0.08, flutter: 0.05, ..Wind::default() },
         1 => Wind::default(),
-        _ => Wind { strength: 0.9, speed: 4.0, gust_scale: 0.25, flutter: 0.25, ..Wind::default() },
+        _ => Wind { strength: 0.9, speed: 5.0, gust_scale: 0.25, flutter: 0.25, wavelength: 9.0, ..Wind::default() },
+    };
+    let mut w = vec![main];
+    if cross {
+        w.push(Wind {
+            dir: Vec2::new(-0.4, 1.0),
+            strength: 0.25,
+            speed: 2.2,
+            gust_scale: 0.5,
+            waves: 0.4,
+            wavelength: 3.5,
+            ..Wind::default()
+        });
     }
+    w
 }
 
 impl Game for Meadow {
@@ -202,6 +307,23 @@ impl Game for Meadow {
         }
         if ctx.pressed(Key::Char('f')) {
             self.fog = !self.fog;
+        }
+        if ctx.pressed(Key::Char('e')) {
+            self.blast = Some(self.t);
+        }
+        if ctx.pressed(Key::Char('x')) {
+            self.crosswind = !self.crosswind;
+        }
+        if ctx.pressed(Key::Char('p')) {
+            // The walker throws it from the hand, at a random spot in the pond.
+            let a = self.rng.range(0.0, std::f32::consts::TAU);
+            let d = POND_RADIUS * 0.6 * self.rng.next().sqrt();
+            let (walker, _) = walker_at(self.t);
+            self.stones.push(Stone {
+                from: walker + Vec3::Y * 0.35,
+                to: Vec2::new(POND.x + a.cos() * d, POND.z + a.sin() * d),
+                t0: self.t,
+            });
         }
         if ctx.pressed(Key::Char(' ')) {
             self.paused = !self.paused;
@@ -246,13 +368,14 @@ impl Game for Meadow {
         let on = |b: bool| if b { "on" } else { "off" };
         let hud = format!(
             " meadow · [#fff]{}[/] fps · {}k glyph sprites · {} lights in view · [#fff]drag[/] orbit · \
-             [#fff]wheel[/] zoom · [#fff]w[/] wind [#8cf]{}[/] · [#fff]g[/] grass [#8cf]{}[/] · \
-             [#fff]l[/] small lights [#8cf]{}[/] · [#fff]r[/] resolution [#8cf]{}%[/] · [#fff]b[/] bloom [#8cf]{}[/] · \
+             [#fff]wheel[/] zoom · [#fff]w[/] wind [#8cf]{}[/] · [#fff]x[/] crosswind [#8cf]{}[/] · [#fff]g[/] grass [#8cf]{}[/] · \
+             [#fff]l[/] small lights [#8cf]{}[/] · [#fff]e[/] shockwave · [#fff]p[/] stone · [#fff]r[/] resolution [#8cf]{}%[/] · [#fff]b[/] bloom [#8cf]{}[/] · \
              [#fff]f[/] fog [#8cf]{}[/] · [#fff]space[/] pause · [#fff]q[/] quit ",
             ctx.fps().round(),
             sc.r.stats.sprites / 1000,
             sc.r.stats.point_lights,
             ["calm", "breeze", "gale"][self.wind],
+            on(self.crosswind),
             on(self.grass_on),
             on(self.small_lights),
             (SCALES[self.scale] * 100.0) as u32,
@@ -275,17 +398,67 @@ impl Meadow {
         r.render_scale = SCALES[self.scale];
         r.fit_pixels(view, px);
         r.time = t;
-        r.wind = wind(self.wind);
+        r.winds = winds(self.wind, self.crosswind);
         r.bloom = self.bloom.then_some(Bloom { threshold: 0.55, radius: 0.045, strength: 2.2 });
         r.fog = self.fog.then_some(Fog { color: Vec3::new(0.02, 0.03, 0.07), density: 0.035, start: 9.0 });
         r.shadow = Some(Shadow { center: Vec3::ZERO, radius: 10.0, resolution: 1024, ..Shadow::default() });
         let flicker = 1.0 + 0.12 * (t * 13.0).sin() * (t * 7.3).cos() + 0.06 * (t * 23.0).sin();
         let moon_dir = Vec3::new(0.45, -0.6, 0.65).normalize();
-        r.lights = vec![
-            Light::Directional { dir: moon_dir, color: Vec3::new(0.32, 0.4, 0.62) },
-            Light::Point { pos: FIRE + Vec3::Y * 0.5, color: Vec3::new(2.0, 0.9, 0.35) * flicker, range: 8.0 },
-        ];
+        r.lights = vec![Light::Directional { dir: moon_dir, color: Vec3::new(0.32, 0.4, 0.62) }];
+        for (k, fire) in FIRES.iter().enumerate() {
+            // Each fire flickers on its own beat.
+            let f = if k == 0 { flicker } else { 1.0 + 0.12 * (t * 11.0).sin() * (t * 6.1).cos() + 0.06 * (t * 19.0).sin() };
+            r.lights.push(Light::Point { pos: *fire + Vec3::Y * 0.5, color: Vec3::new(2.0, 0.9, 0.35) * f, range: 8.0 });
+        }
         r.ambient = Vec3::new(0.05, 0.06, 0.1);
+        // The ground field under the whole meadow: grass sways as one
+        // layer, trampled grass recovers, point lights summed per cell.
+        // The pond's water lives on the same field.
+        r.field = Some(GroundField {
+            size: FIELD * 2.0 + 2.0,
+            resolution: 256,
+            grass: GrassLayer { recovery: 0.2, ..GrassLayer::default() },
+            water: WaterLayer { swell: 0.06, splash: 1.6, damping: 0.25, ..WaterLayer::default() },
+            ..GroundField::default()
+        });
+
+        // The walker: an `@` with a lantern wandering a loop through the
+        // grass, trampling it at its feet.
+        let (walker, heading) = walker_at(t);
+        r.push_field(FieldPush::radial(Vec2::new(walker.x, walker.z), 0.45, 6.0).on(FieldLayers::GRASS));
+        if let Some(t0) = self.blast {
+            let age = t - t0;
+            if (0.0..0.35).contains(&age) {
+                let at = Vec2::new(walker.x, walker.z);
+                let radius = 0.5 + age * 16.0;
+                // It flattens grass; water only feels its front arriving: a
+                // wave rolls in from the shore facing the blast.
+                r.push_field(FieldPush::radial(at, radius, 30.0).on(FieldLayers::GRASS | FieldLayers::SOFT));
+                let pond = Vec2::new(POND.x, POND.z);
+                let shore = pond + (at - pond).normalize_or(Vec2::X) * (POND_RADIUS - 0.4);
+                if (radius - shore.distance(at)).abs() < 0.6 {
+                    r.push_field(FieldPush::radial(shore, 0.5, 8.0).on(FieldLayers::WATER));
+                }
+            }
+        }
+        // Stones land with a splash for a few frames; water bugs tap the
+        // surface now and then.
+        self.stones.retain(|s| t - s.t0 < FLIGHT + 1.0);
+        for s in &self.stones {
+            if (FLIGHT..FLIGHT + 0.08).contains(&(t - s.t0)) {
+                r.push_field(FieldPush::radial(s.to, 0.35, 14.0).on(FieldLayers::WATER));
+            }
+        }
+        if !self.paused && self.rng.next() < 0.04 {
+            let a = self.rng.range(0.0, std::f32::consts::TAU);
+            let d = POND_RADIUS * 0.85 * self.rng.next().sqrt();
+            let at = Vec2::new(POND.x + a.cos() * d, POND.z + a.sin() * d);
+            r.push_field(FieldPush::radial(at, 0.12, 4.0).on(FieldLayers::WATER));
+        }
+        // Held out to the side, at hip height.
+        let side = Vec3::new(-heading.z, 0.0, heading.x);
+        let lantern = walker + side * 0.3 + heading * 0.1 + Vec3::new(0.0, 0.22, 0.0);
+        r.lights.push(Light::Point { pos: lantern, color: Vec3::new(1.6, 1.1, 0.55), range: 3.0 });
 
         r.begin(Vec3::new(0.01, 0.012, 0.03));
         let sg = |set, size| SurfaceGlyphs::new(set, size);
@@ -294,8 +467,25 @@ impl Meadow {
             Mat4::IDENTITY,
             &Material {
                 specular: 0.0,
+                field_lit: true,
                 glyphs: Some(sg(sc.soil, 0.12).colors(Vec3::splat(1.3), Vec3::splat(0.35))),
                 ..Material::color(Vec3::new(0.16, 0.26, 0.12))
+            },
+        );
+        // The pond: dark water whose surface and normals come from the
+        // field (ripples, swells), glinting under the moon.
+        r.draw(
+            sc.pond,
+            Mat4::from_translation(POND - Vec3::Y * 0.12),
+            &Material {
+                // Lit per pixel (not from the field's light map, which is
+                // diffuse only): the fires and the moon glint in it.
+                specular: 0.6,
+                shininess: 40.0,
+                // The night sky mirrored at grazing angles.
+                field_surface: FieldSurface::Water { reflect: Vec3::new(0.16, 0.22, 0.38) },
+                glyphs: Some(sg(sc.water, 0.11).colors(Vec3::splat(2.2), Vec3::splat(0.45))),
+                ..Material::color(Vec3::new(0.12, 0.26, 0.42))
             },
         );
         // The pillar: inscribed stone, moss creeping up from the base.
@@ -309,10 +499,10 @@ impl Meadow {
                 ..Material::default()
             },
         );
-        // Stones ringing the fire.
-        for i in 0..7 {
+        // Stones ringing the fires.
+        for i in 0..14 {
             let a = i as f32 / 7.0 * std::f32::consts::TAU;
-            let p = FIRE + Vec3::new(a.cos(), 0.08, a.sin()) * 0.55;
+            let p = FIRES[i / 7] + Vec3::new(a.cos(), 0.08, a.sin()) * 0.55;
             let m = Mat4::from_translation(p) * Mat4::from_rotation_y(a * 1.7) * Mat4::from_scale(Vec3::splat(0.22));
             r.draw(
                 sc.rock,
@@ -339,36 +529,86 @@ impl Meadow {
         if self.grass_on {
             let grass = SpriteStyle { fade: Some((7.0, 16.0)), ..SpriteStyle::grass(sc.grass_set, 3) };
             r.draw_sprite_batch(sc.grass, &grass);
-            let flowers = SpriteStyle { wind: 0.7, fade: Some((7.0, 16.0)), ..SpriteStyle::new(sc.flower_set) };
+            let flowers =
+                SpriteStyle { wind: 0.7, fade: Some((7.0, 16.0)), field: true, ..SpriteStyle::new(sc.flower_set) };
             r.draw_sprite_batch(sc.flowers, &flowers);
         }
 
-        // Embers: rise, drift with the wind, cool from yellow to red.
+        // Embers: rise, drift with the wind, cool from yellow to red. The
+        // first 90 of each fire are embers (the hottest light the ground).
         let mut embers = Vec::new();
-        for i in 0..90 {
-            let seed = (i as f32 * 0.6180339).fract();
-            let life = (t * (0.35 + seed * 0.4) + seed * 7.0).fract();
-            let drift = r.wind.at(FIRE, t, seed) * life * 2.0;
-            let swirl = Vec3::new((t * 3.0 + seed * 40.0).sin(), 0.0, (t * 2.3 + seed * 31.0).cos()) * 0.12 * life;
-            let pos = FIRE + Vec3::new((seed - 0.5) * 0.4, 0.1 + life * 1.8, ((seed * 7.0).fract() - 0.5) * 0.4) + drift + swirl;
-            let heat = 1.0 - life;
-            let color = Vec3::new(2.6, 1.0 + 1.2 * heat, 0.25 * heat) * (0.4 + heat);
-            embers.push(GlyphSprite { pos, size: 0.07 + 0.05 * heat, color, phase: seed, glyph: i });
-        }
-        // The fire itself: dense glyphs at the base.
-        for i in 0..40 {
-            let seed = (i as f32 * 0.7548776).fract();
-            let life = (t * 1.6 + seed * 5.0).fract();
-            let a = seed * std::f32::consts::TAU;
-            let pos = FIRE + Vec3::new(a.cos() * 0.18 * (1.0 - life), life * 0.55, a.sin() * 0.18 * (1.0 - life));
-            let color = Vec3::new(3.0, 1.4 + (1.0 - life), 0.3) * (1.2 - life * 0.6);
-            embers.push(GlyphSprite { pos, size: 0.22 * (1.0 - life * 0.6), color, phase: seed, glyph: 3 });
+        for (k, &fire) in FIRES.iter().enumerate() {
+            for i in 0..90 {
+                let seed = ((i + 90 * k) as f32 * 0.6180339).fract();
+                let life = (t * (0.35 + seed * 0.4) + seed * 7.0).fract();
+                let drift = r.wind_at(fire, seed) * life * 2.0;
+                let swirl = Vec3::new((t * 3.0 + seed * 40.0).sin(), 0.0, (t * 2.3 + seed * 31.0).cos()) * 0.12 * life;
+                let pos = fire + Vec3::new((seed - 0.5) * 0.4, 0.1 + life * 1.8, ((seed * 7.0).fract() - 0.5) * 0.4) + drift + swirl;
+                let heat = 1.0 - life;
+                let color = Vec3::new(2.6, 1.0 + 1.2 * heat, 0.25 * heat) * (0.4 + heat);
+                embers.push(GlyphSprite { pos, size: 0.07 + 0.05 * heat, color, phase: seed, glyph: i as u32 });
+            }
+            // The fire itself: dense glyphs at the base.
+            for i in 0..40 {
+                let seed = ((i + 40 * k) as f32 * 0.7548776).fract();
+                let life = (t * 1.6 + seed * 5.0).fract();
+                let a = seed * std::f32::consts::TAU;
+                let pos = fire + Vec3::new(a.cos() * 0.18 * (1.0 - life), life * 0.55, a.sin() * 0.18 * (1.0 - life));
+                let color = Vec3::new(3.0, 1.4 + (1.0 - life), 0.3) * (1.2 - life * 0.6);
+                embers.push(GlyphSprite { pos, size: 0.22 * (1.0 - life * 0.6), color, phase: seed, glyph: 3 });
+            }
         }
         r.draw_sprites(&embers, &SpriteStyle::glow(sc.spark_set));
 
+        // Stones in flight (an arc from the hand), then the splash: droplets
+        // thrown up and out, falling back.
+        let water_y = POND.y - 0.1;
+        let mut thrown = Vec::new();
+        for (k, s) in self.stones.iter().enumerate() {
+            let age = t - s.t0;
+            let to = Vec3::new(s.to.x, water_y, s.to.y);
+            if age < FLIGHT {
+                let u = age / FLIGHT;
+                let height = 1.2 + s.from.distance(to) * 0.12;
+                let pos = s.from.lerp(to, u) + Vec3::Y * 4.0 * height * u * (1.0 - u);
+                thrown.push(GlyphSprite { glyph: 0, ..GlyphSprite::new(pos, 0.2, Vec3::new(0.8, 0.77, 0.72)) });
+                continue;
+            }
+            let after = age - FLIGHT;
+            for i in 0..18 {
+                let seed = ((i * 7 + k * 13) as f32 * 0.6180339).fract();
+                let a = i as f32 / 18.0 * std::f32::consts::TAU + seed;
+                let out = 0.6 + seed * 1.2;
+                let up = 1.6 + (seed * 5.0).fract() * 2.2;
+                let y = up * after - 4.9 * after * after;
+                if y < 0.0 {
+                    continue;
+                }
+                let pos = to + Vec3::new(a.cos() * out * after, y, a.sin() * out * after);
+                let glyph = 1 + (i % 3) as u32;
+                thrown.push(GlyphSprite { glyph, ..GlyphSprite::new(pos, 0.1, Vec3::new(0.75, 0.88, 1.0)) });
+            }
+        }
+        if !thrown.is_empty() {
+            let style = SpriteStyle { unlit: true, facing: Facing::Camera, ..SpriteStyle::new(sc.throw_set) };
+            r.draw_sprites(&thrown, &style);
+        }
+
+        // The walker and its lantern flame.
+        let bob = (t * 9.0).sin().abs() * 0.03;
+        let me = GlyphSprite { pos: walker + Vec3::Y * bob, ..GlyphSprite::new(walker, 0.42, Vec3::new(0.95, 0.9, 0.8)) };
+        // Drawn in its own color (the lantern beside it would wash it out).
+        let me = GlyphSprite { color: Vec3::new(0.62, 0.6, 0.55), ..me };
+        // Facing the camera, so it reads as `@` from any angle, even above.
+        let style = SpriteStyle { unlit: true, facing: Facing::Camera, ..SpriteStyle::new(sc.walker_set) };
+        r.draw_sprites(&[me], &style);
+        let flame = GlyphSprite { glyph: 0, ..GlyphSprite::new(lantern - Vec3::Y * 0.04, 0.09, Vec3::new(2.5, 1.6, 0.6)) };
+        r.draw_sprites(&[flame], &SpriteStyle::glow(sc.spark_set));
+
         // The hottest embers light the ground under them a little.
         if self.small_lights {
-            for e in embers.iter().take(90).step_by(6) {
+            let hot = embers.chunks(130).flat_map(|fire| fire.iter().take(90).step_by(6));
+            for e in hot.collect::<Vec<_>>() {
                 let heat = (e.color.y - 1.0).max(0.0) / 1.2;
                 r.lights.push(Light::Point { pos: e.pos, color: Vec3::new(1.0, 0.45, 0.12) * heat, range: 1.2 });
             }

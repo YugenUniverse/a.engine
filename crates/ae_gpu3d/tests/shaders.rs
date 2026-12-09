@@ -33,3 +33,14 @@ fn sprite_shader_is_valid() {
     let src = format!("{}\n{}", include_str!("../src/scene.wgsl"), include_str!("../src/sprites.wgsl"));
     check("scene.wgsl + sprites.wgsl", &src);
 }
+
+#[test]
+fn field_shader_is_valid() {
+    let src = format!(
+        "{}\n{}\n{}",
+        include_str!("../src/scene.wgsl"),
+        include_str!("../src/sprites.wgsl"),
+        include_str!("../src/field.wgsl")
+    );
+    check("scene.wgsl + sprites.wgsl + field.wgsl", &src);
+}

@@ -13,10 +13,14 @@ struct Globals {
     fog: vec4<f32>,       // rgb, w = density
     fog2: vec4<f32>,      // x = start, y = on
     glyph: vec4<f32>,     // x = surface glyphs on (pixel output)
-    wind: vec4<f32>,      // xy = direction (world xz), z = strength, w = gust scale
-    wind2: vec4<f32>,     // x = gust speed, y = time, z = flutter
+    time: vec4<f32>,      // x = time (s), y = wind count
     cluster: vec4<f32>,   // tiles x, tiles y, depth slices, slices per ln(depth / near)
     cluster2: vec4<f32>,  // x = near, y = guard band (NDC halves)
+    field: vec4<f32>,     // ground field: xy = world xz of its corner, z = size, w = on
+    field2: vec4<f32>,    // x = ground height, y = cells per side, z = swell per wind strength
+    // Per wind, two rows: (direction xz, strength, gust scale) and
+    // (speed, flutter, waves, wavelength).
+    winds: array<vec4<f32>, 8>,
 };
 
 struct LightG {
@@ -27,13 +31,14 @@ struct LightG {
 struct Mat {
     color: vec4<f32>,     // rgb, w = specular
     emissive: vec4<f32>,  // rgb, w = shininess
-    extra: vec4<f32>,     // x = unlit, y = style id
-    uv: vec4<f32>,        // xy = uv scale, z = alpha cutoff
+    extra: vec4<f32>,     // x = unlit, y = style id, z = field light (1 ground, 2 grass), w = field surface (1 water, 2 soft)
+    uv: vec4<f32>,        // xy = uv scale, z = alpha cutoff, w = soft ground depth
     glyph: vec4<f32>,     // surface glyphs: xy = cell size (world, box), z = jitter, w = gain
     glyph2: vec4<f32>,    // x = first layer, y = count, z = mapping (0 off, 1 box, 2 along UVs)
     glyph_uv: vec4<f32>,  // xy = glyph cells per UV unit
     ink: vec4<f32>,       // rgb glyph color multiplier
     paper: vec4<f32>,     // rgb background multiplier
+    surf: vec4<f32>,      // field surfaces: rgb = sky color reflected (water)
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -47,6 +52,14 @@ struct Mat {
 // Nearest + compare: one texel per tap, 1 when ref <= stored (GL can't textureLoad depth).
 @group(2) @binding(1) var shadow_cmp: sampler_comparison;
 // Surface glyph bitmaps: one layer per glyph, mipmapped.
+// The ground field (see field.wgsl): bend state and point light per cell.
+@group(2) @binding(2) var field_state: texture_2d<f32>;
+@group(2) @binding(3) var field_light_grass: texture_2d<f32>;
+@group(2) @binding(4) var field_light_ground: texture_2d<f32>;
+@group(2) @binding(5) var field_samp: sampler;
+@group(2) @binding(6) var field_soft: texture_2d<f32>;   // trample xy, dent z
+@group(2) @binding(7) var field_water: texture_2d<f32>;  // height x
+
 @group(3) @binding(0) var glyph_tex: texture_2d_array<f32>;
 @group(3) @binding(1) var glyph_samp: sampler;
 
@@ -127,11 +140,19 @@ struct VsOut {
 fn vs(v: VsIn) -> VsOut {
     let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
     let nmat = mat3x3<f32>(v.n0.xyz, v.n1.xyz, v.n2.xyz);
-    let world = model * vec4<f32>(v.pos, 1.0);
+    var world = model * vec4<f32>(v.pos, 1.0);
+    var normal = nmat * v.normal;
+    // Field surfaces (water, soft ground) rise and sink with the field.
+    let m = mats[v.mat];
+    if (m.extra.w > 0.5) {
+        let f = field_surface(m, world.xyz);
+        world.y = world.y + f.x;
+        normal = vec3<f32>(-f.y, 1.0, -f.z);
+    }
     var o: VsOut;
     o.clip = g.view_proj * world;
     o.world = world.xyz;
-    o.normal = nmat * v.normal;
+    o.normal = normal;
     o.color = v.color * mats[v.mat].color.rgb;
     o.uv = v.uv * mats[v.mat].uv.xy;
     o.mat = v.mat;
@@ -144,6 +165,74 @@ struct FsOut {
     @location(0) color: vec4<f32>,
     @location(1) normal: vec4<f32>,
 };
+
+// Where a world point falls on the ground field (0..1), or -1 outside it
+// or with no field.
+fn field_uv(world: vec3<f32>) -> vec2<f32> {
+    if (g.field.w < 0.5) {
+        return vec2<f32>(-1.0);
+    }
+    let uv = (world.xz - g.field.xy) / g.field.z;
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+        return vec2<f32>(-1.0);
+    }
+    return uv;
+}
+
+// Swells each wind rolls along it (two trains per wind, the second
+// turned and shorter, so the sea never looks ruled): height and slope
+// (d/dx, d/dz).
+fn swell(xz: vec2<f32>) -> vec3<f32> {
+    var r = vec3<f32>(0.0);
+    for (var k = 0u; k < u32(g.time.y); k = k + 1u) {
+        let a = g.winds[2u * k];
+        let amp = a.z * g.field2.z;
+        if (amp <= 0.0) {
+            continue;
+        }
+        let wn = 6.2831853 / max(g.winds[2u * k + 1u].w, 0.5);
+        for (var j = 0u; j < 2u; j = j + 1u) {
+            let fj = f32(j);
+            let c = cos(0.7 * fj);
+            let sn = sin(0.7 * fj);
+            let dir = vec2<f32>(a.x * c - a.y * sn, a.x * sn + a.y * c);
+            let kj = wn * (1.0 + 0.7 * fj);
+            let aj = amp * (1.0 - 0.6 * fj);
+            let ph = kj * dot(xz, dir) - sqrt(9.81 * kj) * g.time.x + f32(k) * 1.3 + fj * 2.1;
+            r = r + vec3<f32>(aj * sin(ph), aj * kj * cos(ph) * dir);
+        }
+    }
+    return r;
+}
+
+// A field layer channel and its slope at `uv` (central differences).
+fn field_slope(tex_id: u32, uv: vec2<f32>) -> vec3<f32> {
+    let e = 1.0 / max(g.field2.y, 1.0);
+    let cell = g.field.z * e;
+    var c = array<vec2<f32>, 5>(uv, uv + vec2<f32>(e, 0.0), uv - vec2<f32>(e, 0.0), uv + vec2<f32>(0.0, e), uv - vec2<f32>(0.0, e));
+    var v = array<f32, 5>(0.0, 0.0, 0.0, 0.0, 0.0);
+    for (var k = 0u; k < 5u; k = k + 1u) {
+        if (tex_id == 0u) {
+            v[k] = textureSampleLevel(field_water, field_samp, c[k], 0.0).x;
+        } else {
+            v[k] = textureSampleLevel(field_soft, field_samp, c[k], 0.0).z;
+        }
+    }
+    return vec3<f32>(v[0], (v[1] - v[2]) / (2.0 * cell), (v[3] - v[4]) / (2.0 * cell));
+}
+
+// How a field surface (water, soft ground) moves at a world point: height
+// offset and slope (d/dx, d/dz). Zero off the field.
+fn field_surface(m: Mat, world: vec3<f32>) -> vec3<f32> {
+    let uv = field_uv(world);
+    if (m.extra.w < 0.5 || uv.x < 0.0) {
+        return vec3<f32>(0.0);
+    }
+    if (m.extra.w < 1.5) {
+        return field_slope(0u, uv) + swell(world.xz);
+    }
+    return -field_slope(1u, uv) * m.uv.w;
+}
 
 // The cluster a world point falls in (same as ClusterGrid::cluster_of).
 fn cluster_index(world: vec3<f32>) -> u32 {
@@ -193,9 +282,22 @@ fn shade(world: vec3<f32>, n: vec3<f32>, base: vec3<f32>, m: Mat, wrap: f32) -> 
             }
         }
     }
-    let ci = cluster_index(world);
-    let first = clusters[2u * ci];
-    let end = first + clusters[2u * ci + 1u];
+    // Field-lit surfaces (ground, grass) take their point light from the
+    // ground field: one texel instead of the light loop.
+    var first = 0u;
+    var end = 0u;
+    let fuv = field_uv(world);
+    if (m.extra.z > 0.5 && fuv.x >= 0.0) {
+        if (m.extra.z > 1.5) {
+            diffuse = diffuse + textureSampleLevel(field_light_grass, field_samp, fuv, 0.0).rgb;
+        } else {
+            diffuse = diffuse + textureSampleLevel(field_light_ground, field_samp, fuv, 0.0).rgb;
+        }
+    } else {
+        let ci = cluster_index(world);
+        first = clusters[2u * ci];
+        end = first + clusters[2u * ci + 1u];
+    }
     for (var k = first; k < end; k = k + 1u) {
         let l = lights[clusters[k]];
         let d = l.a.xyz - world;
@@ -252,6 +354,11 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     let m = mats[i.mat];
     let t = textureSample(tex, samp, i.uv);
     var n = normalize(i.normal);
+    // Field surfaces: the slope per pixel (ripples finer than the mesh).
+    if (m.extra.w > 0.5 && field_uv(i.world).x >= 0.0) {
+        let f = field_surface(m, i.world);
+        n = normalize(vec3<f32>(-f.y, 1.0, -f.z));
+    }
     var ln = i.lnormal;
     if (!front) {
         n = -n;
@@ -312,7 +419,16 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     let points = select(1u, 2u, paper_on);
     for (var q = 0u; q < points; q = q + 1u) {
         let second = q == 1u;
-        let c = shade(select(wc, i.world, second), select(nc, n, second), select(base_c, pixel_base, second), m, 0.0);
+        let pw = select(wc, i.world, second);
+        let pn = select(nc, n, second);
+        var c = shade(pw, pn, select(base_c, pixel_base, second), m, 0.0);
+        // Water mirrors the sky, more at grazing angles (Schlick's Fresnel):
+        // every ripple tilts the normal and changes the light.
+        if (m.extra.w > 0.5 && m.extra.w < 1.5) {
+            let v = normalize(g.eye.xyz - pw);
+            let fr = 0.02 + 0.98 * pow(1.0 - clamp(dot(pn, v), 0.0, 1.0), 5.0);
+            c = c + m.surf.rgb * fr;
+        }
         if (second) {
             paper = c;
         } else {

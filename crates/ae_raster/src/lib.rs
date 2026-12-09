@@ -21,5 +21,5 @@ pub use camera::{Camera3D, Orbit, Projection, Ray};
 pub use glam;
 pub use lighting::{Fog, Shadow, ShadowMap};
 pub use mesh::{Mesh, Vertex};
-pub use render::{GlyphMapping, GlyphSetId, Light, Material, Raster, Renderer3D, Stats, SurfaceGlyphs};
+pub use render::{FieldSurface, GlyphMapping, GlyphSetId, Light, Material, Raster, Renderer3D, Stats, SurfaceGlyphs};
 pub use texture::{Texture, TextureId};
