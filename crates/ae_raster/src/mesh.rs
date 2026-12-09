@@ -287,6 +287,47 @@ impl Mesh {
         m
     }
 
+    /// A surface of revolution around Y: `profile` points are (radius,
+    /// height), bottom to top; a radius of 0 at an end closes it there.
+    /// UVs: u around, v along the profile (0 at the top), so surface
+    /// glyphs wrap and rows follow the length. Smooth normals.
+    pub fn lathe(profile: &[Vec2], segments: u32) -> Self {
+        let seg = segments.max(3);
+        let mut m = Mesh::default();
+        if profile.len() < 2 {
+            return m;
+        }
+        // Rows from the top, like the sphere (and its winding).
+        let rows: Vec<Vec2> = profile.iter().rev().copied().collect();
+        let mut length = vec![0.0f32; rows.len()];
+        for j in 1..rows.len() {
+            length[j] = length[j - 1] + rows[j].distance(rows[j - 1]);
+        }
+        let total = length[rows.len() - 1].max(1e-6);
+        for (j, p) in rows.iter().enumerate() {
+            // Slope from the neighbours: outward normal in (radius, height).
+            let prev = rows[j.saturating_sub(1)];
+            let next = rows[(j + 1).min(rows.len() - 1)];
+            let t = next - prev; // top to bottom
+            let mut n2 = Vec2::new(-t.y, t.x).normalize_or(Vec2::X);
+            // A closed end points along the axis.
+            if p.x <= 1e-6 && (j == 0 || j == rows.len() - 1) {
+                n2 = if j == 0 { Vec2::Y } else { Vec2::NEG_Y };
+            }
+            for i in 0..=seg {
+                let th = TAU * i as f32 / seg as f32;
+                let dir = Vec3::new(th.cos(), 0.0, -th.sin());
+                let n = (dir * n2.x + Vec3::Y * n2.y).normalize_or(Vec3::Y);
+                m.vertices.push(
+                    Vertex::new(dir * p.x.max(0.0) + Vec3::Y * p.y, n)
+                        .with_uv(Vec2::new(i as f32 / seg as f32, length[j] / total)),
+                );
+            }
+        }
+        grid_indices(&mut m.indices, seg, rows.len() as u32 - 1);
+        m
+    }
+
     // ----- OBJ ---------------------------------------------------------------------
 
     /// Parse Wavefront OBJ text: `v`, `vt`, `vn`, `f` (any polygon, `v`, `v/t`,
@@ -387,6 +428,33 @@ fn grid_indices(out: &mut Vec<u32>, cols: u32, rows: u32) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn lathe_turns_a_profile_into_a_closed_solid() {
+        // A spindle: closed at both ends, widest in the middle.
+        let m = Mesh::lathe(&[Vec2::new(0.0, 0.0), Vec2::new(0.5, 1.0), Vec2::new(0.0, 2.0)], 16);
+        let (lo, hi) = m.bounds();
+        assert!((lo - Vec3::new(-0.5, 0.0, -0.5)).abs().max_element() < 1e-5, "{lo}");
+        assert!((hi - Vec3::new(0.5, 2.0, 0.5)).abs().max_element() < 1e-5, "{hi}");
+        // Normals point out of the middle ring, and up at the top.
+        for v in &m.vertices {
+            if (v.pos.y - 1.0).abs() < 1e-5 {
+                assert!(v.normal.dot(Vec3::new(v.pos.x, 0.0, v.pos.z).normalize()) > 0.99);
+            }
+            if v.pos.y > 1.999 {
+                assert!(v.normal.y > 0.99, "{}", v.normal);
+            }
+        }
+        // Triangles face outward: from outside, counter-clockwise.
+        for t in m.indices.chunks(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| m.vertices[t[k] as usize].pos);
+            let n = (b - a).cross(c - a);
+            if n.length() > 1e-6 {
+                let mid = (a + b + c) / 3.0 - Vec3::Y * 1.0;
+                assert!(n.dot(mid) > 0.0, "triangle facing in");
+            }
+        }
+    }
 
     #[test]
     fn uv_world_scale_measures_uv_units() {

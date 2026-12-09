@@ -7,10 +7,25 @@ use ae_asset::Primitive;
 use ae_raster::glam::Mat4;
 use wgpu::util::DeviceExt;
 
-/// The pipeline (made on first use).
+/// Most joints one skin may have.
+pub(crate) const MAX_JOINTS: usize = 256;
+const JOINT_BYTES: u64 = 64;
+
+/// The pipeline (made on first use), and this frame's work: every drawn
+/// character's joint matrices go into one buffer uploaded once (one
+/// upload per part was the main cost with many characters), and each
+/// skinning job reads its block at an offset.
 pub(crate) struct SkinPass {
     pipe: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
+    joints_layout: wgpu::BindGroupLayout,
+    /// Joint blocks start at multiples of this many matrices.
+    align: usize,
+    joints: Vec<[f32; 16]>,
+    joint_buf: wgpu::Buffer,
+    joint_bind: wgpu::BindGroup,
+    /// Per primitive to bend: its bind group, vertex count, joint offset.
+    jobs: Vec<(wgpu::BindGroup, u32, u32)>,
 }
 
 impl SkinPass {
@@ -19,26 +34,29 @@ impl SkinPass {
             label: Some("ae skin"),
             source: wgpu::ShaderSource::Wgsl(include_str!("skin.wgsl").into()),
         });
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+        let entry = |binding, ty, dynamic| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: dynamic, min_binding_size: None },
             count: None,
         };
         let storage = |read_only| wgpu::BufferBindingType::Storage { read_only };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ae skin"),
             entries: &[
-                entry(0, wgpu::BufferBindingType::Uniform),
-                entry(1, storage(true)),
-                entry(2, storage(true)),
-                entry(3, storage(true)),
-                entry(4, storage(false)),
+                entry(0, wgpu::BufferBindingType::Uniform, false),
+                entry(1, storage(true), false),
+                entry(2, storage(true), false),
+                entry(4, storage(false), false),
             ],
+        });
+        let joints_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ae skin joints"),
+            entries: &[entry(0, storage(true), true)],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ae skin"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&layout), Some(&joints_layout)],
             immediate_size: 0,
         });
         let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -49,18 +67,83 @@ impl SkinPass {
             compilation_options: Default::default(),
             cache: None,
         });
-        Self { pipe, layout }
+        let align =
+            (device.limits().min_storage_buffer_offset_alignment as usize).div_ceil(JOINT_BYTES as usize).max(1);
+        let (joint_buf, joint_bind) = Self::joint_buffer(device, &joints_layout, 0);
+        Self { pipe, layout, joints_layout, align, joints: Vec::new(), joint_buf, joint_bind, jobs: Vec::new() }
     }
 
-    pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder, jobs: &[(wgpu::BindGroup, u32)]) {
-        if jobs.is_empty() {
+    /// A joint buffer for `count` matrices, with room for a whole skin's
+    /// window past the last block.
+    fn joint_buffer(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        count: usize,
+    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ae skin joints"),
+            size: (count + MAX_JOINTS) as u64 * JOINT_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ae skin joints"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(MAX_JOINTS as u64 * JOINT_BYTES),
+                }),
+            }],
+        });
+        (buf, bind)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.joints.clear();
+        self.jobs.clear();
+    }
+
+    /// Queue bending `targets` (one character's parts sharing a skin)
+    /// with these joints.
+    pub(crate) fn queue<'a>(&mut self, joints: &[Mat4], targets: impl Iterator<Item = &'a SkinTarget>) {
+        let start = self.joints.len();
+        let n = joints.len().min(MAX_JOINTS);
+        self.joints.extend(joints[..n].iter().map(|j| j.to_cols_array()));
+        let offset = (start as u64 * JOINT_BYTES) as u32;
+        // Pad to the next block start.
+        let end = (start + n.max(1)).div_ceil(self.align) * self.align;
+        self.joints.resize(end, Mat4::IDENTITY.to_cols_array());
+        for t in targets {
+            self.jobs.push((t.bind.clone(), t.count, offset));
+        }
+    }
+
+    /// Upload this frame's joints (one write).
+    pub(crate) fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.joints.is_empty() {
+            return;
+        }
+        let needed = (self.joints.len() + MAX_JOINTS) as u64 * JOINT_BYTES;
+        if needed > self.joint_buf.size() {
+            let cap = self.joints.len().next_power_of_two();
+            (self.joint_buf, self.joint_bind) = Self::joint_buffer(device, &self.joints_layout, cap);
+        }
+        queue.write_buffer(&self.joint_buf, 0, bytemuck::cast_slice(&self.joints));
+    }
+
+    pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
+        if self.jobs.is_empty() {
             return;
         }
         let mut pass =
             encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ae skin"), timestamp_writes: None });
         pass.set_pipeline(&self.pipe);
-        for (bind, count) in jobs {
+        for (bind, count, offset) in &self.jobs {
             pass.set_bind_group(0, bind, &[]);
+            pass.set_bind_group(1, &self.joint_bind, &[*offset]);
             pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
         }
     }
@@ -73,7 +156,6 @@ pub(crate) struct SkinSource {
     bind_pose: wgpu::Buffer,
     weights: wgpu::Buffer,
     pub(crate) count: u32,
-    joints: u32,
 }
 
 impl SkinSource {
@@ -101,35 +183,25 @@ impl SkinSource {
         Some(Self {
             params: init(
                 "ae skin params",
-                bytemuck::cast_slice(&[n as u32, joints as u32, 0, 0]),
+                bytemuck::cast_slice(&[n as u32, joints.min(MAX_JOINTS) as u32, 0, 0]),
                 wgpu::BufferUsages::UNIFORM,
             ),
             bind_pose: init("ae skin bind pose", bytemuck::cast_slice(&pose), storage),
             weights: init("ae skin weights", bytemuck::cast_slice(&packed), storage),
             count: n as u32,
-            joints: joints as u32,
         })
     }
 }
 
-/// One drawn copy of a skinned primitive: its joint matrices and where
-/// its bent vertices go.
+/// One drawn copy of a skinned primitive: where its bent vertices go.
 #[derive(Clone, Debug)]
 pub(crate) struct SkinTarget {
-    pub(crate) joints: wgpu::Buffer,
     pub(crate) bind: wgpu::BindGroup,
     pub(crate) count: u32,
-    pub(crate) joint_count: u32,
 }
 
 impl SkinTarget {
     pub(crate) fn new(device: &wgpu::Device, pass: &SkinPass, src: &SkinSource, out: &wgpu::Buffer) -> Self {
-        let joints = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ae skin joints"),
-            size: src.joints as u64 * 64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ae skin"),
             layout: &pass.layout,
@@ -137,17 +209,9 @@ impl SkinTarget {
                 wgpu::BindGroupEntry { binding: 0, resource: src.params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: src.bind_pose.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: src.weights.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: joints.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: out.as_entire_binding() },
             ],
         });
-        Self { joints, bind, count: src.count, joint_count: src.joints }
-    }
-
-    /// Queue the joint matrices for this frame.
-    pub(crate) fn write(&self, queue: &wgpu::Queue, joints: &[Mat4]) {
-        let mut m: Vec<[f32; 16]> = joints.iter().take(self.joint_count as usize).map(|j| j.to_cols_array()).collect();
-        m.resize(self.joint_count as usize, Mat4::IDENTITY.to_cols_array());
-        queue.write_buffer(&self.joints, 0, bytemuck::cast_slice(&m));
+        Self { bind, count: src.count }
     }
 }

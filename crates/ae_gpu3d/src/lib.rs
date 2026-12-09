@@ -327,10 +327,9 @@ pub struct Gpu3D {
     out_size: (u32, u32),
     /// Sprite lighting pass: one light per sprite per frame (compute).
     pipe_sprite_light: wgpu::ComputePipeline,
-    /// GPU skinning (made when the first skinned model is uploaded), and
-    /// this frame's skinning work.
+    /// GPU skinning (made when the first skinned model is uploaded),
+    /// holding this frame's skinning work.
     skin_pass: Option<skin::SkinPass>,
-    skin_jobs: Vec<(wgpu::BindGroup, u32)>,
     sprite_light_layout: wgpu::BindGroupLayout,
     /// Group 0 for the lighting pass (globals, lights, clusters).
     light_globals_layout: wgpu::BindGroupLayout,
@@ -699,7 +698,6 @@ impl Gpu3D {
             out_size: (1, 1),
             pipe_sprite_light,
             skin_pass: None,
-            skin_jobs: Vec::new(),
             field_pass,
             sprite_light_layout,
             light_globals_layout,
@@ -857,7 +855,9 @@ impl Gpu3D {
         self.sprite_frame.clear();
         self.sprite_draws.clear();
         self.sprite_lit_total = 0;
-        self.skin_jobs.clear();
+        if let Some(skin) = &mut self.skin_pass {
+            skin.clear();
+        }
         self.stats = Stats::default();
     }
 
@@ -964,6 +964,9 @@ impl Gpu3D {
 
     fn upload_frame(&mut self) {
         self.upload_sprites_frame();
+        if let Some(skin) = &mut self.skin_pass {
+            skin.upload(&self.device, &self.queue);
+        }
         let (near, far) = self.camera.depth_range();
         // Directional lights first (every pixel loops over them), then the
         // point lights, which the clusters pick from.
@@ -1174,7 +1177,7 @@ impl Gpu3D {
     fn encode_scene(&mut self, encoder: &mut wgpu::CommandEncoder) {
         // Skinned meshes bend first: every pass after draws them.
         if let Some(pass) = &self.skin_pass {
-            pass.encode(encoder, &self.skin_jobs);
+            pass.encode(encoder);
         }
         // The ground field steps first: everything after reads its state.
         if self.field.is_some() {

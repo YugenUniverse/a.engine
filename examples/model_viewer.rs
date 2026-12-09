@@ -8,11 +8,15 @@
 //! - **fur**: glyphs stuck to the skin (along its UVs), bending with it.
 //! - **plain**: the textured model, no glyphs.
 //!
-//!     cargo run --release --example model_viewer [path/to/model.glb]
+//!     cargo run --release --example model_viewer [path/to/model.glb | figure]
+//!
+//! `figure`: our own robed wanderer, built and animated in code
+//! (`ae_asset::Humanoid`) instead of loaded from a file.
 //!
 //! 1 / 2 / 3 (or tab): clip · n: pack of 1 / 8 / 32 foxes (all bent on
 //! the GPU) · l: grass level of detail on / off (off: every blade in
-//! view, to compare) · t: look · [ / ]: glyph size · drag: orbit · wheel:
+//! view, to compare) · r: resolution (auto by default: fewer pixels when
+//! the frame gets heavy, to hold 60 fps; or fixed 100 / 75 / 50%) · t: look · [ / ]: glyph size · drag: orbit · wheel:
 //! zoom · , / .: this clip's pace (legs and ground speed together, so
 //! the feet stay planted) · - / +: slow motion / fast forward (all
 //! time) · space: pause · q: quit.
@@ -21,10 +25,10 @@
 
 use std::f32::consts::TAU;
 
-use aengine::asset::{Model, Pose, skin_mesh};
+use aengine::asset::{Humanoid, Model, Pose};
 use aengine::gpu3d::{
-    FieldLayers, FieldPush, GlyphSprite, Gpu3D, GpuModel, GrassLayer, GroundField, MeshId, SpriteField, SpriteLod,
-    SpriteStyle, Wind,
+    DynamicScale, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GpuModel, GrassLayer, GroundField, MeshId, SpriteField,
+    SpriteLod, SpriteStyle, Wind,
 };
 use aengine::prelude::*;
 use aengine::raster::glam::{Mat4, Vec2, Vec3};
@@ -44,6 +48,8 @@ const MEADOW: f32 = 45.0;
 const RUN_PACE: f32 = 1.7;
 /// Pack sizes (n cycles): every fox is bent on the GPU.
 const PACKS: [usize; 3] = [1, 8, 32];
+/// Fixed render scales (r cycles: auto, then these).
+const SCALES: [f32; 3] = [1.0, 0.75, 0.5];
 const LOOKS: [&str; 3] = ["screen", "fur", "plain"];
 
 /// What the loaded model needs from the renderer.
@@ -87,61 +93,16 @@ struct Viewer {
     pack: usize,
     /// Grass density LOD on (l toggles, to compare).
     lod: bool,
+    /// Fixed render scale (index into SCALES), or `None`: automatic, fewer
+    /// pixels when the frame gets heavy to hold 60 fps.
+    scale_pick: Option<usize>,
+    auto: DynamicScale,
     /// Screen glyph height in output pixels.
     glyph_px: f32,
     paused: bool,
     camera: Follow,
     drag: Option<Point>,
     t: f32,
-}
-
-/// How a clip meets the ground, in model units: the speed the ground
-/// passes under its planted feet (moving the model at that speed keeps the
-/// feet from sliding), and the height its planted feet are at (to stand
-/// it on the ground: a gallop sinks lower than the rest pose).
-///
-/// In each sampled moment the feet on the ground are the vertices within a
-/// little of that moment's lowest point; moments with every foot in the
-/// air (the gallop's flight) don't count. The speed is their backward
-/// motion along the model's forward axis (+z), median over the loop.
-fn stride(model: &Model, clip: usize) -> (f32, f32) {
-    let Some(node) = model.nodes.iter().find(|n| n.skin.is_some() && n.mesh.is_some()) else { return (0.0, 0.0) };
-    let (skin, prim) = (node.skin.unwrap(), &model.meshes[node.mesh.unwrap()].primitives[0]);
-    let anim = &model.animations[clip];
-    let (lo, hi) = model.bounds();
-    let height = (hi.y - lo.y).max(1e-6);
-    if anim.duration <= 0.0 {
-        return (0.0, lo.y);
-    }
-    const STEPS: usize = 64;
-    let dt = anim.duration / STEPS as f32;
-    let at = |t: f32| skin_mesh(prim, &anim.pose(model, t).skin_matrices(model, skin));
-    let frames: Vec<Mesh> = (0..STEPS).map(|i| at(i as f32 * dt)).collect();
-    let low = |m: &Mesh| m.vertices.iter().map(|v| v.pos.y).fold(f32::MAX, f32::min);
-    let lows: Vec<f32> = frames.iter().map(low).collect();
-    let lowest = lows.iter().copied().fold(f32::MAX, f32::min);
-    let (mut speeds, mut grounds) = (Vec::new(), Vec::new());
-    for (i, f) in frames.iter().enumerate() {
-        if lows[i] > lowest + height * 0.04 {
-            continue; // in the air
-        }
-        grounds.push(lows[i]);
-        // A short step ahead, for the velocity at this moment.
-        let ahead = at(i as f32 * dt + dt * 0.25);
-        for (a, b) in f.vertices.iter().zip(&ahead.vertices) {
-            if a.pos.y < lows[i] + height * 0.015 {
-                speeds.push(-(b.pos.z - a.pos.z) / (dt * 0.25));
-            }
-        }
-    }
-    let median = |v: &mut Vec<f32>| {
-        v.sort_by(f32::total_cmp);
-        v.get(v.len() / 2).copied().unwrap_or(0.0)
-    };
-    let ground = if grounds.is_empty() { lo.y } else { median(&mut grounds) };
-    let s = median(&mut speeds);
-    // Standing clips shuffle a little: that's zero.
-    (if s < height * 0.05 { 0.0 } else { s }, ground)
 }
 
 impl Viewer {
@@ -169,13 +130,16 @@ impl Viewer {
             look: 0,
             pack: 0,
             lod: true,
+            scale_pick: None,
+            auto: DynamicScale::new(60.0),
             glyph_px: 9.0,
             paused: false,
             camera,
             drag: None,
             t: 0.0,
         };
-        match Model::load(&v.path) {
+        let loaded = if v.path == "figure" { Ok(Humanoid::default().build()) } else { Model::load(&v.path) };
+        match loaded {
             Ok(m) => {
                 // Fit about a metre tall model whatever its units.
                 let (lo, hi) = m.bounds();
@@ -184,7 +148,8 @@ impl Viewer {
                 v.lift = -lo.y * v.scale;
                 v.strides = (0..m.animations.len())
                     .map(|c| {
-                        let (speed, ground) = stride(&m, c);
+                        let st = m.stride(c);
+                        let (speed, ground) = (st.speed, st.ground);
                         (speed * v.scale, -ground * v.scale)
                     })
                     .collect();
@@ -313,6 +278,13 @@ impl Game for Viewer {
         if ctx.pressed(Key::Tab) && clips > 0 {
             self.set_clip((self.clip + 1) % clips);
         }
+        if ctx.pressed(Key::Char('r')) {
+            self.scale_pick = match self.scale_pick {
+                None => Some(0),
+                Some(i) if i + 1 < SCALES.len() => Some(i + 1),
+                Some(_) => None,
+            };
+        }
         if ctx.pressed(Key::Char('l')) {
             self.lod = !self.lod;
         }
@@ -363,6 +335,7 @@ impl Game for Viewer {
             }
         }
         self.camera.orbit.pitch = self.camera.orbit.pitch.clamp(-1.4, -0.03);
+        self.auto.update(ctx.dt());
         let dt = if self.paused { 0.0 } else { ctx.dt().min(0.1) * self.rate };
         self.t += dt;
         let pace = |c: usize| self.pace.get(c).copied().unwrap_or(1.0);
@@ -411,9 +384,13 @@ impl Game for Viewer {
             })
             .collect();
         let status = format!(
-            " model viewer · [#fff]{}[/] fps · {} · {} triangles · {:.1} m/s · pace [#8cf]{:.2}x[/] · time [#8cf]{:.2}x[/] · \
+            " model viewer · [#fff]{}[/] fps · resolution [#8cf]{}[/] · {} · {} triangles · {:.1} m/s · pace [#8cf]{:.2}x[/] · time [#8cf]{:.2}x[/] · \
              grass [#8cf]{}k[/] of {}k blades drawn",
             ctx.fps().round(),
+            match self.scale_pick {
+                None => format!("auto {}%", (self.auto.scale() * 100.0).round()),
+                Some(i) => format!("{}%", (SCALES[i] * 100.0).round()),
+            },
             self.path,
             m.meshes.iter().flat_map(|x| &x.primitives).map(|p| p.mesh.triangle_count()).sum::<usize>(),
             self.speed,
@@ -423,7 +400,7 @@ impl Game for Viewer {
             GRASS / 1000,
         );
         let keys = format!(
-            " clip: {} · [#fff]tab[/] next · [#fff]n[/] foxes [#8cf]{}[/] · [#fff]l[/] grass LOD [#8cf]{}[/] · [#fff]t[/] look [#8cf]{}[/] · [#fff][ ][/] glyph [#8cf]{}px[/] · [#fff]drag[/] orbit · [#fff]wheel[/] zoom · \
+            " clip: {} · [#fff]tab[/] next · [#fff]n[/] foxes [#8cf]{}[/] · [#fff]l[/] grass LOD [#8cf]{}[/] · [#fff]r[/] resolution · [#fff]t[/] look [#8cf]{}[/] · [#fff][ ][/] glyph [#8cf]{}px[/] · [#fff]drag[/] orbit · [#fff]wheel[/] zoom · \
              [#fff], .[/] pace · [#fff]- +[/] time · [#fff]space[/] pause · [#fff]q[/] quit ",
             clips.join(" "),
             PACKS[self.pack],
@@ -451,6 +428,10 @@ impl Viewer {
         }
         let r = &mut sc.r;
         self.camera.apply(&mut r.camera);
+        r.render_scale = match self.scale_pick {
+            None => self.auto.scale(),
+            Some(i) => SCALES[i],
+        };
         r.fit_pixels(view, px);
         r.time = self.t;
         r.winds = vec![Wind { strength: 0.25, ..Wind::default() }];

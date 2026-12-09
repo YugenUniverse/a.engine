@@ -14,7 +14,8 @@ struct SkinParams {
 @group(0) @binding(1) var<storage, read> bind_pose: array<f32>;
 // Per vertex: 4 joint indices, then 4 weights (as bits).
 @group(0) @binding(2) var<storage, read> skin_weights: array<u32>;
-@group(0) @binding(3) var<storage, read> joint_mats: array<mat4x4<f32>>;
+// This character's joints (a window into the frame's joint buffer).
+@group(1) @binding(0) var<storage, read> joint_mats: array<mat4x4<f32>>;
 // The drawn vertices: VertexRaw, 11 floats (pos, normal, color, uv).
 @group(0) @binding(4) var<storage, read_write> out_vertices: array<f32>;
 

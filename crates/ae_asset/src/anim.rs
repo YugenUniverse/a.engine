@@ -81,6 +81,79 @@ impl Animation {
     }
 }
 
+/// How a clip meets the ground (see [`Model::stride`]), in model units.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stride {
+    /// Speed the ground passes under the planted feet: move the model at
+    /// this speed (times the playback rate) and its feet don't slide.
+    pub speed: f32,
+    /// Height of the planted feet: lift the model by minus this to stand
+    /// it on the ground.
+    pub ground: f32,
+}
+
+impl Model {
+    /// How a clip meets the ground, in model units: the speed the ground
+    /// passes under its planted feet (moving the model at that speed keeps the
+    /// feet from sliding), and the height its planted feet are at (to stand
+    /// it on the ground: a gallop sinks lower than the rest pose).
+    ///
+    /// In each sampled moment the feet on the ground are the vertices within a
+    /// little of that moment's lowest point; moments with every foot in the
+    /// air (the gallop's flight) don't count. The speed is their backward
+    /// motion along the model's forward axis (+z), median over the loop.
+    pub fn stride(&self, clip: usize) -> Stride {
+        let model = self;
+        let Some(node) = model.nodes.iter().find(|n| n.skin.is_some() && n.mesh.is_some()) else {
+            return Stride::default();
+        };
+        let (skin, prims) = (node.skin.unwrap(), &model.meshes[node.mesh.unwrap()].primitives);
+        let Some(anim) = model.animations.get(clip) else { return Stride::default() };
+        let (lo, hi) = model.bounds();
+        let height = (hi.y - lo.y).max(1e-6);
+        if anim.duration <= 0.0 {
+            return Stride { speed: 0.0, ground: lo.y };
+        }
+        const STEPS: usize = 64;
+        let dt = anim.duration / STEPS as f32;
+        // Every part of the body (the feet are usually not the first).
+        let at = |t: f32| {
+            let joints = anim.pose(model, t).skin_matrices(model, skin);
+            let mut all = Mesh::default();
+            for p in prims {
+                all.merge(&skin_mesh(p, &joints));
+            }
+            all
+        };
+        let frames: Vec<Mesh> = (0..STEPS).map(|i| at(i as f32 * dt)).collect();
+        let low = |m: &Mesh| m.vertices.iter().map(|v| v.pos.y).fold(f32::MAX, f32::min);
+        let lows: Vec<f32> = frames.iter().map(low).collect();
+        let lowest = lows.iter().copied().fold(f32::MAX, f32::min);
+        let (mut speeds, mut grounds) = (Vec::new(), Vec::new());
+        for (i, f) in frames.iter().enumerate() {
+            if lows[i] > lowest + height * 0.04 {
+                continue; // in the air
+            }
+            grounds.push(lows[i]);
+            // A short step ahead, for the velocity at this moment.
+            let ahead = at(i as f32 * dt + dt * 0.25);
+            for (a, b) in f.vertices.iter().zip(&ahead.vertices) {
+                if a.pos.y < lows[i] + height * 0.015 {
+                    speeds.push(-(b.pos.z - a.pos.z) / (dt * 0.25));
+                }
+            }
+        }
+        let median = |v: &mut Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(0.0)
+        };
+        let ground = if grounds.is_empty() { lo.y } else { median(&mut grounds) };
+        let s = median(&mut speeds);
+        // Standing clips shuffle a little: that's zero.
+        Stride { speed: if s < height * 0.05 { 0.0 } else { s }, ground }
+    }
+}
+
 /// Shortest-path normalized lerp (good enough between close keyframes).
 fn nlerp(a: Quat, b: Quat, t: f32) -> Quat {
     let b = if a.dot(b) < 0.0 { -b } else { b };
@@ -206,6 +279,22 @@ mod tests {
             assert!(a.translation.abs_diff_eq(b.translation, 1e-4));
             assert!(a.rotation.abs_diff_eq(b.rotation, 1e-4) || a.rotation.abs_diff_eq(-b.rotation, 1e-4));
         }
+    }
+
+    #[test]
+    fn stride_measures_planted_feet() {
+        let fox = fox();
+        let speed = |m: &Model, name: &str| m.stride(m.animations.iter().position(|a| a.name == name).unwrap()).speed;
+        // Centimetres per second.
+        assert!((speed(&fox, "Walk") - 107.0).abs() < 8.0, "{}", speed(&fox, "Walk"));
+        assert!((speed(&fox, "Run") - 238.0).abs() < 15.0, "{}", speed(&fox, "Run"));
+        assert_eq!(speed(&fox, "Survey"), 0.0);
+        let fig = crate::Humanoid::default().build();
+        let walk = speed(&fig, "Walk");
+        assert!(walk > 0.7 && walk < 1.4, "{walk}");
+        assert!(speed(&fig, "Run") > walk * 2.0);
+        assert_eq!(speed(&fig, "Idle"), 0.0);
+        assert!(fig.stride(1).ground.abs() < 0.03);
     }
 
     #[test]

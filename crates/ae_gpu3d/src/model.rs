@@ -176,13 +176,10 @@ impl Gpu3D {
         }
     }
 
-    /// Queue the skinning of a part's primitives with these joints.
+    /// Queue the skinning of a part's primitives with these joints (one
+    /// copy of the joints for all of them).
     fn bend(&mut self, part: &Part, joints: &[Mat4]) {
-        for p in &part.prims {
-            if let Some((_, target)) = &p.skin {
-                target.write(&self.queue, joints);
-                self.skin_jobs.push((target.bind.clone(), target.count));
-            }
-        }
+        let Some(pass) = &mut self.skin_pass else { return };
+        pass.queue(joints, part.prims.iter().filter_map(|p| p.skin.as_ref().map(|(_, t)| t)));
     }
 }

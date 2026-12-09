@@ -20,7 +20,8 @@
 
 use std::f32::consts::{PI, TAU};
 
-use aengine::gpu3d::{Bloom, DynamicScale};
+use aengine::asset::{Humanoid, Model};
+use aengine::gpu3d::{Bloom, DynamicScale, GpuModel};
 use aengine::gpu3d::{
     FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId, SpriteBatch, SpriteStyle, Wind,
 };
@@ -48,7 +49,10 @@ const FIREFLIES: usize = 80;
 const SCALES: [f32; 3] = [1.0, 0.75, 0.5];
 /// Camera distance of the wide, mid and close shots.
 const SHOTS: [f32; 3] = [30.0, 8.5, 2.4];
-const WALK_SPEED: f32 = 1.5;
+const WALK_SPEED: f32 = 1.2;
+/// The body's clips (see `Humanoid::build`).
+const IDLE_CLIP: usize = 0;
+const WALK: usize = 1;
 /// Seconds without input before the figure walks its trail again.
 const IDLE: f32 = 4.0;
 /// The trail (xz): up from the meadow, in through the gap, round the fire,
@@ -138,8 +142,6 @@ struct Figure {
     facing: Vec3,
     /// How fast it walks now (eases toward the goal speed).
     speed: f32,
-    /// Gait phase (radians, advances with distance).
-    phase: f32,
     /// Next trail point when walking by itself.
     next: usize,
 }
@@ -157,7 +159,6 @@ impl Figure {
         }
         let step = self.facing * self.speed * dt;
         self.pos = ground.ground(self.pos.x + step.x, self.pos.z + step.z);
-        self.phase = (self.phase + self.speed * dt * 5.5) % TAU;
     }
 
     /// Follow the trail: head for the next point, move on when close.
@@ -169,44 +170,6 @@ impl Figure {
         let d = TRAIL[self.next] - here;
         Vec3::new(d.x, 0.0, d.y).normalize_or_zero()
     }
-
-    /// The body's frame: at its feet, local +Z along its facing.
-    fn frame(&self) -> Mat4 {
-        let bob = (self.phase * 2.0).sin().abs() * 0.025 * (self.speed / WALK_SPEED);
-        Mat4::from_translation(self.pos + Vec3::Y * bob) * Mat4::from_rotation_y(self.facing.x.atan2(self.facing.z))
-    }
-
-    /// Model matrices of its parts (unit cube / sphere meshes): torso,
-    /// head, legs, arms; and where the lantern hangs (world).
-    fn parts(&self) -> ([Mat4; 6], Vec3) {
-        let body = self.frame();
-        let swing = self.phase.sin() * 0.6 * (self.speed / WALK_SPEED).min(1.0);
-        // A limb hanging from `joint`, turned forward by `angle`.
-        let limb = |joint: Vec3, angle: f32, len: f32, w: f32| {
-            body * Mat4::from_translation(joint)
-                * Mat4::from_rotation_x(-angle)
-                * Mat4::from_translation(Vec3::new(0.0, -len / 2.0, 0.0))
-                * Mat4::from_scale(Vec3::new(w, len, w))
-        };
-        let torso = body * Mat4::from_translation(Vec3::Y * 0.76) * Mat4::from_scale(Vec3::new(0.36, 0.48, 0.22));
-        let head = body * Mat4::from_translation(Vec3::Y * 1.12) * Mat4::from_scale(Vec3::splat(0.14));
-        let legs = [
-            limb(Vec3::new(0.09, 0.53, 0.0), swing, 0.53, 0.13),
-            limb(Vec3::new(-0.09, 0.53, 0.0), -swing, 0.53, 0.13),
-        ];
-        // The left arm swings against the left leg; the right one holds the
-        // lantern a little forward and swings less.
-        let lantern_arm = 0.35 + swing * 0.2;
-        let arms = [
-            limb(Vec3::new(0.24, 0.97, 0.0), -swing * 0.8, 0.44, 0.1),
-            limb(Vec3::new(-0.24, 0.97, 0.0), lantern_arm, 0.44, 0.1),
-        ];
-        let hand = body
-            * Mat4::from_translation(Vec3::new(-0.24, 0.97, 0.0))
-            * Mat4::from_rotation_x(-lantern_arm)
-            * Vec4::new(0.0, -0.44, 0.0, 1.0);
-        ([torso, head, legs[0], legs[1], arms[0], arms[1]], hand.truncate() - Vec3::Y * 0.12)
-    }
 }
 
 struct Scene {
@@ -216,6 +179,7 @@ struct Scene {
     floor: MeshId,
     cube: MeshId,
     ball: MeshId,
+    body: GpuModel,
     grass: SpriteBatch,
     flowers: SpriteBatch,
     grass_set: GlyphSetId,
@@ -234,6 +198,11 @@ struct Garden {
     land: Heightmap,
     camera: Follow,
     figure: Figure,
+    /// The figure's body (`ae_asset::Humanoid`, made in code), its walk
+    /// clip's ground speed, and where the walk clip is.
+    body: Model,
+    walk_speed: f32,
+    walk_t: f32,
     drag: Option<Point>,
     /// Seconds since the last walk key (the trail resumes after IDLE).
     idle: f32,
@@ -254,7 +223,7 @@ struct Garden {
 }
 
 impl Scene {
-    fn new(mut r: Gpu3D, land: &Heightmap) -> Result<Self, String> {
+    fn new(mut r: Gpu3D, land: &Heightmap, body: &Model) -> Result<Self, String> {
         let grass_set = r.add_glyph_set_ordered("\\|/(|)`!'", 0.4)?;
         let flower_set = r.add_glyph_set_ordered("*.o+", 1.0)?;
         let spark_set = r.add_glyph_set_ordered("*'.^,", 1.2)?;
@@ -307,6 +276,7 @@ impl Scene {
             pillar: r.upload(&Mesh::cylinder(0.42, 1.0, 24)),
             floor: r.upload(&Mesh::cylinder(RING + 0.5, 0.16, 64)),
             cube: r.upload(&Mesh::cube(1.0)),
+            body: r.upload_model(body),
             ball: r.upload(&Mesh::sphere(1.0, 32, 20)),
             grass: r.upload_sprites(&grass),
             flowers: r.upload_sprites(&flowers),
@@ -342,16 +312,20 @@ impl Garden {
         camera.track(start, None);
         camera.snap();
         camera.zoom_to(SHOTS[1]);
+        let body = Humanoid {
+            robe: Some((Vec3::new(0.55, 0.22, 0.15), Vec3::new(0.8, 0.68, 0.5))),
+            shirt: Vec3::new(0.45, 0.2, 0.14),
+            ..Humanoid::default()
+        }
+        .build();
+        let walk_speed = body.stride(WALK).speed.max(0.1);
         Self {
             scene: None,
             error: None,
-            figure: Figure {
-                pos: start,
-                facing: Vec3::new(0.3, 0.0, -1.0).normalize(),
-                speed: 0.0,
-                phase: 0.0,
-                next: 1,
-            },
+            body,
+            walk_speed,
+            figure: Figure { pos: start, facing: Vec3::new(0.3, 0.0, -1.0).normalize(), speed: 0.0, next: 1 },
+            walk_t: 0.0,
             land,
             camera,
             drag: None,
@@ -384,6 +358,8 @@ impl Garden {
             dir = self.figure.autopilot();
         }
         self.figure.walk(dir, dt, &self.land);
+        // The walk clip runs with the ground: feet planted at any speed.
+        self.walk_t += dt * self.figure.speed / self.walk_speed;
 
         if self.cinematic && self.t - self.shot_t > 9.0 {
             self.set_shot((self.shot + 1) % SHOTS.len());
@@ -415,7 +391,7 @@ impl Game for Garden {
     fn update(&mut self, ctx: &mut Ctx) {
         if self.scene.is_none() && self.error.is_none() {
             match ctx.gpu().map(Gpu3D::with_context) {
-                Some(Ok(r)) => match Scene::new(r, &self.land) {
+                Some(Ok(r)) => match Scene::new(r, &self.land, &self.body) {
                     Ok(s) => self.scene = Some(s),
                     Err(e) => self.error = Some(e),
                 },
@@ -599,7 +575,15 @@ impl Garden {
             grass: GrassLayer { recovery: 0.2, ..GrassLayer::default() },
             ..GroundField::default()
         });
-        let (parts, lantern) = self.figure.parts();
+        // Standing blends into walking as it speeds up.
+        let mut pose = self.body.animations[IDLE_CLIP].pose(&self.body, t);
+        let walking = self.body.animations[WALK].pose(&self.body, self.walk_t);
+        pose.blend(&walking, (self.figure.speed / WALK_SPEED * 1.5).clamp(0.0, 1.0));
+        let place =
+            Mat4::from_translation(me) * Mat4::from_rotation_y(self.figure.facing.x.atan2(self.figure.facing.z));
+        // The lantern hangs below the right hand.
+        let hand = pose.world(&self.body)[self.body.node("hand.r").unwrap_or(0)];
+        let lantern = (place * hand).transform_point3(Vec3::new(0.0, -0.1, 0.0)) - Vec3::Y * 0.1;
         let feet = Vec2::new(me.x, me.z);
         r.push_field(FieldPush::radial(feet, 0.4, 6.0).on(FieldLayers::GRASS));
         let glow = 1.0 + 0.05 * (t * 17.0).sin();
@@ -709,27 +693,17 @@ impl Garden {
             },
         );
 
-        // The figure: cloth and skin in fine glyphs, a lantern in hand.
-        // A faint glow of its own, so it reads against the moonlit sky.
-        let cloth = |color: Vec3| Material {
-            specular: 0.1,
-            emissive: color * 0.15,
-            glyphs: Some(sg(sc.cloth, 0.045).colors(Vec3::splat(1.4), Vec3::splat(0.4))),
-            ..Material::color(color)
-        };
-        let coat = cloth(Vec3::new(0.5, 0.2, 0.13));
-        let dark = cloth(Vec3::new(0.22, 0.2, 0.18));
-        let skin = Material {
-            glyphs: Some(sg(sc.ramp, 0.035).mapping(GlyphMapping::Surface)),
-            ..cloth(Vec3::new(0.85, 0.72, 0.6))
-        };
-        let [torso, head, leg_l, leg_r, arm_l, arm_r] = parts;
-        r.draw(sc.cube, torso, &coat);
-        r.draw(sc.ball, head, &skin);
-        r.draw(sc.cube, leg_l, &dark);
-        r.draw(sc.cube, leg_r, &dark);
-        r.draw(sc.cube, arm_l, &coat);
-        r.draw(sc.cube, arm_r, &coat);
+        // The figure: made and animated in code (ae_asset::Humanoid), in
+        // fine cloth glyphs, a lantern in hand. A faint glow of its own,
+        // so it reads against the moonlit sky.
+        let cloth = sc.cloth;
+        r.draw_model_posed(&sc.body, &self.body, &pose, place, |m| Material {
+            // (Its colors are vertex colors: the material is white.)
+            emissive: Vec3::splat(0.07),
+            // Along the body's UVs: the glyphs ride on the cloth as it bends.
+            glyphs: Some(sg(cloth, 0.03).mapping(GlyphMapping::Surface).colors(Vec3::splat(1.4), Vec3::splat(0.4))),
+            ..*m
+        });
         let lamp = Mat4::from_translation(lantern) * Mat4::from_scale(Vec3::splat(0.09));
         r.draw(sc.cube, lamp, &Material { unlit: true, ..Material::color(Vec3::new(1.8, 1.2, 0.5)) });
 

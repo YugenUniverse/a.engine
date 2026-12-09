@@ -3,11 +3,17 @@
 //! - [`Model`]: glTF 2.0 models (`.gltf` / `.glb`): meshes, materials,
 //!   textures, the node hierarchy, skins and animations, in engine types.
 //! - [`Pose`]: skeletal animation: sample clips, blend, skin.
+//! - [`Rig`]: rigged models made in code, with clips written as functions.
+//! - [`Humanoid`]: a ready robed figure made with it (idle, walk, run).
 
 pub mod anim;
+pub mod humanoid;
 pub mod model;
+pub mod rig;
 
-pub use anim::{Pose, skin_mesh};
+pub use anim::{Pose, Stride, skin_mesh};
+pub use humanoid::Humanoid;
+pub use rig::{Bone, Rig};
 
 pub use model::{
     Animation, Channel, ChannelValues, Interpolation, Model, ModelMaterial, ModelMesh, Node, Primitive, Skin,
