@@ -21,11 +21,11 @@
 use std::f32::consts::{PI, TAU};
 
 use aengine::asset::{Humanoid, Model, Play, Player};
-use aengine::gpu3d::{Bloom, DynamicScale, GpuModel};
 use aengine::gpu3d::{
-    FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId, ParticleEmitter, Particles,
-    SpriteBatch, SpriteStyle, Wind,
+    AsciiSprite, Facing, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId, ParticleEmitter,
+    Particles, SpriteBatch, SpriteStyle, Wind,
 };
+use aengine::gpu3d::{Bloom, DynamicScale, GpuModel};
 use aengine::prelude::*;
 use aengine::raster::glam::{Mat4, Vec2, Vec3, Vec4};
 use aengine::raster::{
@@ -58,6 +58,41 @@ const WALK: usize = 1;
 const IDLE: f32 = 4.0;
 /// The trail (xz): up from the meadow, in through the gap, round the fire,
 /// out and back down.
+/// A signpost beside the trail's first bend, facing back down to the meadow.
+const SIGN: Vec2 = Vec2::new(7.2, 2.7);
+const SIGN_BOARD: [&str; 4] = ["╔══════════════╗", "║  old ruin  ↑ ║", "║  meadow    ↓ ║", "╚══════════════╝"];
+/// A cat by the fire (ASCII art turning to the camera): sitting, tail
+/// flicked, blinking; played in `CAT_SEQ` order at 3 frames a second.
+const CAT: [[&str; 4]; 3] = [
+    [" /\\_/\\   ", "( o.o )  ", " > ^ <  )", "(_____)/ "],
+    [" /\\_/\\   ", "( o.o )  ", " > ^ <   ", "(_____)__"],
+    [" /\\_/\\   ", "( -.- )  ", " > ^ <  )", "(_____)/ "],
+];
+/// Stroke weights (font pixels added on each side of every stroke, at the
+/// 32 px the art is drawn with): bold reads from afar, 0 is the font as is.
+const CAT_WEIGHT: f32 = 1.5;
+const SIGN_WEIGHT: f32 = 0.5;
+const CAT_SEQ: [usize; 10] = [0, 0, 0, 1, 1, 0, 0, 2, 0, 0];
+
+/// ASCII art as a grid: `rows` printed in `fg` on `bg` (transparent: the
+/// art stands free), with `eyes` (char, color) recolored.
+fn art(rows: &[&str], fg: Rgba, bg: Rgba, eyes: Option<(char, Rgba)>) -> Grid {
+    let w = rows.iter().map(|r| r.chars().count()).max().unwrap_or(0) as i32;
+    let mut g = Grid::new(w, rows.len() as i32);
+    g.fill(g.rect(), Cell::TRANSPARENT);
+    for (y, row) in rows.iter().enumerate() {
+        for (x, c) in row.chars().enumerate() {
+            let fg = match eyes {
+                Some((e, col)) if c == e => col,
+                _ => fg,
+            };
+            let bg = if c == ' ' && bg.a == 0 { Rgba::TRANSPARENT } else { bg };
+            g.set(pt(x as i32, y as i32), Cell::new(c, fg, bg));
+        }
+    }
+    g
+}
+
 const TRAIL: [Vec2; 13] = [
     Vec2::new(4.0, 8.0),
     Vec2::new(6.0, 3.0),
@@ -186,6 +221,9 @@ struct Scene {
     grass_set: GlyphSetId,
     flower_set: GlyphSetId,
     spark_set: GlyphSetId,
+    /// ASCII art standing in the world: the signpost's board, the cat.
+    sign: AsciiSprite,
+    cat: AsciiSprite,
     /// The fire (GPU particles): flames and embers on the wind, their
     /// glyphs cooling `*` `+` `.`.
     fire: [Particles; 2],
@@ -239,6 +277,15 @@ impl Scene {
         let flower_set = r.add_glyph_set_ordered("*.o+", 1.0)?;
         let spark_set = r.add_glyph_set_ordered("*'.^,", 1.2)?;
         let cooling = r.add_glyph_set_ordered("*+.", 1.0)?;
+        let font = aengine::font::FontSpec::default_px(32.0).load().map_err(|e| e.to_string())?;
+        let wood = Rgba::new(70, 45, 28, 255);
+        let sign =
+            r.upload_ascii_weighted(&[art(&SIGN_BOARD, Rgba::new(235, 215, 170, 255), wood, None)], &font, SIGN_WEIGHT);
+        // Pale silver: it stands out in the orange firelight.
+        let fur = Rgba::new(205, 215, 240, 255);
+        let cat_frames: Vec<Grid> =
+            CAT.iter().map(|f| art(f, fur, Rgba::TRANSPARENT, Some(('o', Rgba::new(150, 255, 120, 255))))).collect();
+        let cat = r.upload_ascii_weighted(&cat_frames, &font, CAT_WEIGHT);
         let puffs = r.add_glyph_set_ordered("o:.", 1.0)?;
         let hearth = land.ground(RUIN.x, RUIN.y) + Vec3::Y * 0.08;
         let fire = [
@@ -303,6 +350,8 @@ impl Scene {
             grass_set,
             flower_set,
             spark_set,
+            sign,
+            cat,
             fire,
             cooling,
             dust,
@@ -707,6 +756,26 @@ impl Garden {
                 * Mat4::from_scale(Vec3::new(size * 1.4, size, size));
             r.draw(sc.cube, m, &Material { glyphs: Some(sg(sc.stone, 0.04).jitter(3.0)), ..stone(0.04, 3.0) });
         }
+        // The signpost: a post, its board facing back down the trail.
+        let post = self.land.ground(SIGN.x, SIGN.y);
+        let facing = (Vec3::new(TRAIL[0].x, 0.0, TRAIL[0].y) - Vec3::new(SIGN.x, 0.0, SIGN.y)).normalize();
+        r.draw(
+            sc.cube,
+            Mat4::from_translation(post + Vec3::Y * 0.6) * Mat4::from_scale(Vec3::new(0.09, 1.2, 0.09)),
+            &Material { specular: 0.0, ..Material::color(Vec3::new(0.3, 0.2, 0.12)) },
+        );
+        let board = sc.sign.placed(post + Vec3::Y * 0.85 + facing * 0.06, facing, Vec3::Y.cross(facing), 0.42);
+        r.draw_ascii(&sc.sign, 0, board, &Material { specular: 0.05, ..Material::default() });
+        // The cat by the fire, turning to the camera, lit by the flames.
+        let cat_at = fire + Vec3::new(0.85, -0.08, 0.6);
+        let cat_frame = CAT_SEQ[(t * 3.0) as usize % CAT_SEQ.len()];
+        let at = sc.cat.billboard(&r.camera, cat_at, 0.5, Facing::Upright);
+        r.draw_ascii(
+            &sc.cat,
+            cat_frame,
+            at,
+            &Material { specular: 0.0, emissive: Vec3::splat(0.08), ..Material::default() },
+        );
         // Stones ringing the fire.
         for i in 0..8 {
             let a = i as f32 / 8.0 * TAU;

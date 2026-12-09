@@ -19,6 +19,8 @@ pub struct Texture {
     w: usize,
     h: usize,
     rgba: Vec<u8>,
+    /// Mips keep the strongest alpha (see [`Texture::cutout`]).
+    cutout: bool,
 }
 
 impl fmt::Debug for Texture {
@@ -32,7 +34,7 @@ impl Texture {
     pub fn new(w: usize, h: usize, mut rgba: Vec<u8>) -> Self {
         let (w, h) = (w.max(1), h.max(1));
         rgba.resize(w * h * 4, 255);
-        Self { w, h, rgba }
+        Self { w, h, rgba, cutout: false }
     }
 
     /// One color per pixel from a function (0..1 per channel).
@@ -45,7 +47,7 @@ impl Texture {
                 rgba.extend([c.x, c.y, c.z, c.w].map(|v| v.round() as u8));
             }
         }
-        Self { w, h, rgba }
+        Self { w, h, rgba, cutout: false }
     }
 
     /// A single color.
@@ -113,13 +115,37 @@ impl Texture {
             for x in 0..w {
                 let (sx, sy) = ((x * 2).min(self.w - 1), (y * 2).min(self.h - 1));
                 let (sx1, sy1) = ((sx + 1).min(self.w - 1), (sy + 1).min(self.h - 1));
-                for c in 0..4 {
-                    let at = |px: usize, py: usize| self.rgba[(py * self.w + px) * 4 + c] as u32;
-                    rgba.push(((at(sx, sy) + at(sx1, sy) + at(sx, sy1) + at(sx1, sy1) + 2) / 4) as u8);
+                let at = |px: usize, py: usize, c: usize| self.rgba[(py * self.w + px) * 4 + c] as u32;
+                let four = [(sx, sy), (sx1, sy), (sx, sy1), (sx1, sy1)];
+                if self.cutout {
+                    // The strongest alpha, colors weighted by alpha (clear
+                    // texels don't tint the strokes).
+                    let alpha: u32 = four.iter().map(|&(x, y)| at(x, y, 3)).sum();
+                    for c in 0..3 {
+                        let weighted = four.iter().map(|&(x, y)| at(x, y, c) * at(x, y, 3)).sum::<u32>() + alpha / 2;
+                        let v = weighted
+                            .checked_div(alpha)
+                            .unwrap_or_else(|| (four.iter().map(|&(x, y)| at(x, y, c)).sum::<u32>() + 2) / 4);
+                        rgba.push(v as u8);
+                    }
+                    rgba.push(four.iter().map(|&(x, y)| at(x, y, 3)).max().unwrap_or(0) as u8);
+                } else {
+                    for c in 0..4 {
+                        rgba.push(((four.iter().map(|&(x, y)| at(x, y, c)).sum::<u32>() + 2) / 4) as u8);
+                    }
                 }
             }
         }
-        Some(Texture { w, h, rgba })
+        Some(Texture { w, h, rgba, cutout: self.cutout })
+    }
+
+    /// For alpha-cutout art (glyphs, leaves, fences): smaller mips keep the
+    /// strongest alpha of the texels they cover instead of the average, so
+    /// thin strokes stay (bolder) with distance instead of fading under
+    /// the cutoff and vanishing.
+    pub fn cutout(mut self) -> Self {
+        self.cutout = true;
+        self
     }
 
     /// Full mip chain: this image, then halves down to 1×1.
@@ -135,6 +161,22 @@ impl Texture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cutout_mips_keep_thin_strokes() {
+        // A one-texel line on clear: averaged away, kept by cutout mips.
+        let line = |cutout: bool| {
+            let t = Texture::from_fn(8, 8, |x, _| if x == 3 { Vec4::new(1.0, 0.0, 0.0, 1.0) } else { Vec4::ZERO });
+            let t = if cutout { t.cutout() } else { t };
+            t.mips()[2].clone()
+        };
+        let max_alpha = |t: &Texture| t.rgba().chunks(4).map(|p| p[3]).max().unwrap();
+        assert!(max_alpha(&line(false)) < 128, "averaged: under a 0.5 cutoff");
+        let kept = line(true);
+        assert_eq!(max_alpha(&kept), 255);
+        // Clear texels don't darken the stroke's color.
+        assert!(kept.rgba().chunks(4).filter(|p| p[3] > 0).all(|p| p[0] == 255));
+    }
 
     #[test]
     fn sampling_repeats_and_filters() {
