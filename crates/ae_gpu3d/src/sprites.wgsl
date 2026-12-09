@@ -9,6 +9,7 @@ struct SpriteStyle {
     d: vec4<f32>,   // rgb = tint, w = lean sensitivity
     e: vec4<f32>,   // x = root brightness (gradient; 1 = flat), y/z = fade near/far, w = 1 fade on + 2 no fog
     f: vec4<f32>,   // x = first input sprite, y = count, z = first light slot (the lighting pass), w = ground field on
+    l: vec4<f32>,   // density LOD: x = full-density distance, y = far, z = most widening, w = on
 };
 
 @group(1) @binding(2) var<uniform> st: SpriteStyle;
@@ -94,14 +95,46 @@ fn flutter_at(phase: f32) -> vec3<f32> {
     return sum;
 }
 
-// Distance thinning: a stable per-sprite random number against the share
-// kept at this distance.
-fn sprite_dropped(pos: vec3<f32>) -> bool {
-    if ((u32(st.e.w) & 1u) == 0u) {
-        return false;
+// The share of sprites kept at this distance (1 = all).
+fn sprite_keep(pos: vec3<f32>) -> f32 {
+    let d = distance(pos, g.eye.xyz);
+    if (st.l.w > 0.5) {
+        // Density LOD (same as `SpriteLod::keep`): full near, then falling
+        // with the square of the distance (as many blades per pixel at
+        // any distance), easing out to none at the far end.
+        let near = st.l.x;
+        let share = min(1.0, (near * near) / max(d * d, 1e-6));
+        return share * clamp((st.l.y - d) / (st.l.y * 0.15), 0.0, 1.0);
     }
-    let keep = clamp((st.e.z - distance(pos, g.eye.xyz)) / (st.e.z - st.e.y), 0.0, 1.0);
-    return hash2(pos.xz * 17.0 + vec2<f32>(3.1, 7.7)) >= keep;
+    if ((u32(st.e.w) & 1u) == 0u) {
+        return 1.0;
+    }
+    return clamp((st.e.z - d) / (st.e.z - st.e.y), 0.0, 1.0);
+}
+
+// Distance thinning: a stable per-sprite random number (`sprite_rank`)
+// against the share kept at this distance.
+fn sprite_dropped(pos: vec3<f32>) -> bool {
+    return sprite_rank(pos) >= sprite_keep(pos);
+}
+
+// Same as `sprite_rank` on the CPU, bit for bit: integer hashing of the
+// position's exact bits (a float hash rounds differently on the GPU).
+fn sprite_rank(pos: vec3<f32>) -> f32 {
+    var h = (bitcast<u32>(pos.x) * 0x9E3779B1u) ^ (bitcast<u32>(pos.z) * 0x85EBCA77u);
+    h = (h ^ (h >> 16u)) * 0x7FEB352Du;
+    h = (h ^ (h >> 15u)) * 0x846CA68Bu;
+    h = h ^ (h >> 16u);
+    return f32(h >> 8u) / 16777216.0;
+}
+
+// Kept sprites widen as their neighbours drop, so a thinned field still
+// covers the ground (capped).
+fn sprite_widen(pos: vec3<f32>) -> f32 {
+    if (st.l.w < 0.5) {
+        return 1.0;
+    }
+    return clamp(inverseSqrt(max(sprite_keep(pos), 1e-4)), 1.0, st.l.z);
 }
 
 struct SpriteFrame {
@@ -192,7 +225,7 @@ fn vs_sprite(@builtin(vertex_index) vi: u32, s: SpriteIn) -> SpriteOut {
     }
     let f = sprite_frame(s.pos, s.size, s.phase);
     let top = f.top;
-    let w = s.size * st.a.z;
+    let w = s.size * st.a.z * sprite_widen(s.pos);
     let p = s.pos + f.right * (c.x * w) + (top - s.pos) * c.y;
 
     // Pick the glyph by how the blade leans on screen: \ | / …

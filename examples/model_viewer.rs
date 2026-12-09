@@ -1,6 +1,6 @@
 //! M5 first look: a glTF model with skeletal animation, in glyphs. The
 //! Khronos sample Fox (see assets/models/CREDITS.md) trots in a circle
-//! through grass under a low moon, cross-fading between its clips; its
+//! through a meadow of a million grass blades under a low moon, cross-fading between its clips; its
 //! feet part the grass. Three looks for the model (t):
 //! - **screen** (default, the reference game's look): tiny glyphs in level
 //!   rows on a fixed screen grid, brightness picking each one, colored by
@@ -11,7 +11,8 @@
 //!     cargo run --release --example model_viewer [path/to/model.glb]
 //!
 //! 1 / 2 / 3 (or tab): clip · n: pack of 1 / 8 / 32 foxes (all bent on
-//! the GPU) · t: look · [ / ]: glyph size · drag: orbit · wheel:
+//! the GPU) · l: grass level of detail on / off (off: every blade in
+//! view, to compare) · t: look · [ / ]: glyph size · drag: orbit · wheel:
 //! zoom · , / .: this clip's pace (legs and ground speed together, so
 //! the feet stay planted) · - / +: slow motion / fast forward (all
 //! time) · space: pause · q: quit.
@@ -22,12 +23,12 @@ use std::f32::consts::TAU;
 
 use aengine::asset::{Model, Pose, skin_mesh};
 use aengine::gpu3d::{
-    FieldLayers, FieldPush, GlyphSprite, Gpu3D, GpuModel, GrassLayer, GroundField, MeshId, SpriteBatch, SpriteStyle,
-    Wind,
+    FieldLayers, FieldPush, GlyphSprite, Gpu3D, GpuModel, GrassLayer, GroundField, MeshId, SpriteField, SpriteLod,
+    SpriteStyle, Wind,
 };
 use aengine::prelude::*;
 use aengine::raster::glam::{Mat4, Vec2, Vec3};
-use aengine::raster::{Follow, GlyphMapping, GlyphSetId, Light, Material, Mesh, Orbit, Shadow, SurfaceGlyphs};
+use aengine::raster::{Fog, Follow, GlyphMapping, GlyphSetId, Light, Material, Mesh, Orbit, Shadow, SurfaceGlyphs};
 
 const FOX: &str = "assets/models/fox/fox.glb";
 /// Radius of the circle the model walks.
@@ -35,7 +36,10 @@ const FOX: &str = "assets/models/fox/fox.glb";
 const PATH: f32 = 5.0;
 /// Seconds to cross-fade between clips.
 const FADE: f32 = 0.35;
-const GRASS: usize = 40_000;
+/// Blades in the meadow (a disc `MEADOW` metres across), drawn with a
+/// density level of detail.
+const GRASS: usize = 1_000_000;
+const MEADOW: f32 = 45.0;
 /// Pace of the Fox's run clip (see `Viewer::new`).
 const RUN_PACE: f32 = 1.7;
 /// Pack sizes (n cycles): every fox is bent on the GPU.
@@ -48,7 +52,7 @@ struct Scene {
     /// The leader, then the rest of the pack (copies posed on their own).
     pack: Vec<GpuModel>,
     ground: MeshId,
-    grass: SpriteBatch,
+    grass: SpriteField,
     grass_set: GlyphSetId,
     fur: GlyphSetId,
     letters: GlyphSetId,
@@ -81,6 +85,8 @@ struct Viewer {
     look: usize,
     /// Index into PACKS: how many foxes run.
     pack: usize,
+    /// Grass density LOD on (l toggles, to compare).
+    lod: bool,
     /// Screen glyph height in output pixels.
     glyph_px: f32,
     paused: bool,
@@ -162,6 +168,7 @@ impl Viewer {
             pace: Vec::new(),
             look: 0,
             pack: 0,
+            lod: true,
             glyph_px: 9.0,
             paused: false,
             camera,
@@ -255,7 +262,7 @@ impl Scene {
         let mut rng = Rng::new(5);
         let grass: Vec<GlyphSprite> = (0..GRASS)
             .map(|_| {
-                let (a, d) = (rng.f32() * TAU, 9.0 * rng.f32().sqrt());
+                let (a, d) = (rng.f32() * TAU, MEADOW * rng.f32().sqrt());
                 let shade = rng.range_f32(0.5, 1.2);
                 GlyphSprite {
                     pos: Vec3::new(d * a.cos(), 0.0, d * a.sin()),
@@ -266,12 +273,12 @@ impl Scene {
                 }
             })
             .collect();
-        let mut ground = Mesh::cylinder(10.0, 0.1, 64);
+        let mut ground = Mesh::cylinder(MEADOW + 5.0, 0.1, 96);
         ground.transform(Mat4::from_translation(Vec3::Y * -0.1));
         Ok(Self {
             pack: vec![r.upload_model(model)],
             ground: r.upload(&ground),
-            grass: r.upload_sprites(&grass),
+            grass: r.upload_sprite_field(&grass, 4.0),
             r,
             grass_set,
             fur,
@@ -305,6 +312,9 @@ impl Game for Viewer {
         }
         if ctx.pressed(Key::Tab) && clips > 0 {
             self.set_clip((self.clip + 1) % clips);
+        }
+        if ctx.pressed(Key::Char('l')) {
+            self.lod = !self.lod;
         }
         if ctx.pressed(Key::Char('n')) {
             self.pack = (self.pack + 1) % PACKS.len();
@@ -401,19 +411,23 @@ impl Game for Viewer {
             })
             .collect();
         let status = format!(
-            " model viewer · [#fff]{}[/] fps · {} · {} triangles · {:.1} m/s · pace [#8cf]{:.2}x[/] · time [#8cf]{:.2}x[/]",
+            " model viewer · [#fff]{}[/] fps · {} · {} triangles · {:.1} m/s · pace [#8cf]{:.2}x[/] · time [#8cf]{:.2}x[/] · \
+             grass [#8cf]{}k[/] of {}k blades drawn",
             ctx.fps().round(),
             self.path,
             m.meshes.iter().flat_map(|x| &x.primitives).map(|p| p.mesh.triangle_count()).sum::<usize>(),
             self.speed,
             self.pace.get(self.clip).copied().unwrap_or(1.0),
             self.rate,
+            self.scene.as_ref().map_or(0, |sc| sc.r.stats.sprites / 1000),
+            GRASS / 1000,
         );
         let keys = format!(
-            " clip: {} · [#fff]tab[/] next · [#fff]n[/] foxes [#8cf]{}[/] · [#fff]t[/] look [#8cf]{}[/] · [#fff][ ][/] glyph [#8cf]{}px[/] · [#fff]drag[/] orbit · [#fff]wheel[/] zoom · \
+            " clip: {} · [#fff]tab[/] next · [#fff]n[/] foxes [#8cf]{}[/] · [#fff]l[/] grass LOD [#8cf]{}[/] · [#fff]t[/] look [#8cf]{}[/] · [#fff][ ][/] glyph [#8cf]{}px[/] · [#fff]drag[/] orbit · [#fff]wheel[/] zoom · \
              [#fff], .[/] pace · [#fff]- +[/] time · [#fff]space[/] pause · [#fff]q[/] quit ",
             clips.join(" "),
             PACKS[self.pack],
+            if self.lod { "on" } else { "off" },
             LOOKS[self.look],
             self.glyph_px,
         );
@@ -443,6 +457,7 @@ impl Viewer {
         r.lights =
             vec![Light::Directional { dir: Vec3::new(0.4, -0.6, 0.7).normalize(), color: Vec3::new(0.75, 0.8, 1.0) }];
         r.ambient = Vec3::new(0.12, 0.13, 0.2);
+        r.fog = Some(Fog { color: Vec3::new(0.02, 0.025, 0.05), density: 0.04, start: 25.0 });
         r.shadow = Some(Shadow { center: pos, radius: 7.0, resolution: 1024, ..Shadow::default() });
         r.field = Some(GroundField {
             center: Vec2::new(pos.x, pos.z),
@@ -485,7 +500,8 @@ impl Viewer {
                 * Mat4::from_scale(Vec3::splat(self.scale));
             r.draw_model_posed(gpu, model, pose, placement, |m| Material { glyphs, ..*m });
         }
-        r.draw_sprite_batch(sc.grass, &SpriteStyle::grass(sc.grass_set, 3));
+        let lod = self.lod.then_some(SpriteLod::default());
+        r.draw_sprite_field(&sc.grass, &SpriteStyle { lod, ..SpriteStyle::grass(sc.grass_set, 3) });
         Some(r.render_layer())
     }
 }

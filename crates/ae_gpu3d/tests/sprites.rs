@@ -1,7 +1,7 @@
 //! Glyph sprites: placement, depth, wind lean, batch vs per-frame.
 
 use ae_core::Rect;
-use ae_gpu3d::{GlyphSprite, Gpu3D, GpuContext, SpriteStyle, Wind};
+use ae_gpu3d::{GlyphSprite, Gpu3D, GpuContext, SpriteLod, SpriteStyle, Wind};
 use ae_raster::glam::{Mat4, Vec2, Vec3};
 use ae_raster::{Camera3D, Material, Mesh, Projection};
 use ae_render::gpu::{Image, headless_context, read_texture};
@@ -227,4 +227,74 @@ fn sprites_stay_lit_when_buffers_grow() {
         let lit_px = lit(&read(&ctx, &g));
         assert!(lit_px > 500, "{n} sprites: the middle one should be lit ({lit_px} px)");
     }
+}
+
+/// A meadow of `n` blades over `half`×2 metres square.
+fn meadow(n: usize, half: f32) -> Vec<GlyphSprite> {
+    let mut seed = 1u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as f32 / (1u32 << 24) as f32
+    };
+    (0..n)
+        .map(|_| {
+            let pos = Vec3::new((next() * 2.0 - 1.0) * half, 0.0, (next() * 2.0 - 1.0) * half);
+            GlyphSprite { phase: next(), ..GlyphSprite::new(pos, 0.3, Vec3::ONE) }
+        })
+        .collect()
+}
+
+/// Seen low over a wide meadow with a perspective camera.
+fn meadow_view(g: &mut Gpu3D) {
+    g.camera = Camera3D::looking_at(Vec3::new(0.0, 1.6, 0.0), Vec3::new(0.0, 0.0, -25.0), 60.0);
+    g.fit_pixels(Rect::new(0, 0, 80, 40), (320, 200));
+}
+
+/// The chunked field sends only what the GPU would keep: drawn with
+/// culling and per-chunk counts, the picture is exactly the one sending
+/// every blade gives (the GPU thinning each by its rank).
+#[test]
+fn sprite_field_chunks_lose_nothing_the_gpu_keeps() {
+    let Some((ctx, mut g)) = setup() else { return };
+    meadow_view(&mut g);
+    let set = g.add_glyph_set_ordered("|", 0.0).unwrap();
+    let blades = meadow(120_000, 60.0);
+    let field = g.upload_sprite_field(&blades, 6.0);
+    let all = g.upload_sprites(&blades);
+    assert!(field.chunk_count() > 300);
+    let style = SpriteStyle { lod: Some(SpriteLod { full: 6.0, far: 50.0, widen: 2.0 }), ..SpriteStyle::new(set) };
+    g.begin(Vec3::ZERO);
+    g.draw_sprite_field(&field, &style);
+    g.render_layer();
+    let sent = g.stats.sprites;
+    let chunked = read(&ctx, &g);
+    g.begin(Vec3::ZERO);
+    g.draw_sprite_batch(all, &style);
+    g.render_layer();
+    let every = read(&ctx, &g);
+    let differ = chunked.rgba.chunks(4).zip(every.rgba.chunks(4)).filter(|(a, b)| a != b).count();
+    assert!(lit(&every) > 2000, "the meadow should show ({} px)", lit(&every));
+    assert_eq!(differ, 0, "chunks dropped blades the GPU keeps");
+    assert!(sent * 8 < blades.len(), "culling and LOD should send few blades ({sent} of {})", blades.len());
+}
+
+/// Thinned and widened, the far meadow covers about as much as the full
+/// one (it doesn't go bald in the distance).
+#[test]
+fn sprite_lod_keeps_the_field_covered() {
+    let Some((ctx, mut g)) = setup() else { return };
+    meadow_view(&mut g);
+    let set = g.add_glyph_set_ordered("|", 0.0).unwrap();
+    let field = g.upload_sprite_field(&meadow(200_000, 40.0), 5.0);
+    let mut shot = |lod: Option<SpriteLod>| {
+        g.begin(Vec3::ZERO);
+        g.draw_sprite_field(&field, &SpriteStyle { lod, ..SpriteStyle::new(set) });
+        g.render_layer();
+        (lit(&read(&ctx, &g)), g.stats.sprites)
+    };
+    let (full_px, full_n) = shot(None);
+    let (lod_px, lod_n) = shot(Some(SpriteLod { full: 5.0, far: 200.0, widen: 3.0 }));
+    eprintln!("full {full_px} px from {full_n} blades; lod {lod_px} px from {lod_n}");
+    assert!(lod_n * 3 < full_n, "LOD should send far fewer ({lod_n} vs {full_n})");
+    assert!(lod_px * 10 > full_px * 7, "coverage held ({lod_px} vs {full_px} px)");
 }

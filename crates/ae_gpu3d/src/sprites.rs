@@ -83,6 +83,47 @@ pub struct SpriteStyle {
     pub style_id: f32,
     /// Fades into the fog with distance (off for stars and other sky).
     pub fog: bool,
+    /// Density level of detail for large fields (replaces `fade`): see
+    /// [`SpriteLod`] and [`crate::Gpu3D::draw_sprite_field`].
+    pub lod: Option<SpriteLod>,
+}
+
+/// Fewer, wider sprites with distance, for fields of a million blades.
+/// All are drawn nearer than `full`; beyond it the share kept falls with
+/// the square of the distance, so the number per screen pixel stays the
+/// same and the far field looks as full for a fraction of the cost; none
+/// beyond `far`. Which sprites stay is stable (no flicker as the camera
+/// moves), and the kept ones widen (up to `widen` times) to cover for
+/// the dropped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpriteLod {
+    pub full: f32,
+    pub far: f32,
+    pub widen: f32,
+}
+
+impl Default for SpriteLod {
+    fn default() -> Self {
+        Self { full: 8.0, far: 90.0, widen: 2.5 }
+    }
+}
+
+impl SpriteLod {
+    /// The share of sprites kept at distance `d` (same as the GPU).
+    pub fn keep(&self, d: f32) -> f32 {
+        let share = (self.full * self.full / (d * d).max(1e-6)).min(1.0);
+        share * ((self.far - d) / (self.far * 0.15)).clamp(0.0, 1.0)
+    }
+}
+
+/// A sprite's stable random number in 0..1 (same as the GPU): distance
+/// thinning keeps it while it is below the share kept.
+pub fn sprite_rank(pos: Vec3) -> f32 {
+    let mut h = pos.x.to_bits().wrapping_mul(0x9E3779B1) ^ pos.z.to_bits().wrapping_mul(0x85EBCA77);
+    h = (h ^ (h >> 16)).wrapping_mul(0x7FEB352D);
+    h = (h ^ (h >> 15)).wrapping_mul(0x846CA68B);
+    h ^= h >> 16;
+    (h >> 8) as f32 / 16_777_216.0
 }
 
 impl SpriteStyle {
@@ -102,6 +143,7 @@ impl SpriteStyle {
             unlit: false,
             style_id: 0.0,
             fog: true,
+            lod: None,
         }
     }
 
@@ -239,6 +281,7 @@ pub(crate) struct SpriteStyleRaw {
     d: [f32; 4],
     e: [f32; 4],
     f: [f32; 4],
+    l: [f32; 4],
 }
 
 impl SpriteStyleRaw {
@@ -261,6 +304,10 @@ impl SpriteStyleRaw {
                 None => [s.gradient, 0.0, 0.0, 0.0],
             },
             f: [first as f32, count as f32, lit as f32, if s.field { 1.0 } else { 0.0 }],
+            l: match s.lod {
+                Some(l) => [l.full.max(1e-3), l.far.max(1e-3), l.widen.max(1.0), 1.0],
+                None => [0.0; 4],
+            },
         };
         if !s.fog {
             raw.e[3] += 2.0;
@@ -276,12 +323,10 @@ pub(crate) const SPRITE_LIT_STRIDE: u64 = 16;
 /// Where a sprite draw reads its instances.
 #[derive(Clone, Copy)]
 pub(crate) enum SpriteSource {
-    Batch(SpriteBatch),
+    /// Sprites `first..first + count` of a batch.
+    Batch { batch: SpriteBatch, first: u32 },
     /// A range of this frame's immediate sprites.
-    Frame {
-        first: u32,
-        count: u32,
-    },
+    Frame { first: u32, count: u32 },
 }
 
 #[derive(Clone, Copy)]

@@ -30,6 +30,7 @@ mod glyphs;
 mod layer_pass;
 mod model;
 mod skin;
+mod sprite_field;
 mod sprites;
 
 use ascii_pass::AsciiPass;
@@ -41,7 +42,8 @@ pub use glyphs::MAX_SURFACE_GLYPHS;
 pub use layer_pass::Bloom;
 use layer_pass::LayerPass;
 pub use model::GpuModel;
-pub use sprites::{Facing, GlyphSprite, SpriteBatch, SpriteStyle, Wind};
+pub use sprite_field::SpriteField;
+pub use sprites::{Facing, GlyphSprite, SpriteBatch, SpriteLod, SpriteStyle, Wind, sprite_rank};
 use sprites::{SPRITE_LIT_STRIDE, SPRITE_STRIDE, SpriteDraw, SpriteRaw, SpriteSource, SpriteStyleRaw};
 
 /// Most winds blowing at once (see [`Gpu3D::winds`]).
@@ -880,7 +882,7 @@ impl Gpu3D {
         let Some(&(_, count)) = self.sprite_batches.get(batch.0 as usize) else { return };
         if count > 0 && self.push_sprite_style(style, 0, count) {
             self.stats.sprites += count as usize;
-            self.push_sprite_draw(SpriteSource::Batch(batch), count);
+            self.push_sprite_draw(SpriteSource::Batch { batch, first: 0 }, count);
         }
     }
 
@@ -1157,10 +1159,7 @@ impl Gpu3D {
             let offset = (d.style as u64 * self.sprite_style_align) as u32;
             pass.set_bind_group(1, &self.sprite_bind, &[offset]);
             let (buf, start, count) = match d.source {
-                SpriteSource::Batch(b) => {
-                    let (buf, n) = &self.sprite_batches[b.0 as usize];
-                    (buf, 0, *n)
-                }
+                SpriteSource::Batch { batch, first } => (&self.sprite_batches[batch.0 as usize].0, first, d.count),
                 SpriteSource::Frame { first, count } => (&self.sprite_frame_buf, first, count),
             };
             let from = start as u64 * SPRITE_STRIDE;
@@ -1195,7 +1194,7 @@ impl Gpu3D {
         }
         for d in &self.sprite_draws {
             let (key, input) = match d.source {
-                SpriteSource::Batch(b) => (Some(b.0), &self.sprite_batches[b.0 as usize].0),
+                SpriteSource::Batch { batch, .. } => (Some(batch.0), &self.sprite_batches[batch.0 as usize].0),
                 SpriteSource::Frame { .. } => (None, &self.sprite_frame_buf),
             };
             self.sprite_light_binds.entry(key).or_insert_with(|| {
@@ -1226,7 +1225,7 @@ impl Gpu3D {
         pass.set_bind_group(2, self.env_bind(), &[]);
         for d in &self.sprite_draws {
             let key = match d.source {
-                SpriteSource::Batch(b) => Some(b.0),
+                SpriteSource::Batch { batch, .. } => Some(batch.0),
                 SpriteSource::Frame { .. } => None,
             };
             let offset = (d.style as u64 * self.sprite_style_align) as u32;
