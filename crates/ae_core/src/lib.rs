@@ -10,6 +10,7 @@ pub mod camera;
 pub mod cell;
 pub mod color;
 pub mod cp437;
+pub mod export;
 pub mod geom;
 pub mod grid;
 pub mod input;

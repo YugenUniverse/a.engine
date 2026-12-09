@@ -1,0 +1,14 @@
+[package]
+name = "ae_cli"
+description = "a.engine command-line tools: convert images to ASCII art"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ae"
+path = "src/main.rs"
+
+[dependencies]
+ae_core = { path = "../../crates/ae_core" }
+ae_font = { path = "../../crates/ae_font" }
+ae_raster = { path = "../../crates/ae_raster" }

@@ -137,7 +137,7 @@ No ECS imposed: games bring their own structure (hecs or bevy_ecs if wanted). Ke
 - **`examples/rogue_demo`**: a playable small dungeon with FOV, lighting and particles. This is the proof the engine works.
 - Added along the way: `Camera2D` (world zoom, follow, bounds, picking), output zoom, and a grid that follows the window size (see "Cameras and zoom" below)
 
-**M3: Raster→ASCII (second focus)**
+**M3: Raster→ASCII (second focus)** ✅ done
 - `Camera3D` (see "Cameras and zoom"), drawing into a view rectangle like `Camera2D`
 - `ae_raster` pixel buffer + CPU triangle rasterizer + z-buffer + simple camera/mesh (OBJ loading)
 - Converters: luminance ramp, edge glyphs (Sobel/DoG), shape-matching, half-block, quadrant, braille; color + dithering options
@@ -174,11 +174,34 @@ Each milestone ends with a runnable example; that example drives the API design.
 - `smoothing` glides the position. `zoom_smoothing` is off by default, because in-between zooms make tiles cover uneven cell counts on a grid.
 - `offset` is in screen cells, for screen shake. It is not affected by zoom.
 
-**3. 3D camera (planned, M3)** (`ae_raster::Camera3D`)
+**3. 3D camera** (`ae_raster::Camera3D`, done in M3)
 - Position plus orientation (yaw/pitch/roll or look-at), perspective (fov) or orthographic, near/far planes.
 - It renders into the same kind of view rectangle as `Camera2D`, at cells × subcells (e.g. 2×4 for braille, 1×2 for half blocks). Its aspect ratio = view cells × `cell_aspect`, so a sphere stays round on tall terminal cells and on square fonts alike.
 - `screen_to_ray` for picking, the counterpart of `screen_to_tile`. Orbit, fly and follow controllers are helpers on top, not built in.
 - Zoom in 3D is fov (perspective) or scale (orthographic), and output zoom still applies on top. A 2D UI and a 3D view can share one screen: each camera owns a view rectangle.
+- As built: `Renderer3D::fit(view, sub, cell_aspect)` sizes the pixel buffers for a rectangle of the grid. `cell_ray(cell)` and `world_to_cell(point)` handle picking and labels. `ascii::draw(raster, grid, view, style)` turns the pixels into glyphs, and empty pixels leave the grid untouched, so 3D can be drawn over 2D.
+
+## How the raster → ASCII modes work (M3)
+
+| mode | pixels per cell | how |
+|---|---|---|
+| ramp | 2×2 | average brightness picks a character from a dark→bright ramp; optional Bayer dithering |
+| edges | 4×4 | outline glyphs `- \ \| /` where depth jumps, normals bend or brightness changes; ramp inside |
+| half blocks | 1×2 | `▀` with the top color as foreground and the bottom color as background |
+| quadrants | 2×2 | the best two-color split of the four quadrants (`▘▝▖▗▚▞▙▛▜▟`…) |
+| braille | 2×4 | one dot per sub-pixel above a brightness threshold |
+| shapes | 4×6 | the glyph whose sampled bitmap is closest to the pixels (any font) |
+
+How edges are found:
+- Depth uses the Laplacian of *inverse* depth. 1/z changes linearly across any flat surface on screen, so slanted floors produce no false outlines; only real jumps count.
+- Normals use a Sobel filter, which finds creases between faces.
+- Brightness uses a Sobel filter, which finds borders in pictures.
+- The outline direction comes from a structure tensor of these gradients, corrected for the cell aspect.
+
+How the rasterizer works:
+- Edge tests are exact integers on a 1/256-pixel grid, with a top-left fill rule: triangles sharing an edge leave no gaps and draw no pixel twice.
+- Triangles are clipped at the near plane, so the camera can pass through geometry.
+- Shading is perspective-correct and per pixel: ambient, directional and point lights, Blinn-Phong highlights.
 
 ---
 

@@ -1,0 +1,377 @@
+//! Triangle meshes: primitives, OBJ loading, normals, transforms.
+//!
+//! Triangles are counter-clockwise when seen from the front.
+
+use std::f32::consts::{PI, TAU};
+use std::path::Path;
+
+use glam::{Mat3, Mat4, Vec3};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vertex {
+    pub pos: Vec3,
+    pub normal: Vec3,
+    /// Per-vertex color, multiplied with the material color (white = none).
+    pub color: Vec3,
+}
+
+impl Vertex {
+    pub fn new(pos: Vec3, normal: Vec3) -> Self {
+        Self { pos, normal, color: Vec3::ONE }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Mesh {
+    pub vertices: Vec<Vertex>,
+    /// Three indices per triangle.
+    pub indices: Vec<u32>,
+}
+
+impl Mesh {
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    /// Append another mesh.
+    pub fn merge(&mut self, other: &Mesh) {
+        let base = self.vertices.len() as u32;
+        self.vertices.extend_from_slice(&other.vertices);
+        self.indices.extend(other.indices.iter().map(|i| i + base));
+    }
+
+    /// Paint every vertex one color.
+    pub fn with_color(mut self, color: Vec3) -> Self {
+        for v in &mut self.vertices {
+            v.color = color;
+        }
+        self
+    }
+
+    /// Transform positions and normals in place.
+    pub fn transform(&mut self, m: Mat4) {
+        let n = Mat3::from_mat4(m).inverse().transpose();
+        for v in &mut self.vertices {
+            v.pos = m.transform_point3(v.pos);
+            v.normal = (n * v.normal).normalize_or_zero();
+        }
+    }
+
+    /// Axis-aligned bounds (min, max); zero for an empty mesh.
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        if self.vertices.is_empty() {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        self.vertices.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), v| (lo.min(v.pos), hi.max(v.pos)))
+    }
+
+    /// Center at the origin and scale so the largest side is `size`.
+    pub fn normalized(mut self, size: f32) -> Self {
+        let (lo, hi) = self.bounds();
+        let extent = (hi - lo).max_element();
+        if extent > 0.0 {
+            let m = Mat4::from_scale(Vec3::splat(size / extent)) * Mat4::from_translation(-(lo + hi) / 2.0);
+            self.transform(m);
+        }
+        self
+    }
+
+    /// Recompute normals. `smooth`: average over shared vertices (positions
+    /// that are equal count as shared); otherwise every triangle gets its own
+    /// vertices with the face normal (crisp edges).
+    pub fn compute_normals(&mut self, smooth: bool) {
+        if !smooth {
+            let mut out = Mesh::default();
+            for t in self.indices.as_chunks::<3>().0 {
+                let v: [Vertex; 3] = [0, 1, 2].map(|k| self.vertices[t[k] as usize]);
+                let n = (v[1].pos - v[0].pos).cross(v[2].pos - v[0].pos).normalize_or_zero();
+                for mut x in v {
+                    x.normal = n;
+                    out.indices.push(out.vertices.len() as u32);
+                    out.vertices.push(x);
+                }
+            }
+            *self = out;
+            return;
+        }
+        // Weld equal positions so seams (e.g. a sphere's wrap) are smooth too.
+        let mut key_of = std::collections::HashMap::new();
+        let keys: Vec<usize> = self
+            .vertices
+            .iter()
+            .map(|v| {
+                let k = [v.pos.x, v.pos.y, v.pos.z].map(|c| (c * 1e4).round() as i64);
+                let next = key_of.len();
+                *key_of.entry(k).or_insert(next)
+            })
+            .collect();
+        let mut acc = vec![Vec3::ZERO; key_of.len()];
+        for t in self.indices.as_chunks::<3>().0 {
+            let p = [0, 1, 2].map(|k| self.vertices[t[k] as usize].pos);
+            let n = (p[1] - p[0]).cross(p[2] - p[0]); // area-weighted
+            for &i in t {
+                acc[keys[i as usize]] += n;
+            }
+        }
+        for (v, k) in self.vertices.iter_mut().zip(&keys) {
+            v.normal = acc[*k].normalize_or_zero();
+        }
+    }
+
+    // ----- primitives --------------------------------------------------------------
+
+    /// A cube centered at the origin with crisp faces.
+    pub fn cube(size: f32) -> Self {
+        let h = size / 2.0;
+        let mut m = Mesh::default();
+        let faces = [
+            (Vec3::X, Vec3::Y, Vec3::NEG_Z),
+            (Vec3::NEG_X, Vec3::Y, Vec3::Z),
+            (Vec3::Y, Vec3::NEG_Z, Vec3::X),
+            (Vec3::NEG_Y, Vec3::Z, Vec3::X),
+            (Vec3::Z, Vec3::Y, Vec3::X),
+            (Vec3::NEG_Z, Vec3::Y, Vec3::NEG_X),
+        ];
+        for (n, up, right) in faces {
+            let base = m.vertices.len() as u32;
+            for (u, v) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                m.vertices.push(Vertex::new((n + right * u + up * v) * h, n));
+            }
+            m.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        m
+    }
+
+    /// A flat square on the XZ plane facing +Y, split into `div`×`div` quads.
+    pub fn plane(size: f32, div: u32) -> Self {
+        let div = div.max(1);
+        let mut m = Mesh::default();
+        for j in 0..=div {
+            for i in 0..=div {
+                let (u, v) = (i as f32 / div as f32 - 0.5, j as f32 / div as f32 - 0.5);
+                m.vertices.push(Vertex::new(Vec3::new(u * size, 0.0, v * size), Vec3::Y));
+            }
+        }
+        grid_indices(&mut m.indices, div, div);
+        m
+    }
+
+    /// A UV sphere.
+    pub fn sphere(radius: f32, segments: u32, rings: u32) -> Self {
+        let (seg, rings) = (segments.max(3), rings.max(2));
+        let mut m = Mesh::default();
+        for j in 0..=rings {
+            let phi = PI * j as f32 / rings as f32;
+            for i in 0..=seg {
+                let th = TAU * i as f32 / seg as f32;
+                let n = Vec3::new(phi.sin() * th.cos(), phi.cos(), -phi.sin() * th.sin());
+                m.vertices.push(Vertex::new(n * radius, n));
+            }
+        }
+        grid_indices(&mut m.indices, seg, rings);
+        m
+    }
+
+    /// A torus around the Y axis: `major` ring radius, `minor` tube radius.
+    pub fn torus(major: f32, minor: f32, segments: u32, sides: u32) -> Self {
+        let (seg, sides) = (segments.max(3), sides.max(3));
+        let mut m = Mesh::default();
+        for j in 0..=sides {
+            let a = TAU * j as f32 / sides as f32;
+            for i in 0..=seg {
+                let th = TAU * i as f32 / seg as f32;
+                let dir = Vec3::new(th.cos(), 0.0, -th.sin());
+                let n = dir * a.cos() - Vec3::Y * a.sin();
+                m.vertices.push(Vertex::new(dir * major + n * minor, n));
+            }
+        }
+        grid_indices(&mut m.indices, seg, sides);
+        m
+    }
+
+    /// A closed cylinder along Y, centered at the origin.
+    pub fn cylinder(radius: f32, height: f32, segments: u32) -> Self {
+        let seg = segments.max(3);
+        let h = height / 2.0;
+        let mut m = Mesh::default();
+        for j in 0..=1 {
+            let y = if j == 0 { h } else { -h };
+            for i in 0..=seg {
+                let th = TAU * i as f32 / seg as f32;
+                let n = Vec3::new(th.cos(), 0.0, -th.sin());
+                m.vertices.push(Vertex::new(n * radius + Vec3::Y * y, n));
+            }
+        }
+        grid_indices(&mut m.indices, seg, 1);
+        for (y, n) in [(h, Vec3::Y), (-h, Vec3::NEG_Y)] {
+            let c = m.vertices.len() as u32;
+            m.vertices.push(Vertex::new(Vec3::Y * y, n));
+            for i in 0..=seg {
+                let th = TAU * i as f32 / seg as f32;
+                m.vertices.push(Vertex::new(Vec3::new(th.cos() * radius, y, -th.sin() * radius), n));
+            }
+            for i in 0..seg {
+                let (a, b) = (c + 1 + i, c + 2 + i);
+                if n.y > 0.0 { m.indices.extend([c, a, b]) } else { m.indices.extend([c, b, a]) }
+            }
+        }
+        m
+    }
+
+    // ----- OBJ ---------------------------------------------------------------------
+
+    /// Parse Wavefront OBJ text: `v`, `vn`, `f` (any polygon, `v`, `v/t`,
+    /// `v//n`, `v/t/n`, negative indices). Other lines are ignored. Missing
+    /// normals are computed smooth.
+    pub fn from_obj(text: &str) -> Result<Self, String> {
+        let mut pos: Vec<Vec3> = Vec::new();
+        let mut nor: Vec<Vec3> = Vec::new();
+        let mut m = Mesh::default();
+        let mut missing_normals = false;
+        let mut cache = std::collections::HashMap::new();
+        for (ln, line) in text.lines().enumerate() {
+            let err = |what: &str| format!("obj line {}: {what}", ln + 1);
+            let mut it = line.split_whitespace();
+            match it.next() {
+                Some("v") | Some("vn") => {
+                    let tag = line.split_whitespace().next().unwrap();
+                    let c: Vec<f32> =
+                        it.take(3).map(|s| s.parse().map_err(|_| err("bad number"))).collect::<Result<_, _>>()?;
+                    if c.len() < 3 {
+                        return Err(err("need 3 numbers"));
+                    }
+                    let v = Vec3::new(c[0], c[1], c[2]);
+                    if tag == "v" { pos.push(v) } else { nor.push(v.normalize_or_zero()) }
+                }
+                Some("f") => {
+                    let mut poly = Vec::new();
+                    for item in it {
+                        let mut parts = item.split('/');
+                        let resolve = |s: Option<&str>, len: usize| -> Result<Option<usize>, String> {
+                            match s.filter(|s| !s.is_empty()) {
+                                None => Ok(None),
+                                Some(s) => {
+                                    let i: i64 = s.parse().map_err(|_| err("bad index"))?;
+                                    let idx = if i < 0 { len as i64 + i } else { i - 1 };
+                                    if idx < 0 || idx as usize >= len {
+                                        return Err(err("index out of range"));
+                                    }
+                                    Ok(Some(idx as usize))
+                                }
+                            }
+                        };
+                        let vi = resolve(parts.next(), pos.len())?.ok_or_else(|| err("face without vertex"))?;
+                        let _t = parts.next();
+                        let ni = resolve(parts.next(), nor.len())?;
+                        missing_normals |= ni.is_none();
+                        let key = (vi, ni);
+                        let id = *cache.entry(key).or_insert_with(|| {
+                            m.vertices.push(Vertex::new(pos[vi], ni.map(|n| nor[n]).unwrap_or(Vec3::ZERO)));
+                            m.vertices.len() as u32 - 1
+                        });
+                        poly.push(id);
+                    }
+                    if poly.len() < 3 {
+                        return Err(err("face needs 3 vertices"));
+                    }
+                    for k in 1..poly.len() - 1 {
+                        m.indices.extend([poly[0], poly[k], poly[k + 1]]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if m.indices.is_empty() {
+            return Err("obj has no faces".into());
+        }
+        if missing_normals {
+            m.compute_normals(true);
+        }
+        Ok(m)
+    }
+
+    pub fn load_obj(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::from_obj(&text)
+    }
+}
+
+/// Indices for a (cols+1)×(rows+1) vertex grid (u along columns, v along rows).
+fn grid_indices(out: &mut Vec<u32>, cols: u32, rows: u32) {
+    let w = cols + 1;
+    for j in 0..rows {
+        for i in 0..cols {
+            let (a, b, c, d) = (j * w + i, j * w + i + 1, (j + 1) * w + i + 1, (j + 1) * w + i);
+            out.extend([a, d, c, a, c, b]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every triangle's winding must agree with its vertex normals (front = CCW).
+    fn assert_outward(m: &Mesh, name: &str) {
+        for t in m.indices.as_chunks::<3>().0 {
+            let v = [0, 1, 2].map(|k| m.vertices[t[k] as usize]);
+            let face = (v[1].pos - v[0].pos).cross(v[2].pos - v[0].pos);
+            if face.length() < 1e-5 {
+                continue; // degenerate at poles
+            }
+            let avg = v[0].normal + v[1].normal + v[2].normal;
+            assert!(face.dot(avg) > 0.0, "{name}: triangle {t:?} winds against its normals");
+        }
+    }
+
+    #[test]
+    fn primitives_wind_outward_with_unit_normals() {
+        let meshes = [
+            ("cube", Mesh::cube(2.0)),
+            ("plane", Mesh::plane(2.0, 3)),
+            ("sphere", Mesh::sphere(1.0, 12, 8)),
+            ("torus", Mesh::torus(1.0, 0.3, 16, 8)),
+            ("cylinder", Mesh::cylinder(1.0, 2.0, 10)),
+        ];
+        for (name, m) in &meshes {
+            assert!(m.triangle_count() > 0, "{name}");
+            assert!(m.vertices.iter().all(|v| (v.normal.length() - 1.0).abs() < 1e-4), "{name}");
+            assert_outward(m, name);
+        }
+        let (lo, hi) = Mesh::cube(2.0).bounds();
+        assert_eq!((lo, hi), (Vec3::splat(-1.0), Vec3::splat(1.0)));
+    }
+
+    #[test]
+    fn obj_quads_negative_indices_and_normals() {
+        let text = "# a quad and a triangle\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvn 0 0 1\n\
+                    f 1//1 2//1 3//1 4//1\nf -4 -3 -2\n";
+        let m = Mesh::from_obj(text).unwrap();
+        assert_eq!(m.triangle_count(), 3);
+        assert_outward(&m, "obj");
+        assert!(Mesh::from_obj("v 0 0 0\nf 1 2 3\n").unwrap_err().contains("line 2"));
+        assert!(Mesh::from_obj("v 1 2\n").is_err());
+        assert!(Mesh::from_obj("").is_err());
+    }
+
+    #[test]
+    fn flat_and_smooth_normals() {
+        let mut s = Mesh::sphere(1.0, 16, 8);
+        s.compute_normals(true);
+        for v in &s.vertices {
+            assert!(v.normal.dot(v.pos.normalize()) > 0.97, "smooth normal ≈ radial, also at the seam");
+        }
+        let mut c = Mesh::cube(1.0);
+        c.compute_normals(false);
+        assert_eq!(c.vertices.len(), 36);
+        assert_outward(&c, "flat cube");
+    }
+
+    #[test]
+    fn normalized_fits_size() {
+        let m = Mesh::cube(7.0).normalized(2.0);
+        let (lo, hi) = m.bounds();
+        assert!((hi - lo - Vec3::splat(2.0)).length() < 1e-4 && (lo + hi).length() < 1e-4);
+    }
+}

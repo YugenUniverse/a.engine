@@ -1,0 +1,318 @@
+//! A lit 3D scene through every raster → ASCII mode (milestone M3).
+//!
+//!     cargo run --release --example ascii_shader [model.obj]
+//!
+//! Mouse: drag to orbit, wheel to zoom, hover to pick an object.
+//! 1–6: mode (ramp, edges, half blocks, quadrants, braille, shapes)
+//! c: color style · b: background · d: dither · [ ]: edge sensitivity
+//! e / E: exposure · o: orthographic · space: pause · F2: CRT · q: quit.
+//!
+//! A 2D panel shares the screen with the 3D view: each draws into its own
+//! rectangle of the same grid.
+
+use std::sync::Arc;
+
+use aengine::prelude::*;
+use aengine::raster::glam::{Mat4, Vec3};
+use aengine::raster::{
+    Background, Camera3D, ColorStyle, GlyphSet, Light, Material, Mesh, Mode, Orbit, Projection, Renderer3D, Style,
+    ascii,
+};
+
+struct Object {
+    name: String,
+    mesh: Mesh,
+    material: Material,
+    pos: Vec3,
+    spin: f32,
+    radius: f32,
+}
+
+struct Shader {
+    r3d: Renderer3D,
+    orbit: Orbit,
+    objects: Vec<Object>,
+    floor: Mesh,
+    style: Style,
+    color_mode: usize,
+    bg_mode: usize,
+    paused: bool,
+    angle: f32,
+    drag: Option<Point>,
+    hover: Option<usize>,
+    frame_ms: f32,
+}
+
+const PANEL_W: i32 = 30;
+
+impl Shader {
+    fn new(obj_path: Option<String>) -> Self {
+        let mut objects = vec![
+            Object {
+                name: "torus".into(),
+                mesh: Mesh::torus(0.8, 0.32, 48, 24),
+                material: Material::color(Vec3::new(1.0, 0.55, 0.2)),
+                pos: Vec3::new(0.0, 1.1, 0.0),
+                spin: 0.7,
+                radius: 1.15,
+            },
+            Object {
+                name: "cube".into(),
+                mesh: Mesh::cube(1.2),
+                material: Material::color(Vec3::new(0.3, 0.75, 1.0)),
+                pos: Vec3::new(-2.6, 0.6, 0.6),
+                spin: -0.4,
+                radius: 1.05,
+            },
+            Object {
+                name: "sphere".into(),
+                mesh: Mesh::sphere(0.75, 32, 20),
+                material: Material { specular: 0.8, shininess: 48.0, ..Material::color(Vec3::new(0.6, 1.0, 0.45)) },
+                pos: Vec3::new(2.5, 0.75, 0.3),
+                spin: 0.0,
+                radius: 0.8,
+            },
+            Object {
+                name: "pillar".into(),
+                mesh: Mesh::cylinder(0.35, 2.4, 24),
+                material: Material::color(Vec3::new(0.85, 0.8, 0.95)),
+                pos: Vec3::new(0.4, 1.2, -2.6),
+                spin: 0.0,
+                radius: 1.25,
+            },
+        ];
+        if let Some(path) = obj_path {
+            match Mesh::load_obj(&path) {
+                Ok(m) => {
+                    let mesh = m.normalized(2.2);
+                    objects.insert(
+                        0,
+                        Object {
+                            name: path.rsplit('/').next().unwrap_or(&path).to_string(),
+                            mesh,
+                            material: Material::color(Vec3::new(1.0, 0.85, 0.6)),
+                            pos: Vec3::new(0.0, 1.1, 0.0),
+                            spin: 0.5,
+                            radius: 1.6,
+                        },
+                    );
+                    objects.remove(1); // replaces the torus
+                }
+                Err(e) => eprintln!("ascii_shader: {e}"),
+            }
+        }
+        let mut r3d = Renderer3D::new(1, 1, 1.0);
+        r3d.ambient = Vec3::splat(0.12);
+        r3d.camera = Camera3D::default();
+        let style = Style {
+            mode: Mode::Edges,
+            glyphs: Some(Arc::new(GlyphSet::ascii(Mode::Shapes.sub().0 as usize, Mode::Shapes.sub().1 as usize))),
+            ..Style::default()
+        };
+        Self {
+            r3d,
+            orbit: Orbit {
+                distance: 6.8,
+                pitch: -0.42,
+                yaw: 0.5,
+                target: Vec3::new(0.0, 0.5, 0.0),
+                ..Orbit::default()
+            },
+            objects,
+            floor: Mesh::plane(12.0, 12),
+            style,
+            color_mode: 0,
+            bg_mode: 0,
+            paused: false,
+            angle: 0.0,
+            drag: None,
+            hover: None,
+            frame_ms: 0.0,
+        }
+    }
+
+    fn model(&self, o: &Object) -> Mat4 {
+        Mat4::from_translation(o.pos)
+            * Mat4::from_rotation_y(self.angle * o.spin)
+            * Mat4::from_rotation_x(self.angle * o.spin * 0.6)
+    }
+}
+
+impl Game for Shader {
+    fn update(&mut self, ctx: &mut Ctx) {
+        if ctx.pressed_any(&[Key::Char('q'), Key::Escape]) {
+            ctx.quit();
+        }
+        if ctx.pressed(Key::F(2)) {
+            ctx.set_post_fx(if ctx.post_fx().is_none() { PostFx::CRT } else { PostFx::NONE });
+        }
+        for (i, m) in Mode::ALL.iter().enumerate() {
+            if ctx.pressed(Key::Char(char::from(b'1' + i as u8))) {
+                self.style.mode = *m;
+            }
+        }
+        if ctx.pressed(Key::Char('c')) {
+            self.color_mode = (self.color_mode + 1) % 3;
+            self.style.color =
+                [ColorStyle::Full, ColorStyle::Mono(rgb(120, 255, 140)), ColorStyle::Gray][self.color_mode];
+        }
+        if ctx.pressed(Key::Char('b')) {
+            self.bg_mode = (self.bg_mode + 1) % 3;
+            self.style.background =
+                [Background::Keep, Background::Shade(0.25), Background::Solid(rgb(10, 12, 20))][self.bg_mode];
+        }
+        if ctx.pressed(Key::Char('d')) {
+            self.style.dither = !self.style.dither;
+        }
+        if ctx.pressed(Key::Char('[')) {
+            self.style.edge_threshold = (self.style.edge_threshold * 0.8).max(0.1);
+        }
+        if ctx.pressed(Key::Char(']')) {
+            self.style.edge_threshold = (self.style.edge_threshold * 1.25).min(10.0);
+        }
+        if ctx.pressed(Key::Char('e')) {
+            self.style.exposure = (self.style.exposure * 1.2).min(8.0);
+        }
+        if ctx.pressed(Key::Char('E')) {
+            self.style.exposure = (self.style.exposure / 1.2).max(0.1);
+        }
+        if ctx.pressed(Key::Char('o')) {
+            self.r3d.camera.projection = match self.r3d.camera.projection {
+                Projection::Perspective { .. } => Projection::Orthographic { height: self.orbit.distance * 0.9 },
+                Projection::Orthographic { .. } => Projection::Perspective { fov_y: 60f32.to_radians() },
+            };
+        }
+        if ctx.pressed(Key::Char(' ')) {
+            self.paused = !self.paused;
+        }
+
+        // Orbit with the mouse (positions are in cells).
+        for e in ctx.events() {
+            let Event::Mouse(m) = e else { continue };
+            match m.kind {
+                MouseKind::Down(MouseButton::Left) => self.drag = Some(m.pos),
+                MouseKind::Drag(MouseButton::Left) => {
+                    if let Some(last) = self.drag {
+                        let d = m.pos - last;
+                        self.orbit.rotate(d.x as f32 * 0.06, -d.y as f32 * 0.1);
+                    }
+                    self.drag = Some(m.pos);
+                }
+                MouseKind::Up(_) => self.drag = None,
+                MouseKind::ScrollUp => self.orbit.zoom_by(1.15),
+                MouseKind::ScrollDown => self.orbit.zoom_by(1.0 / 1.15),
+                _ => {}
+            }
+        }
+        if !self.paused {
+            self.angle += ctx.dt();
+            if self.drag.is_none() {
+                self.orbit.rotate(ctx.dt() * 0.12, 0.0);
+            }
+        }
+        self.orbit.apply(&mut self.r3d.camera);
+        if let Projection::Orthographic { .. } = self.r3d.camera.projection {
+            self.r3d.camera.projection = Projection::Orthographic { height: self.orbit.distance * 0.9 };
+        }
+
+        // Pick: nearest bounding sphere under the mouse.
+        self.hover = ctx.mouse().filter(|m| self.r3d.view().contains(*m)).and_then(|m| {
+            let ray = self.r3d.cell_ray(m);
+            self.objects
+                .iter()
+                .enumerate()
+                .filter_map(|(i, o)| ray.hit_sphere(o.pos, o.radius).map(|t| (i, t)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i)
+        });
+    }
+
+    fn draw(&mut self, ctx: &Ctx, s: &mut Grid) {
+        let t = ctx.time() as f32;
+        let size = s.size();
+        let panel = Rect::new(0, 0, PANEL_W.min(size.x / 3), size.y);
+        let view = Rect::new(panel.w, 0, size.x - panel.w, size.y);
+
+        let start = std::time::Instant::now();
+        self.r3d.fit(view, self.style.mode.sub(), ctx.cell_aspect());
+        self.r3d.lights = vec![
+            Light::Directional { dir: Vec3::new(-0.4, -1.0, -0.5).normalize(), color: Vec3::splat(0.85) },
+            Light::Point {
+                pos: Vec3::new(3.5 * (t * 0.7).cos(), 2.2, 3.5 * (t * 0.7).sin()),
+                color: Vec3::new(1.0, 0.3, 0.9) * 1.4,
+                range: 7.0,
+            },
+        ];
+        self.r3d.begin(Vec3::ZERO);
+        self.r3d.draw(&self.floor, Mat4::IDENTITY, &Material { specular: 0.0, ..Material::color(Vec3::splat(0.22)) });
+        for (i, o) in self.objects.iter().enumerate() {
+            let mut mat = o.material;
+            if self.hover == Some(i) {
+                mat.emissive = Vec3::splat(0.25);
+            }
+            self.r3d.draw(&o.mesh, self.model(o), &mat);
+        }
+        ascii::draw(&self.r3d.raster, s, view, &self.style);
+        self.frame_ms = self.frame_ms * 0.9 + start.elapsed().as_secs_f32() * 1000.0 * 0.1;
+
+        // Label the hovered object, placed with world_to_cell.
+        if let Some(o) = self.hover.map(|i| &self.objects[i])
+            && let Some(c) = self.r3d.world_to_cell(o.pos + Vec3::Y * (o.radius + 0.3))
+        {
+            let text = format!(" {} ", o.name);
+            let at = c - pt(text.chars().count() as i32 / 2, 0);
+            if view.contains(at) {
+                s.print(at, &text, Rgba::BLACK, rgb(255, 230, 120));
+            }
+        }
+
+        // 2D panel.
+        let none = Rgba::TRANSPARENT;
+        s.fill(panel, Cell::new(' ', Rgba::WHITE, rgb(14, 16, 24)));
+        s.frame_titled(panel, "ascii shader", BoxStyle::Rounded, rgb(110, 170, 220), none);
+        let mut lines: Vec<String> = Vec::new();
+        for (i, m) in Mode::ALL.iter().enumerate() {
+            let mark = if *m == self.style.mode { "[#ff8]▶" } else { " [#888]" };
+            lines.push(format!("{mark} {} {}[/]", i + 1, m.name()));
+        }
+        let color = ["full", "mono", "gray"][self.color_mode];
+        let bg = ["keep", "shade", "solid"][self.bg_mode];
+        let proj = match self.r3d.camera.projection {
+            Projection::Perspective { .. } => "persp",
+            Projection::Orthographic { .. } => "ortho",
+        };
+        let (w, h) = (self.r3d.raster.width(), self.r3d.raster.height());
+        lines.extend([
+            String::new(),
+            format!("[#fff]c[/] color   [#8cf]{color}[/]"),
+            format!("[#fff]b[/] bg      [#8cf]{bg}[/]"),
+            format!("[#fff]d[/] dither  [#8cf]{}[/]", if self.style.dither { "on" } else { "off" }),
+            format!("[#fff][[ ][/] edges  [#8cf]{:.2}[/]", self.style.edge_threshold),
+            format!("[#fff]e E[/] expo   [#8cf]{:.2}[/]", self.style.exposure),
+            format!("[#fff]o[/] proj    [#8cf]{proj}[/]"),
+            String::new(),
+            "[#fff]drag[/] orbit".into(),
+            "[#fff]wheel[/] zoom".into(),
+            "[#fff]space[/] pause  [#fff]q[/] quit".into(),
+            String::new(),
+            format!("[#888]{} fps · 3D {:.1} ms[/]", ctx.fps().round(), self.frame_ms),
+            format!("[#888]{}×{} px · {} tris[/]", w, h, self.r3d.stats.triangles_drawn),
+            format!("[#888]view {}×{} cells[/]", view.w, view.h),
+        ]);
+        for (i, text) in lines.iter().enumerate() {
+            let y = 2 + i as i32;
+            if y < panel.bottom() {
+                s.print_markup(pt(panel.x + 2, y), text, Rgba::GRAY, none);
+            }
+        }
+    }
+}
+
+fn main() -> std::io::Result<()> {
+    let obj = std::env::args().skip(1).find(|a| !a.starts_with("--"));
+    let config =
+        Config {
+            title: "a.engine · ascii shader".into(), cols: 140, rows: 48, fit_window: true, ..Default::default()
+        };
+    aengine::run(config, Shader::new(obj))
+}

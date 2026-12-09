@@ -8,12 +8,13 @@ edition.workspace = true
 ae_core = { path = "crates/ae_core" }
 ae_font = { path = "crates/ae_font" }
 ae_fx = { path = "crates/ae_fx" }
+ae_raster = { path = "crates/ae_raster" }
 ae_render = { path = "crates/ae_render" }
 ae_app = { path = "crates/ae_app" }
 ae_rogue = { path = "crates/ae_rogue" }
 
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "tools/*"]
 resolver = "3"
 
 [workspace.package]

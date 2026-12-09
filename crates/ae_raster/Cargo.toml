@@ -1,0 +1,11 @@
+[package]
+name = "ae_raster"
+description = "a.engine raster → ASCII: software 3D rasterizer, cameras, meshes, image and glyph converters"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ae_core = { path = "../ae_core" }
+ae_font = { path = "../ae_font" }
+glam = "0.34"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }

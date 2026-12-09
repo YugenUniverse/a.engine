@@ -1,0 +1,21 @@
+//! a.engine raster → ASCII.
+//!
+//! - [`Renderer3D`]: a small software rasterizer (meshes, lights, depth) into a
+//!   [`Raster`], sized for a rectangle of grid cells.
+//! - [`Camera3D`] / [`Orbit`]: 3D cameras (perspective or orthographic) and picking.
+//! - [`Mesh`]: primitives (cube, sphere, torus, cylinder, plane) and OBJ loading.
+//! - [`ascii`]: pixels → glyphs (ramp, edges, half blocks, quadrants, braille,
+//!   shape matching), with color, background and dithering options.
+//! - [`image`](mod@crate::picture): pictures → raster, for converting images.
+
+pub mod ascii;
+pub mod camera;
+pub mod mesh;
+pub mod picture;
+pub mod render;
+
+pub use ascii::{Background, ColorStyle, GlyphSet, Mode, Style};
+pub use camera::{Camera3D, Orbit, Projection, Ray};
+pub use glam;
+pub use mesh::{Mesh, Vertex};
+pub use render::{Light, Material, Raster, Renderer3D, Stats};
