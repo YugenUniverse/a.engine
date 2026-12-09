@@ -318,6 +318,9 @@ pub struct Gpu3D {
     light_globals_layout: wgpu::BindGroupLayout,
     light_globals_bind: wgpu::BindGroup,
     sprite_lit_buf: wgpu::Buffer,
+    /// Bind groups of the sprite lighting pass, per input (a batch, or the
+    /// frame's sprites: `None`). Kept until a buffer they use is remade.
+    sprite_light_binds: std::collections::HashMap<Option<u32>, wgpu::BindGroup>,
     sprite_lit_cap: usize,
     /// Sprites queued this frame (light slots used).
     sprite_lit_total: u32,
@@ -682,6 +685,7 @@ impl Gpu3D {
             light_globals_layout,
             light_globals_bind,
             sprite_lit_buf,
+            sprite_light_binds: std::collections::HashMap::new(),
             sprite_lit_cap: 1,
             sprite_lit_total: 0,
         }
@@ -1081,6 +1085,7 @@ impl Gpu3D {
         if self.sprite_styles.len() > self.sprite_style_cap {
             self.sprite_style_cap = self.sprite_styles.len().next_power_of_two();
             self.sprite_style_buf = sprite_style_buffer(&self.device, self.sprite_style_cap, self.sprite_style_align);
+            self.sprite_light_binds.clear();
             self.sprite_bind = sprite_bind(&self.device, &self.sprite_layout, &self.sprite_style_buf);
         }
         if !self.sprite_styles.is_empty() {
@@ -1095,10 +1100,12 @@ impl Gpu3D {
         if self.sprite_frame.len() > self.sprite_frame_cap {
             self.sprite_frame_cap = self.sprite_frame.len().next_power_of_two();
             self.sprite_frame_buf = sprite_instance_buffer(&self.device, self.sprite_frame_cap);
+            self.sprite_light_binds.remove(&None);
         }
         if self.sprite_lit_total as usize > self.sprite_lit_cap {
             self.sprite_lit_cap = (self.sprite_lit_total as usize).next_power_of_two();
             self.sprite_lit_buf = sprite_lit_buffer(&self.device, self.sprite_lit_cap);
+            self.sprite_light_binds.clear();
         }
         if !self.sprite_frame.is_empty() {
             self.queue.write_buffer(&self.sprite_frame_buf, 0, bytemuck::cast_slice(&self.sprite_frame));
@@ -1145,18 +1152,16 @@ impl Gpu3D {
     }
 
     /// Light every sprite of the frame once (they need the shadow map).
-    fn encode_sprite_light(&self, encoder: &mut wgpu::CommandEncoder) {
+    fn encode_sprite_light(&mut self, encoder: &mut wgpu::CommandEncoder) {
         if self.sprite_draws.is_empty() {
             return;
         }
-        let binds: Vec<wgpu::BindGroup> = self
-            .sprite_draws
-            .iter()
-            .map(|d| {
-                let input = match d.source {
-                    SpriteSource::Batch(b) => &self.sprite_batches[b.0 as usize].0,
-                    SpriteSource::Frame { .. } => &self.sprite_frame_buf,
-                };
+        for d in &self.sprite_draws {
+            let (key, input) = match d.source {
+                SpriteSource::Batch(b) => (Some(b.0), &self.sprite_batches[b.0 as usize].0),
+                SpriteSource::Frame { .. } => (None, &self.sprite_frame_buf),
+            };
+            self.sprite_light_binds.entry(key).or_insert_with(|| {
                 self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("ae sprite light"),
                     layout: &self.sprite_light_layout,
@@ -1173,8 +1178,8 @@ impl Gpu3D {
                         wgpu::BindGroupEntry { binding: 4, resource: self.sprite_lit_buf.as_entire_binding() },
                     ],
                 })
-            })
-            .collect();
+            });
+        }
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("ae sprite light"),
             timestamp_writes: None,
@@ -1182,9 +1187,13 @@ impl Gpu3D {
         pass.set_pipeline(&self.pipe_sprite_light);
         pass.set_bind_group(0, &self.light_globals_bind, &[]);
         pass.set_bind_group(2, self.env_bind(), &[]);
-        for (d, bind) in self.sprite_draws.iter().zip(&binds) {
+        for d in &self.sprite_draws {
+            let key = match d.source {
+                SpriteSource::Batch(b) => Some(b.0),
+                SpriteSource::Frame { .. } => None,
+            };
             let offset = (d.style as u64 * self.sprite_style_align) as u32;
-            pass.set_bind_group(1, bind, &[offset]);
+            pass.set_bind_group(1, &self.sprite_light_binds[&key], &[offset]);
             pass.dispatch_workgroups(d.count.div_ceil(64), 1, 1);
         }
     }

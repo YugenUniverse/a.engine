@@ -42,19 +42,6 @@ const POND_RADIUS: f32 = 2.4;
 const FIREFLIES: usize = 140;
 const SCALES: [f32; 3] = [1.0, 0.75, 0.5];
 
-/// Small deterministic random numbers (no extra dependency).
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        ((self.0 >> 40) as f32) / (1u64 << 24) as f32
-    }
-    fn range(&mut self, a: f32, b: f32) -> f32 {
-        a + (b - a) * self.next()
-    }
-}
-
 /// A stone the walker throws into the pond.
 struct Stone {
     from: Vec3,
@@ -129,34 +116,34 @@ impl Scene {
         let water = r.add_glyph_set_weighted(" .-~=", 1.4)?;
         let moss = r.add_texture(&moss_texture());
 
-        let mut rng = Rng(7);
+        let mut rng = Rng::new(7);
         let mut grass = Vec::with_capacity(GRASS);
         let mut flowers = Vec::new();
         while grass.len() < GRASS {
-            let p = Vec3::new(rng.range(-FIELD, FIELD), 0.0, rng.range(-FIELD, FIELD));
+            let p = Vec3::new(rng.range_f32(-FIELD, FIELD), 0.0, rng.range_f32(-FIELD, FIELD));
             // Clearings around the fire and the pillar.
             if FIRES.iter().any(|f| p.distance(*f) < 1.3) || p.distance(PILLAR) < 1.25 || p.distance(POND) < POND_RADIUS + 0.15 {
                 continue;
             }
             // Mostly deep green, some lighter, a few dry yellow-green.
-            let shade = rng.range(0.5, 1.25);
-            let dry = (rng.next() - 0.8).max(0.0) * 1.5;
+            let shade = rng.range_f32(0.5, 1.25);
+            let dry = (rng.f32() - 0.8).max(0.0) * 1.5;
             let green = (Vec3::new(0.14, 0.42, 0.13) * shade + Vec3::new(0.25, 0.12, 0.0) * dry).min(Vec3::ONE);
             grass.push(GlyphSprite {
                 pos: p,
-                size: rng.range(0.14, 0.32),
+                size: rng.range_f32(0.14, 0.32),
                 color: green,
-                phase: rng.next(),
-                glyph: (rng.next() * 3.0) as u32,
+                phase: rng.f32(),
+                glyph: (rng.f32() * 3.0) as u32,
             });
-            if rng.next() < 0.02 {
-                let c = if rng.next() < 0.7 { Vec3::new(0.95, 0.95, 0.9) } else { Vec3::new(1.0, 0.85, 0.4) };
+            if rng.f32() < 0.02 {
+                let c = if rng.f32() < 0.7 { Vec3::new(0.95, 0.95, 0.9) } else { Vec3::new(1.0, 0.85, 0.4) };
                 flowers.push(GlyphSprite {
                     pos: p + Vec3::new(0.03, 0.0, 0.0),
-                    size: rng.range(0.07, 0.11),
+                    size: rng.range_f32(0.07, 0.11),
                     color: c,
-                    phase: rng.next(),
-                    glyph: (rng.next() * 4.0) as u32,
+                    phase: rng.f32(),
+                    glyph: (rng.f32() * 4.0) as u32,
                 });
             }
         }
@@ -200,7 +187,7 @@ impl Meadow {
             blast: None,
             crosswind: false,
             stones: Vec::new(),
-            rng: Rng(99),
+            rng: Rng::new(99),
             t: 0.0,
         }
     }
@@ -316,8 +303,8 @@ impl Game for Meadow {
         }
         if ctx.pressed(Key::Char('p')) {
             // The walker throws it from the hand, at a random spot in the pond.
-            let a = self.rng.range(0.0, std::f32::consts::TAU);
-            let d = POND_RADIUS * 0.6 * self.rng.next().sqrt();
+            let a = self.rng.range_f32(0.0, std::f32::consts::TAU);
+            let d = POND_RADIUS * 0.6 * self.rng.f32().sqrt();
             let (walker, _) = walker_at(self.t);
             self.stones.push(Stone {
                 from: walker + Vec3::Y * 0.35,
@@ -449,9 +436,9 @@ impl Meadow {
                 r.push_field(FieldPush::radial(s.to, 0.35, 14.0).on(FieldLayers::WATER));
             }
         }
-        if !self.paused && self.rng.next() < 0.04 {
-            let a = self.rng.range(0.0, std::f32::consts::TAU);
-            let d = POND_RADIUS * 0.85 * self.rng.next().sqrt();
+        if !self.paused && self.rng.f32() < 0.04 {
+            let a = self.rng.range_f32(0.0, std::f32::consts::TAU);
+            let d = POND_RADIUS * 0.85 * self.rng.f32().sqrt();
             let at = Vec2::new(POND.x + a.cos() * d, POND.z + a.sin() * d);
             r.push_field(FieldPush::radial(at, 0.12, 4.0).on(FieldLayers::WATER));
         }

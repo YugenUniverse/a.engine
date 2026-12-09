@@ -69,19 +69,6 @@ const TRAIL: [Vec2; 13] = [
     Vec2::new(-1.0, 9.0),
 ];
 
-/// Small deterministic random numbers (no extra dependency).
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        ((self.0 >> 40) as f32) / (1u64 << 24) as f32
-    }
-    fn range(&mut self, a: f32, b: f32) -> f32 {
-        a + (b - a) * self.next()
-    }
-}
-
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -278,40 +265,40 @@ impl Scene {
         let moss = r.add_texture(&moss_texture());
         r.set_terrain(Some(land));
 
-        let mut rng = Rng(11);
+        let mut rng = Rng::new(11);
         let mut grass = Vec::with_capacity(GRASS);
         let mut flowers = Vec::new();
         while grass.len() < GRASS {
-            let xz = Vec2::new(rng.range(-16.0, 16.0), rng.range(-19.0, 13.0));
+            let xz = Vec2::new(rng.range_f32(-16.0, 16.0), rng.range_f32(-19.0, 13.0));
             // The hilltop inside the ring is paved; the trail is worn bare
             // (thinning toward its edges).
-            if xz.distance(RUIN) < RING + 0.6 || trail_distance(xz) < 0.25 + rng.next() * 0.35 {
+            if xz.distance(RUIN) < RING + 0.6 || trail_distance(xz) < 0.25 + rng.f32() * 0.35 {
                 continue;
             }
             // Fewer, shorter blades up on the windy high ground.
             let up = land.height_at(xz.x, xz.y) / HILL;
-            if rng.next() < up * 0.35 {
+            if rng.f32() < up * 0.35 {
                 continue;
             }
-            let shade = rng.range(0.5, 1.25);
-            let dry = (rng.next() - 0.8 + up * 0.15).max(0.0) * 1.5;
+            let shade = rng.range_f32(0.5, 1.25);
+            let dry = (rng.f32() - 0.8 + up * 0.15).max(0.0) * 1.5;
             let green = (Vec3::new(0.14, 0.42, 0.13) * shade + Vec3::new(0.25, 0.12, 0.0) * dry).min(Vec3::ONE);
             let pos = land.ground(xz.x, xz.y);
             grass.push(GlyphSprite {
                 pos,
-                size: rng.range(0.14, 0.32) * (1.0 - up * 0.3),
+                size: rng.range_f32(0.14, 0.32) * (1.0 - up * 0.3),
                 color: green,
-                phase: rng.next(),
-                glyph: (rng.next() * 3.0) as u32,
+                phase: rng.f32(),
+                glyph: (rng.f32() * 3.0) as u32,
             });
-            if rng.next() < 0.02 * (1.0 - up) {
-                let c = if rng.next() < 0.7 { Vec3::new(0.95, 0.95, 0.9) } else { Vec3::new(0.75, 0.65, 1.0) };
+            if rng.f32() < 0.02 * (1.0 - up) {
+                let c = if rng.f32() < 0.7 { Vec3::new(0.95, 0.95, 0.9) } else { Vec3::new(0.75, 0.65, 1.0) };
                 flowers.push(GlyphSprite {
                     pos: pos + Vec3::new(0.03, 0.0, 0.0),
-                    size: rng.range(0.07, 0.11),
+                    size: rng.range_f32(0.07, 0.11),
                     color: c,
-                    phase: rng.next(),
-                    glyph: (rng.next() * 4.0) as u32,
+                    phase: rng.f32(),
+                    glyph: (rng.f32() * 4.0) as u32,
                 });
             }
         }
@@ -676,18 +663,18 @@ impl Garden {
             * Mat4::from_rotation_z(PI / 2.0)
             * Mat4::from_scale(Vec3::new(1.0, 1.7, 1.0));
         r.draw(sc.pillar, m, &stone(0.05, 5.0));
-        let mut rng = Rng(3);
+        let mut rng = Rng::new(3);
         for _ in 0..14 {
-            let a = rng.range(0.0, TAU);
-            let d = RING + rng.range(-0.6, 1.6);
+            let a = rng.range_f32(0.0, TAU);
+            let d = RING + rng.range_f32(-0.6, 1.6);
             let p = RUIN + Vec2::new(a.cos(), a.sin()) * d;
-            let size = rng.range(0.15, 0.45);
+            let size = rng.range_f32(0.15, 0.45);
             if trail_distance(p) < 0.6 {
                 continue;
             }
             let m = Mat4::from_translation(self.land.ground(p.x, p.y) + Vec3::Y * size * 0.3)
-                * Mat4::from_rotation_y(rng.range(0.0, TAU))
-                * Mat4::from_rotation_x(rng.range(-0.3, 0.3))
+                * Mat4::from_rotation_y(rng.range_f32(0.0, TAU))
+                * Mat4::from_rotation_x(rng.range_f32(-0.3, 0.3))
                 * Mat4::from_scale(Vec3::new(size * 1.4, size, size));
             r.draw(sc.cube, m, &Material { glyphs: Some(sg(sc.stone, 0.04).jitter(3.0)), ..stone(0.04, 3.0) });
         }

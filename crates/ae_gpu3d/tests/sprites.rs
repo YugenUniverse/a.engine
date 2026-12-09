@@ -72,7 +72,15 @@ fn wind_lean_picks_the_matching_stroke() {
     let set = g.add_glyph_set_ordered("\\|/", 1.0).unwrap();
     // Strong steady wind to +x (to the right on screen). With no gusts the
     // push is the base 25% of the strength: the CPU formula says so too.
-    g.winds = vec![Wind { dir: Vec2::X, strength: 3.0, gust_scale: 0.0, speed: 0.0, flutter: 0.0, waves: 0.0, wavelength: 6.0 }];
+    g.winds = vec![Wind {
+        dir: Vec2::X,
+        strength: 3.0,
+        gust_scale: 0.0,
+        speed: 0.0,
+        flutter: 0.0,
+        waves: 0.0,
+        wavelength: 6.0,
+    }];
     assert!((g.wind_at(Vec3::ZERO, 0.0).x - 0.75).abs() < 1e-6);
     let blade = GlyphSprite::new(Vec3::ZERO, 1.0, Vec3::ONE);
     let shot = |g: &mut Gpu3D, style: &SpriteStyle, glyph: u32| {
@@ -162,10 +170,12 @@ fn point_lights_light_sprites_per_draw() {
     g.render_layer();
     let img = read(&ctx, &g);
     let has = |x0: u32, x1: u32, f: &dyn Fn([u8; 3]) -> bool| {
-        (0..SIZE.1).any(|y| (x0..x1).any(|x| {
-            let p = img.pixel(x, y);
-            f([p.r, p.g, p.b])
-        }))
+        (0..SIZE.1).any(|y| {
+            (x0..x1).any(|x| {
+                let p = img.pixel(x, y);
+                f([p.r, p.g, p.b])
+            })
+        })
     };
     assert!(has(0, 100, &|p| p[0] > 200 && p[2] < 50), "left blade keeps its first (red) draw");
     assert!(has(100, 200, &|p| p[2] > 200 && p[0] < 50), "right blade is blue");
@@ -181,7 +191,8 @@ fn sky_ignores_fog() {
     g.fog = Some(ae_raster::Fog { color: Vec3::ZERO, density: 5.0, start: 0.0 });
     let mut red = |fog: bool| -> (usize, usize) {
         g.begin(Vec3::ZERO);
-        let behind = Mat4::from_translation(Vec3::new(-0.5, 0.5, -1.0)) * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let behind =
+            Mat4::from_translation(Vec3::new(-0.5, 0.5, -1.0)) * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
         g.draw(wall, behind, &Material { unlit: true, fog, ..Material::color(Vec3::new(1.0, 0.0, 0.0)) });
         let star = GlyphSprite::new(Vec3::new(0.5, 0.0, -1.0), 1.0, Vec3::new(1.0, 0.0, 0.0));
         g.draw_sprites(&[star], &SpriteStyle { fog, ..SpriteStyle::glow(set) });
@@ -196,4 +207,24 @@ fn sky_ignores_fog() {
     let (wall_sky, star_sky) = red(false);
     assert_eq!((wall_fog, star_fog), (0, 0), "fog should swallow both");
     assert!(wall_sky > 1000 && star_sky > 200, "sky stays clear: wall {wall_sky}, star {star_sky}");
+}
+
+/// Frame sprites keep their light when their buffer grows between frames
+/// (the lighting pass must follow the new buffers).
+#[test]
+fn sprites_stay_lit_when_buffers_grow() {
+    let Some((ctx, mut g)) = setup() else { return };
+    let set = g.add_glyph_set_ordered("#", 0.0).unwrap();
+    let style = SpriteStyle::new(set);
+    let one = GlyphSprite::new(Vec3::ZERO, 1.0, Vec3::ONE);
+    for n in [1usize, 3000, 20_000] {
+        // Many off to the side (out of view), the last one in the middle.
+        let mut sprites = vec![GlyphSprite::new(Vec3::new(50.0, 0.0, 0.0), 0.1, Vec3::ONE); n - 1];
+        sprites.push(one);
+        g.begin(Vec3::ZERO);
+        g.draw_sprites(&sprites, &style);
+        g.render_layer();
+        let lit_px = lit(&read(&ctx, &g));
+        assert!(lit_px > 500, "{n} sprites: the middle one should be lit ({lit_px} px)");
+    }
 }
