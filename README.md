@@ -39,6 +39,7 @@ In any game, Ctrl + wheel or Ctrl + `=` / `-` / `0` changes the font zoom in the
 - `g` switches between the GPU renderer (default) and the CPU reference.
 - `t` switches textures on and off (tiled floor, wooden crate).
 - `s` toggles shadows (on by default), `f` toggles distance fog.
+- `l` toggles glow (on by default): the orb marking the purple light glows and tints the cells around it.
 
 `ae convert` (see `ae help`): writes `.txt`, `.ans` (ANSI colors) or `.png`, or prints to the terminal.
 

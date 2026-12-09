@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ae_core::{Cell, Grid, Point, Rect, Rgba};
-use ae_raster::ascii::{Background, ColorStyle, GlyphSet, Mode, Style};
+use ae_raster::ascii::{self, Background, ColorStyle, GlyphSet, Mode, Style};
 use bytemuck::{Pod, Zeroable};
 
 #[repr(C)]
@@ -17,6 +17,9 @@ struct Params {
     edge: [f32; 4],
     counts: [u32; 4],
     edge_glyphs: [u32; 4],
+    glow: [f32; 4],
+    glow_k: [u32; 4],
+    offs: [u32; 4],
 }
 
 #[repr(C)]
@@ -26,6 +29,7 @@ pub struct CellOut {
     pub fg: u32,
     pub bg: u32,
     pub flags: u32,
+    pub tint: u32,
 }
 
 /// Largest glyph sample grid the shader holds (sx × sy).
@@ -34,16 +38,17 @@ const MAX_SAMPLES: usize = 64;
 pub struct AsciiPass {
     pipeline: wgpu::ComputePipeline,
     edge_pipeline: wgpu::ComputePipeline,
-    edges: wgpu::Buffer,
-    edges_cap: usize,
+    glow_pipelines: [wgpu::ComputePipeline; 3],
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
-    ramp: wgpu::Buffer,
-    ramp_cap: usize,
-    glyphs: wgpu::Buffer,
-    glyphs_cap: usize,
-    glyph_key: Option<(usize, usize)>,
-    glyph_count: u32,
+    /// Read-only tables: ramp, glow weights, glyph shapes.
+    tables: wgpu::Buffer,
+    tables_cap: usize,
+    /// Scratch: per-pixel edge data, then two per-cell glow buffers.
+    scratch: wgpu::Buffer,
+    scratch_cap: usize,
+    /// Glyph shape data for the last glyph set (by pointer and size).
+    glyph_cache: Option<((usize, usize), Vec<f32>)>,
     cells: wgpu::Buffer,
     readback: wgpu::Buffer,
     cells_cap: usize,
@@ -100,9 +105,8 @@ impl AsciiPass {
                 tex(1),
                 tex(2),
                 buf(3, true),
-                buf(4, true),
+                buf(4, false),
                 buf(5, false),
-                buf(6, false),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -120,28 +124,23 @@ impl AsciiPass {
                 cache: None,
             })
         };
-        let pipeline = make("main");
-        let edge_pipeline = make("edges_main");
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ae ascii params"),
             size: std::mem::size_of::<Params>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let cells_cap = 1;
         Self {
-            pipeline,
-            edge_pipeline,
-            edges: storage_buf(device, "ae ascii edges", 16, wgpu::BufferUsages::empty()),
-            edges_cap: 1,
+            pipeline: make("main"),
+            edge_pipeline: make("edges_main"),
+            glow_pipelines: [make("glow_extract"), make("glow_blur_x"), make("glow_blur_y")],
             layout,
             params,
-            ramp: storage_buf(device, "ae ascii ramp", 64 * 4, wgpu::BufferUsages::empty()),
-            ramp_cap: 64,
-            glyphs: storage_buf(device, "ae ascii glyphs", 16, wgpu::BufferUsages::empty()),
-            glyphs_cap: 4,
-            glyph_key: None,
-            glyph_count: 0,
+            tables: storage_buf(device, "ae ascii tables", 1024 * 4, wgpu::BufferUsages::empty()),
+            tables_cap: 1024,
+            scratch: storage_buf(device, "ae ascii scratch", 16, wgpu::BufferUsages::empty()),
+            scratch_cap: 1,
+            glyph_cache: None,
             cells: storage_buf(device, "ae ascii cells", 16, wgpu::BufferUsages::COPY_SRC),
             readback: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ae ascii readback"),
@@ -149,32 +148,27 @@ impl AsciiPass {
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             }),
-            cells_cap,
+            cells_cap: 1,
         }
     }
 
-    fn upload_glyphs(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, set: &Arc<GlyphSet>) -> bool {
+    /// Glyph shape data for the shader (cached per glyph set); `None` if
+    /// the set's sample grid is too big for the shader.
+    fn glyph_data(&mut self, set: &Arc<GlyphSet>) -> Option<&[f32]> {
         if set.sx * set.sy > MAX_SAMPLES {
-            return false;
+            return None;
         }
         let key = (Arc::as_ptr(set) as usize, set.len());
-        if self.glyph_key == Some(key) {
-            return true;
+        if self.glyph_cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            let mut data: Vec<f32> = vec![set.sx as f32, set.sy as f32, set.max_mean(), 0.0];
+            for (ch, cov, mean) in set.entries() {
+                data.push(f32::from_bits(ch as u32));
+                data.push(mean);
+                data.extend_from_slice(cov);
+            }
+            self.glyph_cache = Some((key, data));
         }
-        let mut data: Vec<f32> = vec![set.sx as f32, set.sy as f32, set.max_mean(), 0.0];
-        for (ch, cov, mean) in set.entries() {
-            data.push(f32::from_bits(ch as u32));
-            data.push(mean);
-            data.extend_from_slice(cov);
-        }
-        if data.len() > self.glyphs_cap {
-            self.glyphs_cap = data.len().next_power_of_two();
-            self.glyphs = storage_buf(device, "ae ascii glyphs", self.glyphs_cap * 4, wgpu::BufferUsages::empty());
-        }
-        queue.write_buffer(&self.glyphs, 0, bytemuck::cast_slice(&data));
-        self.glyph_key = Some(key);
-        self.glyph_count = set.len() as u32;
-        true
+        self.glyph_cache.as_ref().map(|(_, d)| d.as_slice())
     }
 
     /// Record the pass; returns the number of cells it will produce.
@@ -198,20 +192,52 @@ impl AsciiPass {
         }
         let sx = (raster_size.0 / cols).max(1);
         let sy = (raster_size.1 / rows).max(1);
+        // Tables: ramp | glow weights | glyph shapes.
+        let mut tables: Vec<f32> = style.ramp.iter().map(|&c| f32::from_bits(c as u32)).collect();
+        let ramp_len = tables.len() as u32;
+        let cell_aspect = pixel_aspect * sx as f32 / sy as f32;
+        let glow_off = tables.len() as u32;
+        let (glow, glow_k) = match style.glow {
+            // Same kernels as the CPU: round on screen, so wider in columns.
+            Some(g) => {
+                let kx = ascii::glow_kernel(g.radius / cell_aspect.max(1e-3));
+                let ky = ascii::glow_kernel(g.radius);
+                let k = [(kx.len() / 2) as u32, (ky.len() / 2) as u32, 0, 0];
+                tables.extend(kx);
+                tables.extend(ky);
+                ([g.threshold, g.strength, g.background, 1.0], k)
+            }
+            None => ([0.0; 4], [0; 4]),
+        };
+        let glyph_off = tables.len() as u32;
         let mut mode = style.mode;
+        let mut glyph_count = 0;
         if mode == Mode::Shapes {
-            let ok = style.glyphs.as_ref().is_some_and(|g| self.upload_glyphs(device, queue, g));
-            if !ok {
-                mode = Mode::Ramp;
+            match style.glyphs.as_ref().and_then(|g| self.glyph_data(g).map(|d| (g.len(), d.to_vec()))) {
+                Some((count, data)) => {
+                    glyph_count = count as u32;
+                    tables.extend(data);
+                }
+                None => mode = Mode::Ramp,
             }
         }
-        let ramp: Vec<u32> = style.ramp.iter().map(|&c| c as u32).collect();
-        if ramp.len() > self.ramp_cap {
-            self.ramp_cap = ramp.len().next_power_of_two();
-            self.ramp = storage_buf(device, "ae ascii ramp", self.ramp_cap * 4, wgpu::BufferUsages::empty());
+        if tables.is_empty() {
+            tables.push(0.0);
         }
-        if !ramp.is_empty() {
-            queue.write_buffer(&self.ramp, 0, bytemuck::cast_slice(&ramp));
+        if tables.len() > self.tables_cap {
+            self.tables_cap = tables.len().next_power_of_two();
+            self.tables = storage_buf(device, "ae ascii tables", self.tables_cap * 4, wgpu::BufferUsages::empty());
+        }
+        queue.write_buffer(&self.tables, 0, bytemuck::cast_slice(&tables));
+        // Scratch: edge data (edges mode) | glow a | glow b (glow on).
+        let pixels = (raster_size.0 * raster_size.1) as usize;
+        let edge_len = if mode == Mode::Edges { pixels } else { 0 };
+        let glow_len = if style.glow.is_some() { n } else { 0 };
+        let (glow_a, glow_b) = (edge_len as u32, (edge_len + glow_len) as u32);
+        let scratch_len = (edge_len + 2 * glow_len).max(1);
+        if scratch_len > self.scratch_cap {
+            self.scratch_cap = scratch_len.next_power_of_two();
+            self.scratch = storage_buf(device, "ae ascii scratch", self.scratch_cap * 16, wgpu::BufferUsages::empty());
         }
         let (color_style, mono) = match style.color {
             ColorStyle::Full => (0u32, Rgba::WHITE),
@@ -232,8 +258,11 @@ impl AsciiPass {
             f1: [style.min_coverage, style.dot_threshold, style.shape_contrast, pixel_aspect],
             mono: [mono.r as f32, mono.g as f32, mono.b as f32, shade],
             edge,
-            counts: [ramp.len() as u32, raster_size.0, raster_size.1, self.glyph_count],
+            counts: [ramp_len, raster_size.0, raster_size.1, glyph_count],
             edge_glyphs: style.edge_glyphs.map(|c| c as u32),
+            glow,
+            glow_k,
+            offs: [glow_off, glyph_off, glow_a, glow_b],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         if n > self.cells_cap {
@@ -247,11 +276,6 @@ impl AsciiPass {
                 mapped_at_creation: false,
             });
         }
-        let pixels = (raster_size.0 * raster_size.1) as usize;
-        if mode == Mode::Edges && pixels > self.edges_cap {
-            self.edges_cap = pixels.next_power_of_two();
-            self.edges = storage_buf(device, "ae ascii edges", self.edges_cap * 16, wgpu::BufferUsages::empty());
-        }
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ae ascii"),
             layout: &self.layout,
@@ -259,10 +283,9 @@ impl AsciiPass {
                 wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(color) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(normal) },
-                wgpu::BindGroupEntry { binding: 3, resource: self.ramp.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: self.glyphs.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: self.cells.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: self.edges.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.tables.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: self.cells.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: self.scratch.as_entire_binding() },
             ],
         });
         {
@@ -272,6 +295,12 @@ impl AsciiPass {
             if mode == Mode::Edges {
                 pass.set_pipeline(&self.edge_pipeline);
                 pass.dispatch_workgroups(raster_size.0.div_ceil(8), raster_size.1.div_ceil(8), 1);
+            }
+            if style.glow.is_some() {
+                for p in &self.glow_pipelines {
+                    pass.set_pipeline(p);
+                    pass.dispatch_workgroups(cols.div_ceil(8), rows.div_ceil(8), 1);
+                }
             }
             pass.set_pipeline(&self.pipeline);
             pass.dispatch_workgroups(cols.div_ceil(8), rows.div_ceil(8), 1);
@@ -303,13 +332,15 @@ impl AsciiPass {
             let data = self.readback.get_mapped_range(..bytes).map_err(|e| e.to_string())?;
             let cells: &[CellOut] = bytemuck::cast_slice(&data);
             let cols = view.w.max(1) as usize;
+            let unpack = |v: u32| Rgba::new(v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8);
             for (i, c) in cells.iter().enumerate() {
-                if c.flags & 1 == 0 {
-                    continue;
-                }
                 let p = view.pos() + Point::new((i % cols) as i32, (i / cols) as i32);
-                let unpack = |v: u32| Rgba::new(v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8);
-                grid.put(p, char::from_u32(c.glyph).unwrap_or(' '), unpack(c.fg), unpack(c.bg));
+                if c.flags & 1 != 0 {
+                    grid.put(p, char::from_u32(c.glyph).unwrap_or(' '), unpack(c.fg), unpack(c.bg));
+                }
+                if style.glow.is_some() {
+                    ascii::add_glow_bg(grid, p, unpack(c.tint));
+                }
             }
         }
         self.readback.unmap();

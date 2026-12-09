@@ -16,7 +16,7 @@ pub mod picture;
 pub mod render;
 pub mod texture;
 
-pub use ascii::{Background, ColorStyle, GlyphSet, Mode, Style};
+pub use ascii::{Background, ColorStyle, Glow, GlyphSet, Mode, Style};
 pub use camera::{Camera3D, Orbit, Projection, Ray};
 pub use glam;
 pub use lighting::{Fog, Shadow, ShadowMap};

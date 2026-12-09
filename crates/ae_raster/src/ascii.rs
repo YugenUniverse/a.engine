@@ -134,6 +134,102 @@ pub struct Style {
     pub dot_threshold: f32,
     /// Glyph shapes for [`Mode::Shapes`] (falls back to Ramp without).
     pub glyphs: Option<Arc<GlyphSet>>,
+    /// Halo around bright things (lanterns, fire, magic).
+    pub glow: Option<Glow>,
+}
+
+/// Glow: light from bright pixels spreads over nearby cells, brightening
+/// their glyphs and tinting their backgrounds (empty cells too), so a
+/// lantern lights up the dark around it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glow {
+    /// Only the part of a color above this glows (per channel).
+    pub threshold: f32,
+    /// Halo radius in cell heights (round on screen: wider in columns).
+    pub radius: f32,
+    /// How much glow is added to the glyph colors.
+    pub strength: f32,
+    /// How much glow tints cell backgrounds.
+    pub background: f32,
+}
+
+impl Default for Glow {
+    fn default() -> Self {
+        Self { threshold: 0.7, radius: 2.5, strength: 1.0, background: 0.35 }
+    }
+}
+
+/// Largest blur half-width in cells.
+pub const MAX_GLOW_CELLS: usize = 32;
+
+/// Gaussian weights for a blur of `radius` cells: half-width n and 2n+1
+/// weights summing to 1 (shared with the GPU pass).
+pub fn glow_kernel(radius: f32) -> Vec<f32> {
+    let n = (radius.max(0.0).ceil() as usize).min(MAX_GLOW_CELLS);
+    let sigma = (radius / 2.0).max(0.5);
+    let w: Vec<f32> = (0..=2 * n).map(|i| (-((i as f32 - n as f32).powi(2)) / (2.0 * sigma * sigma)).exp()).collect();
+    let sum: f32 = w.iter().sum();
+    w.into_iter().map(|v| v / sum).collect()
+}
+
+/// The glow added to each cell (`cols × rows`, row-major). `sx × sy` are
+/// pixels per cell.
+pub fn glow_field(r: &Raster, cols: usize, rows: usize, sx: usize, sy: usize, glow: &Glow) -> Vec<Vec3> {
+    let mut e = vec![Vec3::ZERO; cols * rows];
+    let t = Vec3::splat(glow.threshold);
+    let w = r.width();
+    // Row by row over the raster; each pixel adds to its cell.
+    for y in 0..rows * sy {
+        let (colors, depths) = (&r.color[y * w..y * w + cols * sx], &r.depth[y * w..y * w + cols * sx]);
+        let cells = &mut e[(y / sy) * cols..(y / sy + 1) * cols];
+        for (x, (c, d)) in colors.iter().zip(depths).enumerate() {
+            if d.is_finite() && c.max_element() > glow.threshold {
+                cells[x / sx] += (*c - t).max(Vec3::ZERO);
+            }
+        }
+    }
+    let n = (sx * sy) as f32;
+    for v in &mut e {
+        *v /= n;
+    }
+    let cell_aspect = r.pixel_aspect * sx as f32 / sy as f32;
+    let (kx, ky) = (glow_kernel(glow.radius / cell_aspect.max(1e-3)), glow_kernel(glow.radius));
+    let blur = |src: &[Vec3], k: &[f32], horizontal: bool| -> Vec<Vec3> {
+        let n = (k.len() / 2) as i64;
+        let mut out = vec![Vec3::ZERO; src.len()];
+        for cy in 0..rows as i64 {
+            for cx in 0..cols as i64 {
+                let mut acc = Vec3::ZERO;
+                for (t, w) in k.iter().enumerate() {
+                    let d = t as i64 - n;
+                    let (x, y) = if horizontal { (cx + d, cy) } else { (cx, cy + d) };
+                    if x >= 0 && y >= 0 && x < cols as i64 && y < rows as i64 {
+                        acc += src[(y * cols as i64 + x) as usize] * *w;
+                    }
+                }
+                out[(cy * cols as i64 + cx) as usize] = acc;
+            }
+        }
+        out
+    };
+    let g = blur(&blur(&e, &kx, true), &ky, false);
+    g.into_iter().map(|v| v * glow.strength).collect()
+}
+
+/// The background tint a cell gets from its glow (added to whatever is there).
+pub fn glow_tint(g: Vec3, glow: &Glow) -> Rgba {
+    to_rgba(g * glow.background)
+}
+
+/// Add a glow tint to the background of the cell at `p` (transparent = black).
+pub fn add_glow_bg(grid: &mut Grid, p: Point, tint: Rgba) {
+    if tint.r == 0 && tint.g == 0 && tint.b == 0 {
+        return;
+    }
+    if let Some(c) = grid.get_mut(p) {
+        let base = if c.bg.a == 0 { Rgba::BLACK } else { c.bg };
+        c.bg = Rgba::rgb(base.r.saturating_add(tint.r), base.g.saturating_add(tint.g), base.b.saturating_add(tint.b));
+    }
 }
 
 impl Default for Style {
@@ -154,6 +250,7 @@ impl Default for Style {
             dot_threshold: 0.25,
             shape_contrast: 0.3,
             glyphs: None,
+            glow: None,
         }
     }
 }
@@ -238,9 +335,18 @@ struct Sampler<'a> {
     r: &'a Raster,
     sx: usize,
     sy: usize,
+    cols: usize,
+    /// Glow per cell, added to every covered pixel's color (empty = none).
+    glow: Vec<Vec3>,
 }
 
 impl Sampler<'_> {
+    /// The glow of cell (cx, cy); it is the same for all its pixels, so
+    /// sums add it once per covered pixel at the end.
+    fn glow(&self, cx: usize, cy: usize) -> Vec3 {
+        if self.glow.is_empty() { Vec3::ZERO } else { self.glow[cy * self.cols + cx] }
+    }
+
     /// Pixels of cell (cx, cy) split into `nx × ny` parts; part (i, j).
     /// Parts never come out empty, even when a cell has fewer pixels.
     fn part(&self, cx: usize, cy: usize, nx: usize, ny: usize, i: usize, j: usize) -> Acc {
@@ -262,6 +368,7 @@ impl Sampler<'_> {
                 }
             }
         }
+        acc.color += self.glow(cx, cy) * acc.covered as f32;
         acc
     }
 
@@ -281,7 +388,8 @@ pub fn draw(r: &Raster, grid: &mut Grid, view: Rect, style: &Style) {
     let sy = (r.height() / view.h as usize).max(1);
     let cols = (r.width() / sx).min(view.w as usize);
     let rows = (r.height() / sy).min(view.h as usize);
-    let s = Sampler { r, sx, sy };
+    let glow = style.glow.map(|g| glow_field(r, cols, rows, sx, sy, &g)).unwrap_or_default();
+    let s = Sampler { r, sx, sy, cols, glow };
     if let Background::Solid(bg) = style.background {
         grid.fill(view, ae_core::Cell::new(' ', Rgba::WHITE, bg));
     }
@@ -304,6 +412,9 @@ pub fn draw(r: &Raster, grid: &mut Grid, view: Rect, style: &Style) {
                 Mode::Quadrant => quad_cell(&s, cx, cy, p, grid, style),
                 Mode::Braille => braille_cell(&s, cx, cy, p, grid, style),
                 Mode::Shapes => shape_cell(&s, style.glyphs.as_ref().unwrap(), cx, cy, p, grid, style),
+            }
+            if let Some(g) = &style.glow {
+                add_glow_bg(grid, p, glow_tint(s.glow[cy * cols + cx], g));
             }
         }
     }
@@ -436,6 +547,7 @@ fn edge_cell(s: &Sampler, e: &EdgeField, cx: usize, cy: usize, p: Point, g: &mut
             }
         }
     }
+    color += s.glow(cx, cy) * covered as f32;
     let need = ((s.sx * s.sy) as f32 * style.edge_fill).ceil().max(1.0) as u32;
     if count < need {
         return false;
@@ -834,5 +946,37 @@ mod tests {
         assert!(count(&plain) == 0 || count(&plain) == 64);
         let n = count(&dith);
         assert!((24..=40).contains(&n), "about half: {n}\n{dith}");
+    }
+
+    #[test]
+    fn glow_lights_up_empty_cells_around_a_bright_thing() {
+        use crate::{Camera3D, Material, Mesh, Renderer3D};
+        use glam::{Mat4, Vec3 as V};
+        let view = Rect::new(0, 0, 60, 30);
+        let mut r3d = Renderer3D::for_view(view, Mode::Ramp.sub(), 0.5);
+        r3d.camera = Camera3D::looking_at(V::new(0.0, 0.0, 6.0), V::ZERO, 60.0);
+        r3d.begin(V::ZERO);
+        let lantern = Material { unlit: true, ..Material::color(V::new(1.0, 0.8, 0.4)) };
+        r3d.draw(&Mesh::sphere(0.4, 16, 12), Mat4::IDENTITY, &lantern);
+        r3d.end();
+        let style = Style { glow: Some(Glow { radius: 3.0, ..Glow::default() }), ..Style::new(Mode::Ramp) };
+        let mut g = Grid::new(60, 30);
+        draw(r3d.raster(), &mut g, view, &style);
+        let mut plain = Grid::new(60, 30);
+        draw(r3d.raster(), &mut plain, view, &Style::new(Mode::Ramp));
+        let lit = |x: i32, y: i32| {
+            let p = Point::new(x, y);
+            g.get(p).zip(plain.get(p)).is_some_and(|(a, b)| a.bg != b.bg)
+        };
+        // The sphere covers about 4 rows around (30, 15).
+        let (cx, cy) = (30, 15);
+        let reach = |dx: i32, dy: i32| (1..30).take_while(|&k| lit(cx + dx * k, cy + dy * k)).count();
+        let (right, down) = (reach(1, 0), reach(0, 1));
+        assert!(down >= 3, "glow spreads below: {down}");
+        assert!(right as f32 > down as f32 * 1.5, "round on screen: {right} columns vs {down} rows");
+        assert!(!lit(1, 1), "far corners stay dark");
+        // Warm light tints warm.
+        let c = g.get(Point::new(cx, cy + 3)).unwrap().bg;
+        assert!(c.r >= c.b, "{c:?}");
     }
 }

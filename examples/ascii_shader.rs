@@ -16,7 +16,7 @@ use aengine::gpu3d::{Gpu3D, MeshId};
 use aengine::prelude::*;
 use aengine::raster::glam::{Mat4, Vec2, Vec3, Vec4};
 use aengine::raster::{
-    Background, Camera3D, ColorStyle, Fog, GlyphSet, Light, Material, Mesh, Mode, Orbit, Projection, Renderer3D,
+    Background, Camera3D, ColorStyle, Fog, Glow, GlyphSet, Light, Material, Mesh, Mode, Orbit, Projection, Renderer3D,
     Shadow, Style, Texture, TextureId, ascii,
 };
 
@@ -42,6 +42,9 @@ struct Shader {
     textured: bool,
     shadows: bool,
     fog: bool,
+    glow: bool,
+    /// The orb that shows where the purple light is.
+    orb: Mesh,
     orbit: Orbit,
     objects: Vec<Object>,
     floor: Mesh,
@@ -163,13 +166,18 @@ impl Shader {
             ..Style::default()
         };
         let floor = Mesh::plane(12.0, 12);
+        let orb = Mesh::sphere(0.2, 12, 8);
         let gpu = match Gpu3D::new() {
             Ok(mut r) => {
                 for t in &textures {
                     r.add_texture(t);
                 }
-                let meshes =
-                    std::iter::once(&floor).chain(objects.iter().map(|o| &o.mesh)).map(|m| r.upload(m)).collect();
+                // Floor, the objects, then the orb.
+                let meshes = std::iter::once(&floor)
+                    .chain(objects.iter().map(|o| &o.mesh))
+                    .chain([&orb])
+                    .map(|m| r.upload(m))
+                    .collect();
                 Some(Gpu { r, meshes })
             }
             Err(e) => {
@@ -183,6 +191,8 @@ impl Shader {
             textured: true,
             shadows: true,
             fog: false,
+            glow: true,
+            orb,
             gpu,
             orbit: Orbit {
                 distance: 6.8,
@@ -251,6 +261,9 @@ impl Game for Shader {
         }
         if ctx.pressed(Key::Char('s')) {
             self.shadows = !self.shadows;
+        }
+        if ctx.pressed(Key::Char('l')) {
+            self.glow = !self.glow;
         }
         if ctx.pressed(Key::Char('f')) {
             self.fog = !self.fog;
@@ -327,13 +340,14 @@ impl Game for Shader {
             ..Shadow::default()
         });
         self.r3d.fog = self.fog.then_some(Fog { color: Vec3::new(0.04, 0.05, 0.1), density: 0.15, start: 5.0 });
+        self.style.glow = self.glow.then(Glow::default);
+        let light_pos = Vec3::new(3.5 * (t * 0.7).cos(), 2.2, 3.5 * (t * 0.7).sin());
+        // Brighter than white, so it glows.
+        let orb_mat = Material { unlit: true, ..Material::color(Vec3::new(3.0, 1.2, 2.8)) };
+        let orb_model = Mat4::from_translation(light_pos);
         self.r3d.lights = vec![
             Light::Directional { dir: Vec3::new(-0.4, -1.0, -0.5).normalize(), color: Vec3::splat(0.85) },
-            Light::Point {
-                pos: Vec3::new(3.5 * (t * 0.7).cos(), 2.2, 3.5 * (t * 0.7).sin()),
-                color: Vec3::new(1.0, 0.3, 0.9) * 1.4,
-                range: 7.0,
-            },
+            Light::Point { pos: light_pos, color: Vec3::new(1.0, 0.3, 0.9) * 1.4, range: 7.0 },
         ];
         let mut floor_mat = Material { specular: 0.0, ..Material::color(Vec3::splat(0.22)) };
         if self.textured {
@@ -370,6 +384,7 @@ impl Game for Shader {
                 for ((model, mat), id) in mats.iter().zip(&g.meshes[1..]) {
                     g.r.draw(*id, *model, mat);
                 }
+                g.r.draw(*g.meshes.last().unwrap(), orb_model, &orb_mat);
                 if let Err(e) = g.r.render_ascii(s, &self.style) {
                     eprintln!("ascii_shader: GPU error ({e}), using the CPU renderer");
                     self.use_gpu = false;
@@ -381,6 +396,7 @@ impl Game for Shader {
                 for (o, (model, mat)) in self.objects.iter().zip(&mats) {
                     self.r3d.draw(&o.mesh, *model, mat);
                 }
+                self.r3d.draw(&self.orb, orb_model, &orb_mat);
                 self.r3d.end();
                 ascii::draw(self.r3d.raster(), s, view, &self.style);
             }
@@ -426,6 +442,7 @@ impl Game for Shader {
             format!("[#fff]t[/] texture [#8cf]{}[/]", if self.textured { "on" } else { "off" }),
             format!("[#fff]s[/] shadows [#8cf]{}[/]", if self.shadows { "on" } else { "off" }),
             format!("[#fff]f[/] fog     [#8cf]{}[/]", if self.fog { "on" } else { "off" }),
+            format!("[#fff]l[/] glow    [#8cf]{}[/]", if self.glow { "on" } else { "off" }),
             String::new(),
             "[#fff]drag[/] orbit".into(),
             "[#fff]wheel[/] zoom".into(),

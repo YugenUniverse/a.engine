@@ -14,6 +14,9 @@ struct Params {
     edge: vec4<f32>,      // edge color 0..255, w = 1 if set
     counts: vec4<u32>,    // ramp length, raster w, raster h, glyph count
     edge_glyphs: vec4<u32>,
+    glow: vec4<f32>,      // threshold, strength, background, on
+    glow_k: vec4<u32>,    // half-width x, half-width y (weights: x first, then y)
+    offs: vec4<u32>,      // tables: glow weights, glyphs; scratch: glow a, glow b
 };
 
 // flags
@@ -34,16 +37,29 @@ struct CellOut {
     fg: u32,
     bg: u32,
     flags: u32,   // bit 0: write this cell
+    tint: u32,    // glow background tint (added to the cell's bg)
 };
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var color_tex: texture_2d<f32>;
 @group(0) @binding(2) var normal_tex: texture_2d<f32>;
-@group(0) @binding(3) var<storage, read> ramp: array<u32>;
-@group(0) @binding(4) var<storage, read> glyphs: array<f32>;   // per glyph: char bits, mean, sx*sy coverage
-@group(0) @binding(5) var<storage, read_write> cells: array<CellOut>;
-// Per-pixel edge data from `edges_main` (strength, structure tensor xx, yy, xy).
-@group(0) @binding(6) var<storage, read_write> edge_buf: array<vec4<f32>>;
+// Few storage buffers (downlevel GPUs allow 4 per stage), so tables share one:
+//   tables:  ramp chars (as bits) | glow weights at offs.x | glyphs at offs.y
+//            (glyphs: sx, sy, max mean, 0, then per glyph: char bits, mean, sx*sy coverage)
+//   scratch: per-pixel edge data (strength, tensor xx, yy, xy) at 0
+//            | glow a at offs.z | glow b at offs.w (per cell; the final glow ends in b)
+@group(0) @binding(3) var<storage, read> tables: array<f32>;
+@group(0) @binding(4) var<storage, read_write> cells: array<CellOut>;
+@group(0) @binding(5) var<storage, read_write> scratch: array<vec4<f32>>;
+
+fn ramp_char(i: u32) -> u32 { return bitcast<u32>(tables[i]); }
+fn glow_w(i: i32) -> f32 { return tables[p.offs.x + u32(i)]; }
+fn glyph_data(i: u32) -> f32 { return tables[p.offs.y + i]; }
+
+fn cell_glow(cx: u32, cy: u32) -> vec3<f32> {
+    if (p.glow.w < 0.5) { return vec3<f32>(0.0); }
+    return scratch[p.offs.w + cy * u32(p.view.z) + cx].xyz;
+}
 
 const LUM: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 const QUADRANTS: array<u32, 16> = array<u32, 16>(
@@ -156,6 +172,7 @@ fn part(cx: u32, cy: u32, nx: u32, ny: u32, i: u32, j: u32) -> Acc {
     a.covered = 0u;
     a.total = 0u;
     a.color = vec3<f32>(0.0);
+    let g = cell_glow(cx, cy);
     for (var y = cy * sy + ys.x; y < cy * sy + ys.y; y = y + 1u) {
         for (var x = cx * sx + xs.x; x < cx * sx + xs.y; x = x + 1u) {
             let t = texel(x, y);
@@ -166,11 +183,13 @@ fn part(cx: u32, cy: u32, nx: u32, ny: u32, i: u32, j: u32) -> Acc {
             }
         }
     }
+    // Glow is the same for every pixel of the cell: add it once per covered pixel.
+    a.color = a.color + g * f32(a.covered);
     return a;
 }
 
 fn write(idx: u32, glyph: u32, fg: u32, bg: u32) {
-    cells[idx] = CellOut(glyph, fg, bg, 1u);
+    cells[idx] = CellOut(glyph, fg, bg, 1u, cells[idx].tint);
 }
 
 fn ramp_index(l: f32, px: i32, py: i32) -> u32 {
@@ -186,7 +205,7 @@ fn ramp_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32) {
     if (coverage(a) < p.f1.x || p.counts.x == 0u) { return; }
     let c = mean(a);
     let l = tone(c);
-    write(idx, ramp[ramp_index(l, px, py)], glyph_fg(c, l), cell_bg(c));
+    write(idx, ramp_char(ramp_index(l, px, py)), glyph_fg(c, l), cell_bg(c));
 }
 
 // ----- edges ---------------------------------------------------------------------------
@@ -277,7 +296,7 @@ fn edge_cell(idx: u32, cx: u32, cy: u32) -> bool {
     var covered = 0u;
     for (var y = cy * sy; y < (cy + 1u) * sy; y = y + 1u) {
         for (var x = cx * sx; x < (cx + 1u) * sx; x = x + 1u) {
-            let e = edge_buf[y * p.counts.y + x];
+            let e = scratch[y * p.counts.y + x];
             if (e.x > 1.0) {
                 count = count + 1u;
                 xx = xx + e.y;
@@ -291,6 +310,7 @@ fn edge_cell(idx: u32, cx: u32, cy: u32) -> bool {
             }
         }
     }
+    color = color + cell_glow(cx, cy) * f32(covered);
     let need = u32(max(ceil(f32(sx * sy) * p.f0.w), 1.0));
     if (count < need) { return false; }
     let theta = 0.5 * atan2(2.0 * xy, xx - yy);
@@ -420,9 +440,9 @@ const TONE_WEIGHT: f32 = 6.0;
 fn shape_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32) {
     let a = part(cx, cy, 1u, 1u, 0u, 0u);
     if (coverage(a) < p.f1.x * 0.5) { return; }
-    let gsx = u32(glyphs[0]);
-    let gsy = u32(glyphs[1]);
-    let max_mean = glyphs[2];
+    let gsx = u32(glyph_data(0));
+    let gsy = u32(glyph_data(1));
+    let max_mean = glyph_data(2);
     let n = gsx * gsy;
     var want: array<f32, 64>;
     var lo = 3.4e38;
@@ -451,18 +471,18 @@ fn shape_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32) {
     let stride = n + 2u;
     for (var g = 0u; g < p.counts.w; g = g + 1u) {
         let base = 4u + g * stride;
-        let c_mean = glyphs[base + 1u];
+        let c_mean = glyph_data(base + 1u);
         let tone_err = (tone_target - c_mean) * (tone_target - c_mean) * nf * TONE_WEIGHT;
         if (tone_err >= best) { continue; }
         var err = tone_err;
         for (var k = 0u; k < n; k = k + 1u) {
-            let d = (want[k] - t_mean) * max_mean - (glyphs[base + 2u + k] - c_mean);
+            let d = (want[k] - t_mean) * max_mean - (glyph_data(base + 2u + k) - c_mean);
             err = err + d * d;
             if (err >= best) { break; }
         }
         if (err < best) {
             best = err;
-            best_ch = bitcast<u32>(glyphs[base]);
+            best_ch = bitcast<u32>(glyph_data(base));
         }
     }
     if (best_ch == 0x20u && bg_kind() == 0u) { return; }
@@ -475,7 +495,62 @@ fn shape_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32) {
 fn edges_main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= p.counts.y || id.y >= p.counts.z) { return; }
     let e = edge_px(id.x, id.y);
-    edge_buf[id.y * p.counts.y + id.x] = vec4<f32>(e.strength, e.xx, e.yy, e.xy);
+    scratch[id.y * p.counts.y + id.x] = vec4<f32>(e.strength, e.xx, e.yy, e.xy);
+}
+
+// Glow passes (one invocation per cell): bright part per cell, then blur
+// across, then down (× strength). Same math as ae_raster::ascii::glow_field.
+@compute @workgroup_size(8, 8)
+fn glow_extract(@builtin(global_invocation_id) id: vec3<u32>) {
+    let cols = u32(p.view.z);
+    if (id.x >= cols || id.y >= u32(p.view.w)) { return; }
+    var sum = vec3<f32>(0.0);
+    for (var y = id.y * p.sub.y; y < (id.y + 1u) * p.sub.y; y = y + 1u) {
+        for (var x = id.x * p.sub.x; x < (id.x + 1u) * p.sub.x; x = x + 1u) {
+            let t = texel(x, y);
+            if (t.a > 0.0) {
+                sum = sum + max(t.rgb - vec3<f32>(p.glow.x), vec3<f32>(0.0));
+            }
+        }
+    }
+    scratch[p.offs.w + id.y * cols + id.x] = vec4<f32>(sum / f32(p.sub.x * p.sub.y), 0.0);
+}
+
+@compute @workgroup_size(8, 8)
+fn glow_blur_x(@builtin(global_invocation_id) id: vec3<u32>) {
+    let cols = i32(p.view.z);
+    let rows = i32(p.view.w);
+    let cx = i32(id.x);
+    let cy = i32(id.y);
+    if (cx >= cols || cy >= rows) { return; }
+    let n = i32(p.glow_k.x);
+    var acc = vec3<f32>(0.0);
+    for (var t = 0; t <= 2 * n; t = t + 1) {
+        let x = cx + t - n;
+        if (x >= 0 && x < cols) {
+            acc = acc + scratch[p.offs.w + u32(cy * cols + x)].xyz * glow_w(t);
+        }
+    }
+    scratch[p.offs.z + u32(cy * cols + cx)] = vec4<f32>(acc, 0.0);
+}
+
+@compute @workgroup_size(8, 8)
+fn glow_blur_y(@builtin(global_invocation_id) id: vec3<u32>) {
+    let cols = i32(p.view.z);
+    let rows = i32(p.view.w);
+    let cx = i32(id.x);
+    let cy = i32(id.y);
+    if (cx >= cols || cy >= rows) { return; }
+    let nx = i32(p.glow_k.x);
+    let n = i32(p.glow_k.y);
+    var acc = vec3<f32>(0.0);
+    for (var t = 0; t <= 2 * n; t = t + 1) {
+        let y = cy + t - n;
+        if (y >= 0 && y < rows) {
+            acc = acc + scratch[p.offs.z + u32(y * cols + cx)].xyz * glow_w(2 * nx + 1 + t);
+        }
+    }
+    scratch[p.offs.w + u32(cy * cols + cx)] = vec4<f32>(acc * p.glow.y, 0.0);
 }
 
 // Pass 2: one invocation per cell.
@@ -485,7 +560,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let rows = u32(p.view.w);
     if (id.x >= cols || id.y >= rows) { return; }
     let idx = id.y * cols + id.x;
-    cells[idx] = CellOut(0u, 0u, 0u, 0u);
+    var tint = 0u;
+    if (p.glow.w > 0.5) {
+        tint = pack(to255(cell_glow(id.x, id.y) * p.glow.z), 255u);
+    }
+    cells[idx] = CellOut(0u, 0u, 0u, 0u, tint);
     let px = p.view.x + i32(id.x);
     let py = p.view.y + i32(id.y);
     switch p.sub.z {
