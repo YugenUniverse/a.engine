@@ -10,13 +10,13 @@
 //!
 //!     cargo run --release --example model_viewer [path/to/model.glb]
 //!
-//! 1 / 2 / 3 (or tab): clip · t: look · [ / ]: glyph size · drag: orbit · wheel:
+//! 1 / 2 / 3 (or tab): clip · n: pack of 1 / 8 / 32 foxes (all bent on
+//! the GPU) · t: look · [ / ]: glyph size · drag: orbit · wheel:
 //! zoom · , / .: this clip's pace (legs and ground speed together, so
 //! the feet stay planted) · - / +: slow motion / fast forward (all
 //! time) · space: pause · q: quit.
 //!
-//! The skeleton bends the mesh on the CPU each frame (fine for a few
-//! characters; GPU skinning is planned in M5). Needs the GPU window.
+//! Skeletons bend the meshes on the GPU. Needs the GPU window.
 
 use std::f32::consts::TAU;
 
@@ -38,12 +38,15 @@ const FADE: f32 = 0.35;
 const GRASS: usize = 40_000;
 /// Pace of the Fox's run clip (see `Viewer::new`).
 const RUN_PACE: f32 = 1.7;
+/// Pack sizes (n cycles): every fox is bent on the GPU.
+const PACKS: [usize; 3] = [1, 8, 32];
 const LOOKS: [&str; 3] = ["screen", "fur", "plain"];
 
 /// What the loaded model needs from the renderer.
 struct Scene {
     r: Gpu3D,
-    model: GpuModel,
+    /// The leader, then the rest of the pack (copies posed on their own).
+    pack: Vec<GpuModel>,
     ground: MeshId,
     grass: SpriteBatch,
     grass_set: GlyphSetId,
@@ -76,6 +79,8 @@ struct Viewer {
     pace: Vec<f32>,
     /// 0 screen, 1 fur, 2 plain.
     look: usize,
+    /// Index into PACKS: how many foxes run.
+    pack: usize,
     /// Screen glyph height in output pixels.
     glyph_px: f32,
     paused: bool,
@@ -156,6 +161,7 @@ impl Viewer {
             rate: 1.0,
             pace: Vec::new(),
             look: 0,
+            pack: 0,
             glyph_px: 9.0,
             paused: false,
             camera,
@@ -207,13 +213,15 @@ impl Viewer {
         self.clip_t = phase * new;
     }
 
-    fn pose(&self, m: &Model) -> Pose {
+    /// The pose of fox `k` of the pack (each a little out of step).
+    fn pose(&self, m: &Model, k: usize) -> Pose {
         if m.animations.is_empty() {
             return Pose::rest(m);
         }
-        let mut pose = m.animations[self.clip].pose(m, self.clip_t);
+        let lag = k as f32 * 0.37;
+        let mut pose = m.animations[self.clip].pose(m, self.clip_t + lag);
         if let Some((prev, t)) = self.previous {
-            let from = m.animations[prev].pose(m, t);
+            let from = m.animations[prev].pose(m, t + lag);
             let mut mixed = from;
             mixed.blend(&pose, smooth(self.fade));
             pose = mixed;
@@ -222,9 +230,12 @@ impl Viewer {
     }
 
     /// Where the model stands and which way it faces.
-    fn placement(&self) -> (Vec3, Vec3) {
-        let a = self.angle;
-        let pos = Vec3::new(PATH * a.cos(), 0.0, PATH * a.sin());
+    /// Where fox `k` stands and which way it faces: the leader on the
+    /// path, the rest behind it in three lanes.
+    fn placement(&self, k: usize) -> (Vec3, Vec3) {
+        let a = self.angle - (k.div_ceil(3)) as f32 * 1.9 / PATH;
+        let radius = PATH + [0.0, -1.3, 1.3][k % 3];
+        let pos = Vec3::new(radius * a.cos(), 0.0, radius * a.sin());
         (pos, Vec3::new(-a.sin(), 0.0, a.cos()))
     }
 }
@@ -258,7 +269,7 @@ impl Scene {
         let mut ground = Mesh::cylinder(10.0, 0.1, 64);
         ground.transform(Mat4::from_translation(Vec3::Y * -0.1));
         Ok(Self {
-            model: r.upload_model(model),
+            pack: vec![r.upload_model(model)],
             ground: r.upload(&ground),
             grass: r.upload_sprites(&grass),
             r,
@@ -294,6 +305,9 @@ impl Game for Viewer {
         }
         if ctx.pressed(Key::Tab) && clips > 0 {
             self.set_clip((self.clip + 1) % clips);
+        }
+        if ctx.pressed(Key::Char('n')) {
+            self.pack = (self.pack + 1) % PACKS.len();
         }
         if ctx.pressed(Key::Char('t')) {
             self.look = (self.look + 1) % LOOKS.len();
@@ -357,7 +371,7 @@ impl Game for Viewer {
         self.speed += (goal - self.speed) * ease;
         self.lift += (lift - self.lift) * ease;
         self.angle += self.speed * dt / PATH;
-        let (pos, ahead) = self.placement();
+        let (pos, ahead) = self.placement(0);
         self.camera.track(pos + Vec3::Y * 0.35, Some(ahead));
         self.camera.turn = 0.0;
         self.camera.update(ctx.dt());
@@ -396,9 +410,10 @@ impl Game for Viewer {
             self.rate,
         );
         let keys = format!(
-            " clip: {} · [#fff]tab[/] next · [#fff]t[/] look [#8cf]{}[/] · [#fff][ ][/] glyph [#8cf]{}px[/] · [#fff]drag[/] orbit · [#fff]wheel[/] zoom · \
+            " clip: {} · [#fff]tab[/] next · [#fff]n[/] foxes [#8cf]{}[/] · [#fff]t[/] look [#8cf]{}[/] · [#fff][ ][/] glyph [#8cf]{}px[/] · [#fff]drag[/] orbit · [#fff]wheel[/] zoom · \
              [#fff], .[/] pace · [#fff]- +[/] time · [#fff]space[/] pause · [#fff]q[/] quit ",
             clips.join(" "),
+            PACKS[self.pack],
             LOOKS[self.look],
             self.glyph_px,
         );
@@ -412,9 +427,14 @@ impl Game for Viewer {
 impl Viewer {
     fn render(&mut self, view: Rect, px: (u32, u32)) -> Option<aengine::gpu3d::Layer> {
         let model = self.model.as_ref()?;
-        let pose = self.pose(model);
-        let (pos, ahead) = self.placement();
+        let foxes = PACKS[self.pack];
+        let poses: Vec<(Pose, (Vec3, Vec3))> = (0..foxes).map(|k| (self.pose(model, k), self.placement(k))).collect();
+        let (pos, _) = poses[0].1;
         let sc = self.scene.as_mut()?;
+        while sc.pack.len() < foxes {
+            let copy = sc.r.copy_model(&sc.pack[0], model);
+            sc.pack.push(copy);
+        }
         let r = &mut sc.r;
         self.camera.apply(&mut r.camera);
         r.fit_pixels(view, px);
@@ -423,15 +443,17 @@ impl Viewer {
         r.lights =
             vec![Light::Directional { dir: Vec3::new(0.4, -0.6, 0.7).normalize(), color: Vec3::new(0.75, 0.8, 1.0) }];
         r.ambient = Vec3::new(0.12, 0.13, 0.2);
-        r.shadow = Some(Shadow { center: pos, radius: 5.0, resolution: 1024, ..Shadow::default() });
+        r.shadow = Some(Shadow { center: pos, radius: 7.0, resolution: 1024, ..Shadow::default() });
         r.field = Some(GroundField {
             center: Vec2::new(pos.x, pos.z),
-            size: 14.0,
+            size: 20.0,
             resolution: 256,
             grass: GrassLayer { recovery: 0.25, ..GrassLayer::default() },
             ..GroundField::default()
         });
-        r.push_field(FieldPush::radial(Vec2::new(pos.x, pos.z), 0.35, 5.0).on(FieldLayers::GRASS));
+        for (_, (p, _)) in &poses {
+            r.push_field(FieldPush::radial(Vec2::new(p.x, p.z), 0.35, 5.0).on(FieldLayers::GRASS));
+        }
 
         r.begin(Vec3::new(0.02, 0.025, 0.05));
         let sg = |set, size| SurfaceGlyphs::new(set, size);
@@ -445,10 +467,6 @@ impl Viewer {
                 ..Material::color(Vec3::new(0.16, 0.24, 0.12))
             },
         );
-        let yaw = ahead.x.atan2(ahead.z);
-        let placement = Mat4::from_translation(pos + Vec3::Y * self.lift)
-            * Mat4::from_rotation_y(yaw)
-            * Mat4::from_scale(Vec3::splat(self.scale));
         let glyphs = match self.look {
             // Level rows on the screen grid; no paper, so shade is empty.
             0 => Some(
@@ -461,7 +479,12 @@ impl Viewer {
             1 => Some(sg(sc.fur, 0.03).mapping(GlyphMapping::Surface).jitter(2.0)),
             _ => None,
         };
-        r.draw_model_posed(&sc.model, model, &pose, placement, |m| Material { glyphs, ..*m });
+        for ((pose, (pos, ahead)), gpu) in poses.iter().zip(&sc.pack) {
+            let placement = Mat4::from_translation(*pos + Vec3::Y * self.lift)
+                * Mat4::from_rotation_y(ahead.x.atan2(ahead.z))
+                * Mat4::from_scale(Vec3::splat(self.scale));
+            r.draw_model_posed(gpu, model, pose, placement, |m| Material { glyphs, ..*m });
+        }
         r.draw_sprite_batch(sc.grass, &SpriteStyle::grass(sc.grass_set, 3));
         Some(r.render_layer())
     }

@@ -1,85 +1,157 @@
 //! Models on the GPU: a glTF [`Model`] uploaded once (meshes, textures,
-//! materials), drawn with a placement and an optional restyle.
+//! materials), drawn with a placement, a pose and an optional restyle.
+//! Skinned meshes bend on the GPU ([`crate::skin`]).
 
-use ae_asset::{Model, Pose, skin_mesh};
+use ae_asset::{Model, Pose};
 use ae_raster::glam::Mat4;
 use ae_raster::{Material, TextureId};
 
+use crate::skin::{SkinPass, SkinSource, SkinTarget};
 use crate::{Gpu3D, MeshId};
 
-/// A model living on the GPU (see [`Gpu3D::upload_model`]).
+/// A model living on the GPU (see [`Gpu3D::upload_model`]). Holds one pose
+/// per frame: for several characters, draw copies made with
+/// [`Gpu3D::copy_model`] (they share everything but the bent vertices).
 #[derive(Clone, Debug)]
 pub struct GpuModel {
-    /// Per node with a mesh: its model-space transform at rest and its
-    /// primitives (mesh and material, texture assigned).
-    parts: Vec<(Mat4, Vec<(MeshId, Material)>)>,
-    /// Per part: the node and its skin (if skinned) and mesh.
-    nodes: Vec<(usize, Option<usize>, usize)>,
+    parts: Vec<Part>,
+}
+
+#[derive(Clone, Debug)]
+struct Part {
+    node: usize,
+    mesh: usize,
+    /// Model-space transform at rest.
+    world: Mat4,
+    /// The skin this part bends with, and its joint matrices at rest.
+    skin: Option<(usize, Vec<Mat4>)>,
+    prims: Vec<Prim>,
+}
+
+#[derive(Clone, Debug)]
+struct Prim {
+    mesh: MeshId,
+    material: Material,
+    skin: Option<(SkinSource, SkinTarget)>,
 }
 
 impl GpuModel {
     /// Number of primitives drawn per [`Gpu3D::draw_model`].
     pub fn primitive_count(&self) -> usize {
-        self.parts.iter().map(|(_, p)| p.len()).sum()
+        self.parts.iter().map(|p| p.prims.len()).sum()
+    }
+
+    /// Number of primitives bent on the GPU when drawn.
+    pub fn skinned_count(&self) -> usize {
+        self.parts.iter().flat_map(|p| &p.prims).filter(|p| p.skin.is_some()).count()
     }
 }
 
 impl Gpu3D {
-    /// Upload a model's meshes and textures. Skinned meshes are drawn in
-    /// their bind pose (as modelled).
+    /// Upload a model's meshes and textures.
     pub fn upload_model(&mut self, model: &Model) -> GpuModel {
         let textures: Vec<TextureId> = model.textures.iter().map(|t| self.add_texture(t)).collect();
-        let meshes: Vec<Vec<(MeshId, Material)>> = model
+        let materials: Vec<Vec<Material>> = model
             .meshes
             .iter()
             .map(|m| {
                 m.primitives
                     .iter()
-                    .map(|p| {
-                        let material = match p.material.and_then(|i| model.materials.get(i)) {
-                            Some(mm) => {
-                                Material { texture: mm.texture.and_then(|t| textures.get(t).copied()), ..mm.material }
-                            }
-                            None => Material::default(),
-                        };
-                        (self.upload(&p.mesh), material)
+                    .map(|p| match p.material.and_then(|i| model.materials.get(i)) {
+                        Some(mm) => {
+                            Material { texture: mm.texture.and_then(|t| textures.get(t).copied()), ..mm.material }
+                        }
+                        None => Material::default(),
                     })
                     .collect()
             })
             .collect();
         let world = model.world_transforms();
         let mut parts = Vec::new();
-        let mut nodes = Vec::new();
+        // Meshes used by more than one node get their own GPU meshes per
+        // node only when skinned (each bends its own way); static ones share.
+        let mut shared: Vec<Option<Vec<MeshId>>> = vec![None; model.meshes.len()];
         for (i, n) in model.nodes.iter().enumerate() {
-            let Some(m) = n.mesh.filter(|&m| m < meshes.len()) else { continue };
-            // Every node gets its own GPU meshes: posing one bends only it.
-            let prims = if nodes.iter().any(|&(_, _, used)| used == m) {
-                model.meshes[m]
-                    .primitives
-                    .iter()
-                    .zip(&meshes[m])
-                    .map(|(p, &(_, mat))| (self.upload(&p.mesh), mat))
-                    .collect()
-            } else {
-                meshes[m].clone()
+            let Some(m) = n.mesh.filter(|&m| m < model.meshes.len()) else { continue };
+            let skin = n.skin.filter(|&s| s < model.skins.len());
+            let ids = match (&shared[m], skin) {
+                (Some(ids), None) => ids.clone(),
+                _ => {
+                    let ids: Vec<MeshId> = model.meshes[m].primitives.iter().map(|p| self.upload(&p.mesh)).collect();
+                    if skin.is_none() {
+                        shared[m] = Some(ids.clone());
+                    }
+                    ids
+                }
             };
-            parts.push((world[i], prims));
-            nodes.push((i, n.skin, m));
+            let prims = model.meshes[m]
+                .primitives
+                .iter()
+                .zip(ids)
+                .zip(&materials[m])
+                .map(|((p, mesh), &material)| {
+                    let skin = skin.and_then(|s| {
+                        let src = SkinSource::new(&self.device, p, model.skins[s].joints.len())?;
+                        let target = self.skin_target(&src, mesh);
+                        Some((src, target))
+                    });
+                    Prim { mesh, material, skin }
+                })
+                .collect();
+            let skin = skin.map(|s| (s, Pose::skin_matrices_from(model, s, &world)));
+            parts.push(Part { node: i, mesh: m, world: world[i], skin, prims });
         }
-        GpuModel { parts, nodes }
+        GpuModel { parts }
     }
 
-    /// Draw a model placed by `placement`, each primitive in its own
-    /// material.
+    /// Another copy of an uploaded model to pose on its own (a second
+    /// character): skinned meshes get their own vertex buffers, the rest
+    /// (static meshes, textures, skin data) is shared. `model` is the one
+    /// it was uploaded from.
+    pub fn copy_model(&mut self, gpu: &GpuModel, model: &Model) -> GpuModel {
+        let mut copy = gpu.clone();
+        for part in &mut copy.parts {
+            for (k, prim) in part.prims.iter_mut().enumerate() {
+                let Some((src, _)) = &prim.skin else { continue };
+                let src = src.clone();
+                prim.mesh = self.upload(&model.meshes[part.mesh].primitives[k].mesh);
+                prim.skin = Some((src.clone(), self.skin_target(&src, prim.mesh)));
+            }
+        }
+        copy
+    }
+
+    fn skin_target(&mut self, src: &SkinSource, mesh: MeshId) -> SkinTarget {
+        let pass = self.skin_pass.get_or_insert_with(|| SkinPass::new(&self.device));
+        SkinTarget::new(&self.device, pass, src, &self.meshes[mesh.0 as usize].vertices)
+    }
+
+    /// Draw a model at rest, placed by `placement`, each primitive in its
+    /// own material.
     pub fn draw_model(&mut self, model: &GpuModel, placement: Mat4) {
         self.draw_model_with(model, placement, |m| *m);
     }
 
+    /// Draw a model at rest, restyling each primitive's material (add
+    /// surface glyphs, tint, make it glow) while keeping its texture.
+    pub fn draw_model_with(&mut self, model: &GpuModel, placement: Mat4, restyle: impl Fn(&Material) -> Material) {
+        for part in &model.parts {
+            let place = match &part.skin {
+                Some((_, rest)) => {
+                    self.bend(part, rest);
+                    placement
+                }
+                None => placement * part.world,
+            };
+            for p in &part.prims {
+                self.draw(p.mesh, place, &restyle(&p.material));
+            }
+        }
+    }
+
     /// Draw a model in a pose (from [`ae_asset::Animation::pose`]): nodes
-    /// move with it, skinned meshes bend with their joints (on the CPU, so
-    /// meant for a few characters). `model` is the one this was uploaded
-    /// from. A GpuModel holds one pose per frame: upload the model once per
-    /// character drawn.
+    /// move with it, skinned meshes bend with their joints on the GPU.
+    /// `model` is the one it was uploaded from.
     pub fn draw_model_posed(
         &mut self,
         gpu: &GpuModel,
@@ -89,30 +161,27 @@ impl Gpu3D {
         restyle: impl Fn(&Material) -> Material,
     ) {
         let world = pose.world(model);
-        for ((_, prims), &(node, skin, mesh)) in gpu.parts.iter().zip(&gpu.nodes) {
-            let place = match skin {
+        for part in &gpu.parts {
+            let place = match &part.skin {
                 // Joint matrices already place the mesh in model space.
-                Some(skin) => {
-                    let joints = Pose::skin_matrices_from(model, skin, &world);
-                    for ((id, _), p) in prims.iter().zip(&model.meshes[mesh].primitives) {
-                        self.update_mesh(*id, &skin_mesh(p, &joints));
-                    }
+                Some((skin, _)) => {
+                    self.bend(part, &Pose::skin_matrices_from(model, *skin, &world));
                     placement
                 }
-                None => placement * world[node],
+                None => placement * world[part.node],
             };
-            for (id, material) in prims {
-                self.draw(*id, place, &restyle(material));
+            for p in &part.prims {
+                self.draw(p.mesh, place, &restyle(&p.material));
             }
         }
     }
 
-    /// Draw a model, restyling each primitive's material (add surface
-    /// glyphs, tint, make it glow) while keeping its texture.
-    pub fn draw_model_with(&mut self, model: &GpuModel, placement: Mat4, restyle: impl Fn(&Material) -> Material) {
-        for (world, prims) in &model.parts {
-            for (mesh, material) in prims {
-                self.draw(*mesh, placement * *world, &restyle(material));
+    /// Queue the skinning of a part's primitives with these joints.
+    fn bend(&mut self, part: &Part, joints: &[Mat4]) {
+        for p in &part.prims {
+            if let Some((_, target)) = &p.skin {
+                target.write(&self.queue, joints);
+                self.skin_jobs.push((target.bind.clone(), target.count));
             }
         }
     }

@@ -29,6 +29,7 @@ mod gbuffer;
 mod glyphs;
 mod layer_pass;
 mod model;
+mod skin;
 mod sprites;
 
 use ascii_pass::AsciiPass;
@@ -324,6 +325,10 @@ pub struct Gpu3D {
     out_size: (u32, u32),
     /// Sprite lighting pass: one light per sprite per frame (compute).
     pipe_sprite_light: wgpu::ComputePipeline,
+    /// GPU skinning (made when the first skinned model is uploaded), and
+    /// this frame's skinning work.
+    skin_pass: Option<skin::SkinPass>,
+    skin_jobs: Vec<(wgpu::BindGroup, u32)>,
     sprite_light_layout: wgpu::BindGroupLayout,
     /// Group 0 for the lighting pass (globals, lights, clusters).
     light_globals_layout: wgpu::BindGroupLayout,
@@ -691,6 +696,8 @@ impl Gpu3D {
             render_scale: 1.0,
             out_size: (1, 1),
             pipe_sprite_light,
+            skin_pass: None,
+            skin_jobs: Vec::new(),
             field_pass,
             sprite_light_layout,
             light_globals_layout,
@@ -760,7 +767,8 @@ impl Gpu3D {
         let vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ae mesh vertices"),
             contents: bytemuck::cast_slice(if verts.is_empty() { &dummy } else { &verts }),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            // Storage too: GPU skinning writes into it.
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
         });
         let idx_contents: &[u32] = if indices.is_empty() { &[0, 0, 0] } else { &indices };
         let ibuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -847,6 +855,7 @@ impl Gpu3D {
         self.sprite_frame.clear();
         self.sprite_draws.clear();
         self.sprite_lit_total = 0;
+        self.skin_jobs.clear();
         self.stats = Stats::default();
     }
 
@@ -1164,6 +1173,10 @@ impl Gpu3D {
 
     /// Record the shadow pass (when shadows are on) and the scene pass.
     fn encode_scene(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        // Skinned meshes bend first: every pass after draws them.
+        if let Some(pass) = &self.skin_pass {
+            pass.encode(encoder, &self.skin_jobs);
+        }
         // The ground field steps first: everything after reads its state.
         if self.field.is_some() {
             self.field_pass.encode(encoder, &self.light_globals_bind);

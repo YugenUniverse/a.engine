@@ -44,3 +44,8 @@ fn field_shader_is_valid() {
     );
     check("scene.wgsl + sprites.wgsl + field.wgsl", &src);
 }
+
+#[test]
+fn skin_shader_is_valid() {
+    check("skin.wgsl", include_str!("../src/skin.wgsl"));
+}
