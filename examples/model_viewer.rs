@@ -1,7 +1,8 @@
 //! M5 first look: a glTF model with skeletal animation, in glyphs. The
 //! Khronos sample Fox (see assets/models/CREDITS.md) trots in a circle
 //! through a meadow of a million grass blades under a low moon, cross-fading between its clips; its
-//! feet part the grass. Three looks for the model (t):
+//! feet part the grass. A campfire burns in the middle of the circle (GPU
+//! particles: flames, embers on the wind, fireflies over the meadow). Three looks for the model (t):
 //! - **screen** (default, the reference game's look): tiny glyphs in level
 //!   rows on a fixed screen grid, brightness picking each one, colored by
 //!   the texture; the dark side falls away to black.
@@ -27,8 +28,8 @@ use std::f32::consts::TAU;
 
 use aengine::asset::{Humanoid, Model, Pose};
 use aengine::gpu3d::{
-    DynamicScale, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GpuModel, GrassLayer, GroundField, MeshId, SpriteField,
-    SpriteLod, SpriteStyle, Wind,
+    DynamicScale, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GpuModel, GrassLayer, GroundField, MeshId,
+    ParticleEmitter, Particles, SpriteField, SpriteLod, SpriteStyle, Wind,
 };
 use aengine::prelude::*;
 use aengine::raster::glam::{Mat4, Vec2, Vec3};
@@ -63,6 +64,11 @@ struct Scene {
     fur: GlyphSetId,
     letters: GlyphSetId,
     soil: GlyphSetId,
+    /// A campfire in the middle of the circle (GPU particles): flames,
+    /// embers on the wind, fireflies over the meadow.
+    fire: [Particles; 3],
+    sparks: GlyphSetId,
+    motes: GlyphSetId,
 }
 
 struct Viewer {
@@ -224,10 +230,19 @@ impl Scene {
         // Sparse to dense, letters in the middle like the reference.
         let letters = r.add_glyph_set_weighted(" .:-=+*xzcvunroaesdbpq08&$#@", 1.4)?;
         let soil = r.add_glyph_set_weighted(" .,'`:;", 1.0)?;
+        // In order over a particle's life: hot, cooling, ash.
+        let sparks = r.add_glyph_set_ordered("*+.", 1.0)?;
+        let motes = r.add_glyph_set_ordered(".", 1.0)?;
+        let fire = [
+            r.add_particles(&ParticleEmitter::flame(Vec3::ZERO)),
+            r.add_particles(&ParticleEmitter::embers(Vec3::Y * 0.3)),
+            r.add_particles(&ParticleEmitter::fireflies(Vec3::Y * 0.8, Vec3::new(14.0, 0.6, 14.0))),
+        ];
         let mut rng = Rng::new(5);
         let grass: Vec<GlyphSprite> = (0..GRASS)
             .map(|_| {
-                let (a, d) = (rng.f32() * TAU, MEADOW * rng.f32().sqrt());
+                // (Not in the fire.)
+                let (a, d) = (rng.f32() * TAU, 0.5 + (MEADOW - 0.5) * rng.f32().sqrt());
                 let shade = rng.range_f32(0.5, 1.2);
                 GlyphSprite {
                     pos: Vec3::new(d * a.cos(), 0.0, d * a.sin()),
@@ -249,6 +264,9 @@ impl Scene {
             fur,
             letters,
             soil,
+            fire,
+            sparks,
+            motes,
         })
     }
 }
@@ -438,6 +456,9 @@ impl Viewer {
         r.lights =
             vec![Light::Directional { dir: Vec3::new(0.4, -0.6, 0.7).normalize(), color: Vec3::new(0.75, 0.8, 1.0) }];
         r.ambient = Vec3::new(0.12, 0.13, 0.2);
+        // The campfire's light, flickering.
+        let flicker = 1.0 + 0.12 * (self.t * 13.0).sin() + 0.08 * (self.t * 29.0 + 1.3).sin();
+        r.lights.push(Light::Point { pos: Vec3::Y * 0.4, color: Vec3::new(2.2, 1.1, 0.4) * flicker, range: 6.0 });
         r.fog = Some(Fog { color: Vec3::new(0.02, 0.025, 0.05), density: 0.04, start: 25.0 });
         r.shadow = Some(Shadow { center: pos, radius: 7.0, resolution: 1024, ..Shadow::default() });
         r.field = Some(GroundField {
@@ -483,6 +504,10 @@ impl Viewer {
         }
         let lod = self.lod.then_some(SpriteLod::default());
         r.draw_sprite_field(&sc.grass, &SpriteStyle { lod, ..SpriteStyle::grass(sc.grass_set, 3) });
+        let [flame, embers, flies] = sc.fire;
+        r.draw_particles(flame, &SpriteStyle::glow(sc.sparks));
+        r.draw_particles(embers, &SpriteStyle::glow(sc.sparks));
+        r.draw_particles(flies, &SpriteStyle::glow(sc.motes));
         Some(r.render_layer())
     }
 }

@@ -49,3 +49,14 @@ fn field_shader_is_valid() {
 fn skin_shader_is_valid() {
     check("skin.wgsl", include_str!("../src/skin.wgsl"));
 }
+
+#[test]
+fn particle_shader_is_valid() {
+    let src = format!(
+        "{}\n{}\n{}",
+        include_str!("../src/scene.wgsl"),
+        include_str!("../src/sprites.wgsl"),
+        include_str!("../src/particles.wgsl")
+    );
+    check("scene.wgsl + sprites.wgsl + particles.wgsl", &src);
+}

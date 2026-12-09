@@ -29,6 +29,7 @@ mod gbuffer;
 mod glyphs;
 mod layer_pass;
 mod model;
+mod particles;
 mod skin;
 mod sprite_field;
 mod sprites;
@@ -42,6 +43,7 @@ pub use glyphs::MAX_SURFACE_GLYPHS;
 pub use layer_pass::Bloom;
 use layer_pass::LayerPass;
 pub use model::GpuModel;
+pub use particles::{EmitShape, ParticleEmitter, Particles};
 pub use sprite_field::SpriteField;
 pub use sprites::{Facing, GlyphSprite, SpriteBatch, SpriteLod, SpriteStyle, Wind, sprite_rank};
 use sprites::{SPRITE_LIT_STRIDE, SPRITE_STRIDE, SpriteDraw, SpriteRaw, SpriteSource, SpriteStyleRaw};
@@ -330,6 +332,8 @@ pub struct Gpu3D {
     /// GPU skinning (made when the first skinned model is uploaded),
     /// holding this frame's skinning work.
     skin_pass: Option<skin::SkinPass>,
+    /// GPU particles (made with the first system).
+    particle_pass: Option<particles::ParticlePass>,
     sprite_light_layout: wgpu::BindGroupLayout,
     /// Group 0 for the lighting pass (globals, lights, clusters).
     light_globals_layout: wgpu::BindGroupLayout,
@@ -698,6 +702,7 @@ impl Gpu3D {
             out_size: (1, 1),
             pipe_sprite_light,
             skin_pass: None,
+            particle_pass: None,
             field_pass,
             sprite_light_layout,
             light_globals_layout,
@@ -858,6 +863,9 @@ impl Gpu3D {
         if let Some(skin) = &mut self.skin_pass {
             skin.clear();
         }
+        if let Some(p) = &mut self.particle_pass {
+            p.begin();
+        }
         self.stats = Stats::default();
     }
 
@@ -966,6 +974,9 @@ impl Gpu3D {
         self.upload_sprites_frame();
         if let Some(skin) = &mut self.skin_pass {
             skin.upload(&self.device, &self.queue);
+        }
+        if let Some(p) = &mut self.particle_pass {
+            p.upload(&self.queue, self.time);
         }
         let (near, far) = self.camera.depth_range();
         // Directional lights first (every pixel loops over them), then the
@@ -1182,6 +1193,10 @@ impl Gpu3D {
         // The ground field steps first: everything after reads its state.
         if self.field.is_some() {
             self.field_pass.encode(encoder, &self.light_globals_bind);
+        }
+        // Particles move before the sprites are lit and drawn.
+        if let Some(p) = &self.particle_pass {
+            p.encode(encoder);
         }
         if self.shadow.is_some() && self.shadow_target.0 > 1 {
             self.encode_shadow(encoder);
