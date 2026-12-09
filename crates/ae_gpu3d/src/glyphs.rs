@@ -98,10 +98,10 @@ impl GlyphAtlas {
         Self { tex, layout, bind, font, band, mips, capacity, used: 0, sets: Vec::new() }
     }
 
-    /// Register a set: glyphs sorted by mean ink, cropped together to the
+    /// Register a set: glyphs (sorted by mean ink if `sort`), cropped together to the
     /// box they ink (so they pack tightly) and thickened by `weight`
     /// pixels at 48 px (0 = the font as is).
-    pub fn add_set(&mut self, queue: &wgpu::Queue, chars: &str, weight: f32) -> Result<GlyphSetId, String> {
+    pub fn add_set(&mut self, queue: &wgpu::Queue, chars: &str, weight: f32, sort: bool) -> Result<GlyphSetId, String> {
         let mut masks: Vec<(char, Mask)> = Vec::new();
         for ch in chars.chars() {
             if masks.iter().any(|g| g.0 == ch) {
@@ -127,7 +127,9 @@ impl GlyphAtlas {
                 (c, ink)
             })
             .collect();
-        glyphs.sort_by(|a, b| a.1.total_cmp(&b.1));
+        if sort {
+            glyphs.sort_by(|a, b| a.1.total_cmp(&b.1));
+        }
         let first = self.used;
         for (i, (m, _)) in glyphs.iter().enumerate() {
             self.upload(queue, first + i as u32, m);

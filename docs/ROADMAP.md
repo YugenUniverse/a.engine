@@ -257,6 +257,16 @@ Measured on the dev machine (Intel UHD 620, GL), 64 meshes, `cargo run --release
     - Tests: a warm halo around a bright orb, and nothing changes far from it.
   - Cost at 1080p (`bench3d`): layer 5.7 ms, + surface glyphs 7.6 ms, + bloom 9.0 ms.
   - **Fix: glyphs split down the middle on curved meshes.** The cell center moved the position and UV but not the normal, so pixels of one cell saw different light and picked different glyphs. The normal now moves to the center too. The paper between glyphs is lit per pixel, so it no longer steps at cell borders (a second lighting evaluation; re-measure the cost on an idle machine).
+- [x] **Glyph sprites and stroke grass (step 7):**
+  - `GlyphSprite` (position, size, color, phase, glyph) is one glyph standing in the world as an instanced quad. Static sets are uploaded once (`upload_sprites` → `SpriteBatch`, `draw_sprite_batch`); moving ones go per frame (`draw_sprites`).
+  - `SpriteStyle` sets the glyph set, `Facing` (`Upright` turns around Y to the camera; `Camera` faces it fully), wind, cutout, tint, emissive, unlit and style id. Presets: `grass`, `glow`.
+  - **Lean glyphs:** with `lean_steps`, the glyph is picked by how the sprite leans on screen. The set (`add_glyph_set_ordered`, kept in order) is read as rows from left lean to right lean (`\|/`, `(|)`, ``` `!' ```), so gusts visibly turn strokes as they pass.
+  - `Wind` (direction, strength, gust size, speed, flutter) with `Gpu3D::wind` and `time`: traveling value-noise gusts plus a per-blade flutter. `Wind::at` is the same formula on the CPU, so other things can move with it (the meadow's embers drift with it).
+  - `gradient` darkens roots so each stroke reads as a blade. `fade` thins sprites with distance (a stable per-sprite share, no flicker): far blades cost the most and show the least.
+  - Sprites are lit once per vertex (one color per sprite), with wrap lighting since they are thin, plus shadows and fog. They write depth, normal and style id, so they also show in the screen-grid ASCII modes.
+  - Tests: sprites stand where they should and are hidden by geometry in front; a steady wind to the right picks `/` and calm picks `|` (pixel-identical to forcing those glyphs); a static batch draws exactly like per-frame sprites; `Wind::at` pushes along its direction and varies over the field.
+  - Example `meadow`: a night field of 90k stroke blades with flowers, a mossy inscribed pillar (surface glyphs, `Surface` mapping, moss texture), a campfire of glowing glyph flames and embers with a flickering light, fireflies, a glyph moon, fog and bloom. Drag to orbit, wheel to zoom; `w` cycles calm, breeze and gale.
+  - Cost at 1080p, measured on a busy machine: grass about 5 ms in a wide view, 9 ms close up; the whole meadow 16–22 ms. Still to do: cheaper close-ups (overdraw) and density LOD in M5.
 
 Scene rendering plus readback is about 4 ms at 1920×540 px. Drawing cells straight from GPU memory (a device shared with the window backend) would remove the readback wait. That is postponed: the pipeline already fits the frame budget at the target sizes.
 
@@ -386,7 +396,7 @@ How the rasterizer works:
 M4 steps 1–4 are done (GPU renderer and ASCII pass, textures, shadows, fog, glow). Next in M4, re-ordered after the main inspiration video:
 1. ~~**Direct-to-window 3D**~~ (done). Later: the screen-grid ASCII path can also skip the readback by drawing cells from the GPU buffer.
 2. ~~**Surface glyphs**~~ (done, with per-glyph color through textures, `Surface` mapping for curved meshes, and bloom). Later: custom fonts for glyph sets.
-3. **Stroke grass:** instanced curved blades, wind, flowers.
+3. ~~**Stroke grass**~~ (done, as general glyph sprites: grass, flowers, embers, fireflies).
 4. **Many point lights** (light culling once scenes have dozens).
 5. **Screen-grid stability:** hysteresis so grid glyphs don't shimmer, and tiny-font presets.
 6. **Style-test scene** (our own design): high ground, a stone structure with moss, stroke grass, a fire with glow, a glyph moon, a walking stand-in figure, and a follow camera that zooms from wide to close.

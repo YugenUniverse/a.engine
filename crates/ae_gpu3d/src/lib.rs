@@ -24,6 +24,7 @@ mod ascii_pass;
 mod gbuffer;
 mod glyphs;
 mod layer_pass;
+mod sprites;
 
 use ascii_pass::AsciiPass;
 use gbuffer::Targets;
@@ -31,6 +32,8 @@ use glyphs::GlyphAtlas;
 pub use glyphs::MAX_SURFACE_GLYPHS;
 pub use layer_pass::Bloom;
 use layer_pass::LayerPass;
+pub use sprites::{Facing, GlyphSprite, SpriteBatch, SpriteStyle, Wind};
+use sprites::{SPRITE_STRIDE, SpriteDraw, SpriteRaw, SpriteSource, SpriteStyleRaw};
 
 /// Most lights per frame.
 pub const MAX_LIGHTS: usize = 256;
@@ -45,6 +48,8 @@ pub struct Stats {
     pub draws: usize,
     pub instances: usize,
     pub triangles: usize,
+    /// Glyph sprites drawn.
+    pub sprites: usize,
 }
 
 #[repr(C)]
@@ -79,6 +84,8 @@ struct Globals {
     fog: [f32; 4],
     fog2: [f32; 4],
     glyph: [f32; 4],
+    wind: [f32; 4],
+    wind2: [f32; 4],
 }
 
 #[repr(C)]
@@ -179,6 +186,10 @@ pub struct Gpu3D {
     pub fog: Option<Fog>,
     /// Glow in the pixel output ([`Gpu3D::render_layer`]).
     pub bloom: Option<Bloom>,
+    /// The wind bending glyph sprites.
+    pub wind: Wind,
+    /// Seconds, for the wind (set it from the game clock each frame).
+    pub time: f32,
     pub stats: Stats,
     view: Rect,
     sub: (u32, u32),
@@ -219,6 +230,19 @@ pub struct Gpu3D {
     /// Bumped whenever the G-buffer is rebuilt; the layer pass's bind
     /// groups follow it.
     targets_gen: u64,
+    pipe_sprite: wgpu::RenderPipeline,
+    sprite_layout: wgpu::BindGroupLayout,
+    /// Styles of this frame's sprite draws, one per aligned slot.
+    sprite_styles: Vec<SpriteStyleRaw>,
+    sprite_style_buf: wgpu::Buffer,
+    sprite_style_cap: usize,
+    sprite_style_align: u64,
+    sprite_bind: wgpu::BindGroup,
+    sprite_batches: Vec<(wgpu::Buffer, u32)>,
+    sprite_frame: Vec<SpriteRaw>,
+    sprite_frame_buf: wgpu::Buffer,
+    sprite_frame_cap: usize,
+    sprite_draws: Vec<SpriteDraw>,
 }
 
 impl Gpu3D {
@@ -321,7 +345,7 @@ impl Gpu3D {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -331,7 +355,7 @@ impl Gpu3D {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
@@ -399,6 +423,13 @@ impl Gpu3D {
         };
         let pipe_cull = make(Some(wgpu::Face::Back));
         let pipe_double = make(None);
+        let (pipe_sprite, sprite_layout) =
+            sprite_pipeline(&device, &bind_layout, &shadow_layout, &glyph_atlas.layout);
+        let sprite_style_align = (device.limits().min_uniform_buffer_offset_alignment as u64)
+            .max(std::mem::size_of::<SpriteStyleRaw>() as u64);
+        let sprite_style_buf = sprite_style_buffer(&device, 1, sprite_style_align);
+        let sprite_bind = sprite_bind(&device, &sprite_layout, &sprite_style_buf);
+        let sprite_frame_buf = sprite_instance_buffer(&device, 1);
         // Depth only, from the light; both faces cast shadows.
         let pipe_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("ae shadow"),
@@ -501,11 +532,25 @@ impl Gpu3D {
             shadow_layout,
             shadow_target,
             bloom: None,
+            wind: Wind::default(),
+            time: 0.0,
             layer_pass,
             layer: None,
             glyph_atlas,
             glyph_pass: false,
             targets_gen: 0,
+            pipe_sprite,
+            sprite_layout,
+            sprite_styles: Vec::new(),
+            sprite_style_buf,
+            sprite_style_cap: 1,
+            sprite_style_align,
+            sprite_bind,
+            sprite_batches: Vec::new(),
+            sprite_frame: Vec::new(),
+            sprite_frame_buf,
+            sprite_frame_cap: 1,
+            sprite_draws: Vec::new(),
         }
     }
 
@@ -632,7 +677,53 @@ impl Gpu3D {
         self.instances.clear();
         self.materials.clear();
         self.draws.clear();
+        self.sprite_styles.clear();
+        self.sprite_frame.clear();
+        self.sprite_draws.clear();
         self.stats = Stats::default();
+    }
+
+    /// Upload sprites that stay put (a grass field, flowers): drawn each
+    /// frame with [`Gpu3D::draw_sprite_batch`] without sending them again.
+    pub fn upload_sprites(&mut self, sprites: &[GlyphSprite]) -> SpriteBatch {
+        use wgpu::util::DeviceExt;
+        let raw: Vec<SpriteRaw> = sprites.iter().map(SpriteRaw::from).collect();
+        let dummy = [SpriteRaw::zeroed()];
+        let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ae sprite batch"),
+            contents: bytemuck::cast_slice(if raw.is_empty() { &dummy } else { &raw }),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.sprite_batches.push((buf, raw.len() as u32));
+        SpriteBatch(self.sprite_batches.len() as u32 - 1)
+    }
+
+    /// Queue a static sprite batch with a style.
+    pub fn draw_sprite_batch(&mut self, batch: SpriteBatch, style: &SpriteStyle) {
+        let Some(&(_, count)) = self.sprite_batches.get(batch.0 as usize) else { return };
+        if count > 0 && self.push_sprite_style(style) {
+            self.stats.sprites += count as usize;
+            let style = self.sprite_styles.len() as u32 - 1;
+            self.sprite_draws.push(SpriteDraw { source: SpriteSource::Batch(batch), style });
+        }
+    }
+
+    /// Queue sprites for this frame only (particles, fireflies).
+    pub fn draw_sprites(&mut self, sprites: &[GlyphSprite], style: &SpriteStyle) {
+        if sprites.is_empty() || !self.push_sprite_style(style) {
+            return;
+        }
+        let first = self.sprite_frame.len() as u32;
+        self.sprite_frame.extend(sprites.iter().map(SpriteRaw::from));
+        self.stats.sprites += sprites.len();
+        let style = self.sprite_styles.len() as u32 - 1;
+        self.sprite_draws.push(SpriteDraw { source: SpriteSource::Frame { first, count: sprites.len() as u32 }, style });
+    }
+
+    fn push_sprite_style(&mut self, style: &SpriteStyle) -> bool {
+        let Some(range) = self.glyph_atlas.range(style.set) else { return false };
+        self.sprite_styles.push(SpriteStyleRaw::new(style, range));
+        true
     }
 
     /// Queue a mesh with a model transform.
@@ -678,6 +769,7 @@ impl Gpu3D {
     }
 
     fn upload_frame(&mut self) {
+        self.upload_sprites_frame();
         let (near, far) = self.camera.depth_range();
         let lights: Vec<LightRaw> = self
             .lights
@@ -717,7 +809,7 @@ impl Gpu3D {
             view_proj: self.camera.view_proj(self.aspect()).to_cols_array_2d(),
             eye: [eye.x, eye.y, eye.z, 1.0],
             ambient: [self.ambient.x, self.ambient.y, self.ambient.z, lights.len() as f32],
-            params: [near, far, 0.0, 0.0],
+            params: [near, far, self.aspect(), 0.0],
             forward: self.camera.forward().extend(0.0).to_array(),
             light_vp: light_vp.to_cols_array_2d(),
             shadow,
@@ -725,6 +817,11 @@ impl Gpu3D {
             fog,
             fog2,
             glyph: [if self.glyph_pass { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            wind: {
+                let d = self.wind.dir.normalize_or(ae_raster::glam::Vec2::X);
+                [d.x, d.y, self.wind.strength, self.wind.gust_scale]
+            },
+            wind2: [self.wind.speed, self.time, self.wind.flutter, 0.0],
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         if !lights.is_empty() {
@@ -759,6 +856,54 @@ impl Gpu3D {
         if rebind {
             self.bind =
                 Self::make_bind(&self.device, &self.bind_layout, &self.globals, &self.lights_buf, &self.materials_buf);
+        }
+    }
+
+    fn upload_sprites_frame(&mut self) {
+        if self.sprite_styles.len() > self.sprite_style_cap {
+            self.sprite_style_cap = self.sprite_styles.len().next_power_of_two();
+            self.sprite_style_buf = sprite_style_buffer(&self.device, self.sprite_style_cap, self.sprite_style_align);
+            self.sprite_bind = sprite_bind(&self.device, &self.sprite_layout, &self.sprite_style_buf);
+        }
+        if !self.sprite_styles.is_empty() {
+            let align = self.sprite_style_align as usize;
+            let mut bytes = vec![0u8; self.sprite_styles.len() * align];
+            for (i, st) in self.sprite_styles.iter().enumerate() {
+                let b = bytemuck::bytes_of(st);
+                bytes[i * align..i * align + b.len()].copy_from_slice(b);
+            }
+            self.queue.write_buffer(&self.sprite_style_buf, 0, &bytes);
+        }
+        if self.sprite_frame.len() > self.sprite_frame_cap {
+            self.sprite_frame_cap = self.sprite_frame.len().next_power_of_two();
+            self.sprite_frame_buf = sprite_instance_buffer(&self.device, self.sprite_frame_cap);
+        }
+        if !self.sprite_frame.is_empty() {
+            self.queue.write_buffer(&self.sprite_frame_buf, 0, bytemuck::cast_slice(&self.sprite_frame));
+        }
+    }
+
+    fn draw_sprites_pass(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.sprite_draws.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipe_sprite);
+        pass.set_bind_group(0, &self.bind, &[]);
+        pass.set_bind_group(2, &self.shadow_target.2, &[]);
+        pass.set_bind_group(3, &self.glyph_atlas.bind, &[]);
+        for d in &self.sprite_draws {
+            let offset = (d.style as u64 * self.sprite_style_align) as u32;
+            pass.set_bind_group(1, &self.sprite_bind, &[offset]);
+            let (buf, start, count) = match d.source {
+                SpriteSource::Batch(b) => {
+                    let (buf, n) = &self.sprite_batches[b.0 as usize];
+                    (buf, 0, *n)
+                }
+                SpriteSource::Frame { first, count } => (&self.sprite_frame_buf, first, count),
+            };
+            let from = start as u64 * SPRITE_STRIDE;
+            pass.set_vertex_buffer(0, buf.slice(from..from + count as u64 * SPRITE_STRIDE));
+            pass.draw(0..6, 0..count);
         }
     }
 
@@ -847,6 +992,7 @@ impl Gpu3D {
         pass.set_bind_group(2, &self.shadow_target.2, &[]);
         pass.set_bind_group(3, &self.glyph_atlas.bind, &[]);
         self.draw_all(&mut pass, true);
+        self.draw_sprites_pass(&mut pass);
     }
 
     /// Render the queued scene and read the G-buffer back as a [`Raster`]
@@ -904,7 +1050,13 @@ impl Gpu3D {
     /// each stroke of the 48 px master glyphs (0 = the font as is, 1 is
     /// the default, 2–3 bold and full).
     pub fn add_glyph_set_weighted(&mut self, chars: &str, weight: f32) -> Result<GlyphSetId, String> {
-        self.glyph_atlas.add_set(&self.queue, chars, weight)
+        self.glyph_atlas.add_set(&self.queue, chars, weight, true)
+    }
+
+    /// A glyph set kept in the given order (not sorted by ink), for glyph
+    /// sprites that pick glyphs by index or by lean (`\|/`).
+    pub fn add_glyph_set_ordered(&mut self, chars: &str, weight: f32) -> Result<GlyphSetId, String> {
+        self.glyph_atlas.add_set(&self.queue, chars, weight, false)
     }
 
     /// Mean ink (0..1) of each glyph in a set, sparsest first.
@@ -1079,4 +1231,101 @@ fn make_shadow_target(
         ],
     });
     (size, view, bind)
+}
+
+fn sprite_pipeline(
+    device: &wgpu::Device,
+    globals: &wgpu::BindGroupLayout,
+    shadow: &wgpu::BindGroupLayout,
+    glyphs: &wgpu::BindGroupLayout,
+) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
+    let src = format!("{}\n{}", include_str!("scene.wgsl"), include_str!("sprites.wgsl"));
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("ae sprites"),
+        source: wgpu::ShaderSource::Wgsl(src.into()),
+    });
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("ae sprite style"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<SpriteStyleRaw>() as u64),
+            },
+            count: None,
+        }],
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("ae sprites"),
+        bind_group_layouts: &[Some(globals), Some(&layout), Some(shadow), Some(glyphs)],
+        immediate_size: 0,
+    });
+    let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32, 4 => Uint32];
+    let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("ae sprites"),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_sprite"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: SPRITE_STRIDE,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &attrs,
+            })],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_sprite"),
+            compilation_options: Default::default(),
+            targets: &[Some(gbuffer::COLOR_FORMAT.into()), Some(gbuffer::NORMAL_FORMAT.into())],
+        }),
+        primitive: wgpu::PrimitiveState::default(), // no culling: quads are seen from both sides
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: gbuffer::DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    (pipe, layout)
+}
+
+fn sprite_style_buffer(device: &wgpu::Device, slots: usize, align: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ae sprite styles"),
+        size: slots.max(1) as u64 * align,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn sprite_bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, buf: &wgpu::Buffer) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("ae sprite style"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 2,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: buf,
+                offset: 0,
+                size: wgpu::BufferSize::new(std::mem::size_of::<SpriteStyleRaw>() as u64),
+            }),
+        }],
+    })
+}
+
+fn sprite_instance_buffer(device: &wgpu::Device, count: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ae sprites"),
+        size: count.max(1) as u64 * SPRITE_STRIDE,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }

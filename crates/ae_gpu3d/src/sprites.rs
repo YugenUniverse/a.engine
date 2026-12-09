@@ -1,0 +1,252 @@
+//! Glyph sprites: single glyphs standing in the world as instanced quads,
+//! for grass blades, flowers, fireflies, embers, sparks, floating marks.
+//!
+//! Static sets (a grass field) are uploaded once with
+//! [`crate::Gpu3D::upload_sprites`]; moving ones (particles) are passed
+//! each frame to [`crate::Gpu3D::draw_sprites`]. Either way a
+//! [`SpriteStyle`] says which glyph set, how they face, how the wind
+//! moves them and how they are lit.
+
+use ae_raster::GlyphSetId;
+use ae_raster::glam::{Vec2, Vec3};
+use bytemuck::{Pod, Zeroable};
+
+/// One glyph in the world.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphSprite {
+    /// Base point (the bottom center of the glyph).
+    pub pos: Vec3,
+    /// Height in world units; the width follows the set's glyph shape.
+    pub size: f32,
+    /// Color (lit like a surface unless the style is unlit).
+    pub color: Vec3,
+    /// Per-sprite randomness in 0..1 (desyncs the wind flutter).
+    pub phase: f32,
+    /// Which glyph of the set (wraps), or which variant row when the
+    /// style picks glyphs by lean.
+    pub glyph: u32,
+}
+
+impl GlyphSprite {
+    pub fn new(pos: Vec3, size: f32, color: Vec3) -> Self {
+        Self { pos, size, color, phase: 0.0, glyph: 0 }
+    }
+}
+
+/// How sprites turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Facing {
+    /// Stand up (world +Y) and turn around it to face the camera: grass,
+    /// flowers, signs. Lit as if facing up.
+    #[default]
+    Upright,
+    /// Face the camera fully: particles, fireflies, sparks.
+    Camera,
+}
+
+/// How a batch of sprites looks and moves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpriteStyle {
+    pub set: GlyphSetId,
+    pub facing: Facing,
+    /// Pick the glyph by how the sprite leans on screen. The set (added
+    /// with `add_glyph_set_ordered`) is read as rows of `lean_steps`
+    /// glyphs from leaning left to leaning right, e.g. `\|/` or `\|/(!)`
+    /// (two variant rows; `GlyphSprite::glyph` picks the row). 0 or 1 = off.
+    pub lean_steps: u32,
+    /// How much on-screen slant moves the pick one glyph over (higher =
+    /// a gentle breeze already turns `|` into `/`).
+    pub lean_sensitivity: f32,
+    /// Brightness at the root relative to the tip (1 = flat): darker
+    /// roots make each stroke read as a blade.
+    pub gradient: f32,
+    /// How strongly the wind bends the top (0 = rigid).
+    pub wind: f32,
+    /// Thin sprites out with distance from the camera: all drawn nearer
+    /// than `fade.0`, none beyond `fade.1`, a stable random share between
+    /// (no flicker as the camera moves). Distant blades cost the most and
+    /// show the least; let the ground carry the far field. `None` = all.
+    pub fade: Option<(f32, f32)>,
+    /// Coverage below which glyph pixels are cut out (0.5 is crisp).
+    pub cutoff: f32,
+    /// Multiplies every sprite's color.
+    pub tint: Vec3,
+    /// Light added regardless of lights (glowing sprites).
+    pub emissive: Vec3,
+    /// Ignore lights: color + emissive as is (fireflies, embers).
+    pub unlit: bool,
+    /// Style id written for the screen-grid ASCII pass (like a material's).
+    pub style_id: f32,
+}
+
+impl SpriteStyle {
+    pub fn new(set: GlyphSetId) -> Self {
+        Self {
+            set,
+            facing: Facing::Upright,
+            lean_steps: 0,
+            lean_sensitivity: 3.0,
+            gradient: 1.0,
+            wind: 0.0,
+            fade: None,
+            cutoff: 0.5,
+            tint: Vec3::ONE,
+            emissive: Vec3::ZERO,
+            unlit: false,
+            style_id: 0.0,
+        }
+    }
+
+    /// Grass: upright, bent by the wind, glyph picked by lean, dark roots.
+    pub fn grass(set: GlyphSetId, lean_steps: u32) -> Self {
+        Self { lean_steps, wind: 1.0, gradient: 0.35, ..Self::new(set) }
+    }
+
+    /// Glowing particles facing the camera.
+    pub fn glow(set: GlyphSetId) -> Self {
+        Self { facing: Facing::Camera, unlit: true, ..Self::new(set) }
+    }
+}
+
+/// The wind that bends sprites (see [`crate::Gpu3D::wind`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Wind {
+    /// Direction over the ground (world x, z); normalized when used.
+    pub dir: Vec2,
+    /// Lean per unit of height at full gust (0.5 ≈ 27°).
+    pub strength: f32,
+    /// Gust size: higher = smaller patches of moving grass.
+    pub gust_scale: f32,
+    /// How fast gusts travel (world units per second).
+    pub speed: f32,
+    /// Per-blade wobble on top of the gusts.
+    pub flutter: f32,
+}
+
+impl Default for Wind {
+    fn default() -> Self {
+        Self { dir: Vec2::new(1.0, 0.3), strength: 0.35, gust_scale: 0.35, speed: 1.5, flutter: 0.15 }
+    }
+}
+
+impl Wind {
+    pub const CALM: Wind = Wind { dir: Vec2::X, strength: 0.0, gust_scale: 0.35, speed: 0.0, flutter: 0.0 };
+
+    /// The horizontal push at `p` at time `t`, per unit of height, for
+    /// sprites with `phase` (same formula as the GPU): use it to move
+    /// other things (leaves, particles, cloth) with the same wind.
+    pub fn at(&self, p: Vec3, t: f32, phase: f32) -> Vec3 {
+        let dir = self.dir.normalize_or(Vec2::X);
+        let gust = value_noise(Vec2::new(p.x, p.z) * self.gust_scale - dir * t * self.speed);
+        let flutter = (t * 2.7 + phase * std::f32::consts::TAU).sin() * self.flutter;
+        let push = self.strength * (0.25 + 0.75 * gust + flutter);
+        Vec3::new(dir.x, 0.0, dir.y) * push
+    }
+}
+
+fn fract(x: f32) -> f32 {
+    x - x.floor()
+}
+
+/// Same as `hash2` in the scene shader.
+fn hash2(p: Vec2) -> f32 {
+    let q = Vec2::new(fract(p.x * 0.1031), fract(p.y * 0.1030));
+    let d = q.dot(Vec2::new(q.y, q.x) + 33.33);
+    let r = q + d;
+    fract((r.x + r.y) * r.x)
+}
+
+fn value_noise(p: Vec2) -> f32 {
+    let i = p.floor();
+    let f = p - i;
+    let u = f * f * (Vec2::splat(3.0) - 2.0 * f);
+    let a = hash2(i);
+    let b = hash2(i + Vec2::X);
+    let c = hash2(i + Vec2::Y);
+    let d = hash2(i + Vec2::ONE);
+    let lerp = |x: f32, y: f32, t: f32| x + (y - x) * t;
+    lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y)
+}
+
+/// A static set of sprites living on the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SpriteBatch(pub(crate) u32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct SpriteRaw {
+    pos: [f32; 3],
+    size: f32,
+    color: [f32; 3],
+    phase: f32,
+    glyph: u32,
+}
+
+impl From<&GlyphSprite> for SpriteRaw {
+    fn from(s: &GlyphSprite) -> Self {
+        Self { pos: s.pos.to_array(), size: s.size, color: s.color.to_array(), phase: s.phase, glyph: s.glyph }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct SpriteStyleRaw {
+    a: [f32; 4],
+    b: [f32; 4],
+    c: [f32; 4],
+    d: [f32; 4],
+    e: [f32; 4],
+}
+
+impl SpriteStyleRaw {
+    /// `range`: the set's (first layer, count, glyph aspect).
+    pub fn new(s: &SpriteStyle, range: (u32, u32, f32)) -> Self {
+        let facing = match s.facing {
+            Facing::Upright => 0.0,
+            Facing::Camera => 1.0,
+        };
+        Self {
+            a: [range.0 as f32, range.1 as f32, range.2, s.lean_steps as f32],
+            b: [facing, s.wind, s.cutoff, if s.unlit { 1.0 } else { 0.0 }],
+            c: [s.emissive.x, s.emissive.y, s.emissive.z, s.style_id],
+            d: [s.tint.x, s.tint.y, s.tint.z, s.lean_sensitivity],
+            e: match s.fade {
+                Some((near, far)) => [s.gradient, near, far.max(near + 1e-3), 1.0],
+                None => [s.gradient, 0.0, 0.0, 0.0],
+            },
+        }
+    }
+}
+
+pub(crate) const SPRITE_STRIDE: u64 = std::mem::size_of::<SpriteRaw>() as u64;
+
+/// Where a sprite draw reads its instances.
+#[derive(Clone, Copy)]
+pub(crate) enum SpriteSource {
+    Batch(SpriteBatch),
+    /// A range of this frame's immediate sprites.
+    Frame { first: u32, count: u32 },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SpriteDraw {
+    pub source: SpriteSource,
+    /// Index into this frame's styles.
+    pub style: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wind_pushes_along_its_direction_and_varies() {
+        let w = Wind { dir: Vec2::new(0.0, 2.0), ..Wind::default() };
+        let a = w.at(Vec3::new(0.3, 0.0, 0.7), 1.0, 0.2);
+        assert!(a.x.abs() < 1e-6 && a.y == 0.0 && a.z > 0.0, "{a}");
+        let pushes: Vec<f32> = (0..40).map(|i| w.at(Vec3::new(i as f32 * 0.7, 0.0, 0.0), 0.0, 0.0).z).collect();
+        let (lo, hi) = pushes.iter().fold((f32::MAX, f32::MIN), |(l, h), &p| (l.min(p), h.max(p)));
+        assert!(hi - lo > 0.1, "gusts should vary over the field ({lo}..{hi})");
+        assert_eq!(Wind::CALM.at(Vec3::ONE, 3.0, 0.5), Vec3::ZERO);
+    }
+}

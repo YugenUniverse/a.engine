@@ -5,7 +5,7 @@ struct Globals {
     view_proj: mat4x4<f32>,
     eye: vec4<f32>,
     ambient: vec4<f32>,   // rgb, w = light count
-    params: vec4<f32>,
+    params: vec4<f32>,    // x = near, y = far, z = view width / height
     forward: vec4<f32>,   // camera forward (for view depth)
     light_vp: mat4x4<f32>,
     shadow: vec4<f32>,    // x = on, y = depth bias, z = normal offset (world), w = strength
@@ -13,6 +13,8 @@ struct Globals {
     fog: vec4<f32>,       // rgb, w = density
     fog2: vec4<f32>,      // x = start, y = on
     glyph: vec4<f32>,     // x = surface glyphs on (pixel output)
+    wind: vec4<f32>,      // xy = direction (world xz), z = strength, w = gust scale
+    wind2: vec4<f32>,     // x = gust speed, y = time, z = flutter
 };
 
 struct LightG {
@@ -139,8 +141,10 @@ struct FsOut {
     @location(1) normal: vec4<f32>,
 };
 
-// Lit color of a surface point: same as the CPU renderer.
-fn shade(world: vec3<f32>, n: vec3<f32>, base: vec3<f32>, m: Mat) -> vec3<f32> {
+// Lit color of a surface point: same as the CPU renderer when `wrap` is 0.
+// `wrap` > 0 lets light reach around the surface (thin, translucent things
+// like grass: 1 = half of a light from the side still counts).
+fn shade(world: vec3<f32>, n: vec3<f32>, base: vec3<f32>, m: Mat, wrap: f32) -> vec3<f32> {
     if (m.extra.x > 0.5) {
         return base + m.emissive.rgb;
     }
@@ -168,7 +172,7 @@ fn shade(world: vec3<f32>, n: vec3<f32>, base: vec3<f32>, m: Mat) -> vec3<f32> {
             to_light = d / max(dist, 1e-6);
             lc = lc * f * f;
         }
-        let ndl = dot(n, to_light);
+        let ndl = (dot(n, to_light) + wrap) / (1.0 + wrap);
         if (ndl <= 0.0) {
             continue;
         }
@@ -254,7 +258,7 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
         let uc = i.uv + ux * s.x + uy * s.y;
         let nc = normalize(n + nx * s.x + ny * s.y);
         let base = i.color * textureSampleGrad(tex, samp, uc, ux, uy).rgb;
-        let lit = shade(wc, nc, base, m);
+        let lit = shade(wc, nc, base, m, 0.0);
         // Brightness picks the glyph (sparse to dense), jitter varies it.
         let count = max(m.glyph2.y, 1.0);
         let b = clamp(dot(lit, vec3<f32>(0.299, 0.587, 0.114)) * m.glyph.w, 0.0, 1.0);
@@ -266,11 +270,11 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
         // steps at cell borders.
         var paper = vec3<f32>(0.0);
         if (any(m.paper.rgb > vec3<f32>(0.0))) {
-            paper = shade(i.world, n, i.color * t.rgb, m) * m.paper.rgb;
+            paper = shade(i.world, n, i.color * t.rgb, m, 0.0) * m.paper.rgb;
         }
         color = mix(paper, lit * m.ink.rgb, cov);
     } else {
-        color = shade(i.world, n, i.color * t.rgb, m);
+        color = shade(i.world, n, i.color * t.rgb, m, 0.0);
     }
     if (g.fog2.y > 0.5) {
         let d = length(i.world - g.eye.xyz);

@@ -1,0 +1,123 @@
+//! Glyph sprites: placement, depth, wind lean, batch vs per-frame.
+
+use ae_core::Rect;
+use ae_gpu3d::{GlyphSprite, Gpu3D, GpuContext, SpriteStyle, Wind};
+use ae_raster::glam::{Mat4, Vec2, Vec3};
+use ae_raster::{Camera3D, Material, Mesh, Projection};
+use ae_render::gpu::{Image, headless_context, read_texture};
+
+const SIZE: (u32, u32) = (200, 200);
+
+fn setup() -> Option<(GpuContext, Gpu3D)> {
+    let ctx = match headless_context() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipping sprite test: {e}");
+            return None;
+        }
+    };
+    let mut g = Gpu3D::with_context(&ctx).ok()?;
+    let mut cam = Camera3D::looking_at(Vec3::new(0.0, 0.5, 5.0), Vec3::new(0.0, 0.5, 0.0), 60.0);
+    cam.projection = Projection::Orthographic { height: 2.0 };
+    g.camera = cam;
+    g.lights.clear();
+    g.ambient = Vec3::ONE;
+    g.wind = Wind::CALM;
+    g.fit_pixels(Rect::new(0, 0, 50, 50), SIZE);
+    Some((ctx, g))
+}
+
+fn read(ctx: &GpuContext, g: &Gpu3D) -> Image {
+    read_texture(&ctx.device, &ctx.queue, g.layer_texture().unwrap()).unwrap()
+}
+
+fn lit(img: &Image) -> usize {
+    img.rgba.chunks(4).filter(|p| p[0] > 100).count()
+}
+
+#[test]
+fn sprites_stand_in_the_world_with_depth() {
+    let Some((ctx, mut g)) = setup() else { return };
+    let set = g.add_glyph_set_ordered("#", 0.0).unwrap();
+    let wall = g.upload(&Mesh::plane(4.0, 1));
+    let blade = GlyphSprite::new(Vec3::ZERO, 1.0, Vec3::ONE);
+    let style = SpriteStyle { unlit: true, ..SpriteStyle::new(set) };
+
+    g.begin(Vec3::ZERO);
+    g.draw_sprites(&[blade], &style);
+    g.render_layer();
+    let alone = read(&ctx, &g);
+    let n = lit(&alone);
+    // 1 world unit tall of 2 visible: about half the height, centered.
+    assert!(n > 500, "the sprite should cover pixels ({n})");
+    let rows: Vec<u32> = (0..SIZE.1).filter(|&y| (0..SIZE.0).any(|x| alone.pixel(x, y).r > 100)).collect();
+    let (top, bottom) = (rows[0], *rows.last().unwrap());
+    // Height 0..1 of a view spanning -0.5..1.5: rows 50..150 (the glyph's
+    // box is cropped to its ink, so a few rows inside).
+    assert!((48..=60).contains(&top) && (140..=152).contains(&bottom), "rows {top}..{bottom}");
+    assert_eq!(g.stats.sprites, 1);
+
+    // A dark wall in front (z = 1, facing the camera) hides it.
+    g.begin(Vec3::ZERO);
+    let front = Mat4::from_translation(Vec3::new(0.0, 0.5, 1.0)) * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    g.draw(wall, front, &Material { unlit: true, ..Material::color(Vec3::splat(0.1)) });
+    g.draw_sprites(&[blade], &style);
+    g.render_layer();
+    assert_eq!(lit(&read(&ctx, &g)), 0, "the wall should hide the sprite");
+}
+
+#[test]
+fn wind_lean_picks_the_matching_stroke() {
+    let Some((ctx, mut g)) = setup() else { return };
+    let set = g.add_glyph_set_ordered("\\|/", 1.0).unwrap();
+    // Strong steady wind to +x (to the right on screen). With no gusts the
+    // push is the base 25% of the strength: the CPU formula says so too.
+    g.wind = Wind { dir: Vec2::X, strength: 3.0, gust_scale: 0.0, speed: 0.0, flutter: 0.0 };
+    assert!((g.wind.at(Vec3::ZERO, 0.0, 0.0).x - 0.75).abs() < 1e-6);
+    let blade = GlyphSprite::new(Vec3::ZERO, 1.0, Vec3::ONE);
+    let shot = |g: &mut Gpu3D, style: &SpriteStyle, glyph: u32| {
+        g.begin(Vec3::ZERO);
+        g.draw_sprites(&[GlyphSprite { glyph, ..blade }], style);
+        g.render_layer();
+        read(&ctx, g)
+    };
+    let base = SpriteStyle { unlit: true, wind: 1.0, ..SpriteStyle::new(set) };
+    let by_lean = shot(&mut g, &SpriteStyle { lean_steps: 3, ..base }, 0);
+    let forced = shot(&mut g, &base, 2); // '/', same bent quad
+    assert!(lit(&by_lean) > 200);
+    assert_eq!(by_lean.rgba, forced.rgba, "leaning right should pick '/'");
+
+    // Calm: upright, '|'.
+    g.wind = Wind::CALM;
+    let calm = shot(&mut g, &SpriteStyle { lean_steps: 3, ..base }, 0);
+    let bar = shot(&mut g, &base, 1);
+    assert_eq!(calm.rgba, bar.rgba, "no wind should pick '|'");
+}
+
+#[test]
+fn batches_draw_like_frame_sprites() {
+    let Some((ctx, mut g)) = setup() else { return };
+    let set = g.add_glyph_set_ordered("/(|)\\", 1.0).unwrap();
+    g.wind = Wind::default();
+    g.time = 1.3;
+    let field: Vec<GlyphSprite> = (0..60)
+        .map(|i| GlyphSprite {
+            pos: Vec3::new((i % 10) as f32 * 0.3 - 1.4, 0.0, (i / 10) as f32 * -0.3),
+            size: 0.4,
+            color: Vec3::new(0.2, 0.8, 0.3),
+            phase: (i as f32 * 0.37).fract(),
+            glyph: i,
+        })
+        .collect();
+    let style = SpriteStyle { wind: 1.0, ..SpriteStyle::new(set) };
+    g.begin(Vec3::ZERO);
+    g.draw_sprites(&field, &style);
+    g.render_layer();
+    let frame = read(&ctx, &g);
+    let batch = g.upload_sprites(&field);
+    g.begin(Vec3::ZERO);
+    g.draw_sprite_batch(batch, &style);
+    g.render_layer();
+    assert_eq!(read(&ctx, &g).rgba, frame.rgba);
+    assert_eq!(g.stats.sprites, 60);
+}

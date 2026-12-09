@@ -27,3 +27,9 @@ fn layer_shader_is_valid() {
 fn bloom_shader_is_valid() {
     check("bloom.wgsl", include_str!("../src/bloom.wgsl"));
 }
+
+#[test]
+fn sprite_shader_is_valid() {
+    let src = format!("{}\n{}", include_str!("../src/scene.wgsl"), include_str!("../src/sprites.wgsl"));
+    check("scene.wgsl + sprites.wgsl", &src);
+}
