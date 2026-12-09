@@ -8,19 +8,20 @@
 //! e / E: exposure · o: orthographic · space: pause · F2: CRT · q: quit.
 //! g: CPU / GPU · p: ASCII / pixels (the 3D picture straight to the window,
 //! drawn on the window's own GPU device under the grid) · t s f l: textures,
-//! shadows, fog, glow.
+//! shadows, fog, glow · u: surface glyphs in pixels mode (glyphs painted on
+//! the surfaces, anchored to them at any zoom).
 //!
 //! A 2D panel shares the screen with the 3D view: each draws into its own
 //! rectangle of the same grid.
 
 use std::sync::Arc;
 
-use aengine::gpu3d::{Gpu3D, MeshId};
+use aengine::gpu3d::{Bloom, Gpu3D, MeshId};
 use aengine::prelude::*;
 use aengine::raster::glam::{Mat4, Vec2, Vec3, Vec4};
 use aengine::raster::{
-    Background, Camera3D, ColorStyle, Fog, Glow, GlyphSet, Light, Material, Mesh, Mode, Orbit, Projection, Renderer3D,
-    Shadow, Style, Texture, TextureId, ascii,
+    Background, Camera3D, ColorStyle, Fog, Glow, GlyphMapping, GlyphSet, GlyphSetId, Light, Material, Mesh, Mode, Orbit, Projection,
+    Renderer3D, Shadow, Style, SurfaceGlyphs, Texture, TextureId, ascii,
 };
 
 struct Object {
@@ -36,6 +37,9 @@ struct Object {
 struct Gpu {
     r: Gpu3D,
     meshes: Vec<MeshId>,
+    /// Surface glyph sets: a brightness ramp, and dense "inscribed" text.
+    ramp: GlyphSetId,
+    text: GlyphSetId,
 }
 
 struct Shader {
@@ -49,6 +53,8 @@ struct Shader {
     use_gpu: bool,
     /// Show the 3D picture as pixels under the grid instead of glyphs.
     pixels: bool,
+    /// In pixels mode, paint glyphs on the surfaces.
+    surface: bool,
     textured: bool,
     shadows: bool,
     fog: bool,
@@ -185,6 +191,7 @@ impl Shader {
             shared: false,
             use_gpu: false,
             pixels: false,
+            surface: true,
             textured: true,
             shadows: true,
             fog: false,
@@ -236,7 +243,12 @@ impl Shader {
             .chain([&self.orb])
             .map(|m| r.upload(m))
             .collect();
-        self.gpu = Some(Gpu { r, meshes });
+        let (Ok(ramp), Ok(text)) =
+            (r.add_glyph_set_weighted(" .:-=+*#%@", 1.5), r.add_glyph_set_weighted(" .,:;-=+*%#&$@WMQB8bdpqNDO0", 1.5))
+        else {
+            return;
+        };
+        self.gpu = Some(Gpu { r, meshes, ramp, text });
         self.use_gpu = true;
     }
 
@@ -308,6 +320,9 @@ impl Game for Shader {
         }
         if ctx.pressed(Key::Char('p')) && self.shared {
             self.pixels = !self.pixels;
+        }
+        if ctx.pressed(Key::Char('u')) {
+            self.surface = !self.surface;
         }
         if ctx.pressed(Key::Char('o')) {
             self.r3d.camera.projection = match self.r3d.camera.projection {
@@ -419,14 +434,26 @@ impl Game for Shader {
                 g.r.ambient = self.r3d.ambient;
                 g.r.shadow = self.r3d.shadow;
                 g.r.fog = self.r3d.fog;
+                g.r.bloom = self.glow.then(Bloom::default);
                 match ctx.layer_px().filter(|_| pixels) {
                     Some(px) => g.r.fit_pixels(view, px),
                     None => g.r.fit(view, self.style.mode.sub(), ctx.cell_aspect()),
                 }
                 g.r.begin(Vec3::ZERO);
+                // Surface glyphs: a ramp on the floor and round things,
+                // varied dense text on the crate.
+                let glyphs = |set, size, jitter, mapping| {
+                    self.surface.then_some(SurfaceGlyphs::new(set, size).jitter(jitter).mapping(mapping))
+                };
+                let floor_mat = Material { glyphs: glyphs(g.ramp, 0.14, 0.0, GlyphMapping::Box), ..floor_mat };
                 g.r.draw(g.meshes[0], Mat4::IDENTITY, &floor_mat);
-                for ((model, mat), id) in mats.iter().zip(&g.meshes[1..]) {
-                    g.r.draw(*id, *model, mat);
+                for (((model, mat), id), o) in mats.iter().zip(&g.meshes[1..]).zip(&self.objects) {
+                    // Flat faces: Box. Curved meshes: rows follow the surface.
+                    let g_mat = match o.name.as_str() {
+                        "cube" => glyphs(g.text, 0.09, 4.0, GlyphMapping::Box),
+                        _ => glyphs(g.ramp, 0.08, 0.0, GlyphMapping::Surface),
+                    };
+                    g.r.draw(*id, *model, &Material { glyphs: g_mat, ..*mat });
                 }
                 g.r.draw(*g.meshes.last().unwrap(), orb_model, &orb_mat);
                 if pixels {
@@ -497,6 +524,14 @@ impl Game for Shader {
                     "ascii"
                 } else {
                     "ascii only"
+                }
+            ),
+            format!(
+                "[#fff]u[/] glyphs  [#8cf]{}[/]",
+                match (self.surface, pixels) {
+                    (false, _) => "off",
+                    (true, true) => "on",
+                    (true, false) => "on (p)",
                 }
             ),
             format!("[#fff]t[/] texture [#8cf]{}[/]", if self.textured { "on" } else { "off" }),

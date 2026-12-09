@@ -12,6 +12,7 @@ struct Globals {
     shadow2: vec4<f32>,   // x = shadowed light index, y = map size
     fog: vec4<f32>,       // rgb, w = density
     fog2: vec4<f32>,      // x = start, y = on
+    glyph: vec4<f32>,     // x = surface glyphs on (pixel output)
 };
 
 struct LightG {
@@ -24,6 +25,11 @@ struct Mat {
     emissive: vec4<f32>,  // rgb, w = shininess
     extra: vec4<f32>,     // x = unlit, y = style id
     uv: vec4<f32>,        // xy = uv scale, z = alpha cutoff
+    glyph: vec4<f32>,     // surface glyphs: xy = cell size (world, box), z = jitter, w = gain
+    glyph2: vec4<f32>,    // x = first layer, y = count, z = mapping (0 off, 1 box, 2 along UVs)
+    glyph_uv: vec4<f32>,  // xy = glyph cells per UV unit
+    ink: vec4<f32>,       // rgb glyph color multiplier
+    paper: vec4<f32>,     // rgb background multiplier
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -34,6 +40,9 @@ struct Mat {
 @group(2) @binding(0) var shadow_tex: texture_depth_2d;
 // Nearest + compare: one texel per tap, 1 when ref <= stored (GL can't textureLoad depth).
 @group(2) @binding(1) var shadow_cmp: sampler_comparison;
+// Surface glyph bitmaps: one layer per glyph, mipmapped.
+@group(3) @binding(0) var glyph_tex: texture_2d_array<f32>;
+@group(3) @binding(1) var glyph_samp: sampler;
 
 // Same as ae_raster::ShadowMap::visibility: 3×3 percentage-closer filter.
 fn shadow_visibility(world: vec3<f32>, n: vec3<f32>) -> f32 {
@@ -102,6 +111,10 @@ struct VsOut {
     @location(2) color: vec3<f32>,
     @location(3) uv: vec2<f32>,
     @location(4) @interpolate(flat) mat: u32,
+    // Object-space position (times the object's scale) and normal, for
+    // surface glyphs anchored to the object.
+    @location(5) local: vec3<f32>,
+    @location(6) lnormal: vec3<f32>,
 };
 
 @vertex
@@ -116,6 +129,8 @@ fn vs(v: VsIn) -> VsOut {
     o.color = v.color * mats[v.mat].color.rgb;
     o.uv = v.uv * mats[v.mat].uv.xy;
     o.mat = v.mat;
+    o.local = v.pos * vec3<f32>(length(v.m0.xyz), length(v.m1.xyz), length(v.m2.xyz));
+    o.lnormal = v.normal;
     return o;
 }
 
@@ -124,57 +139,138 @@ struct FsOut {
     @location(1) normal: vec4<f32>,
 };
 
+// Lit color of a surface point: same as the CPU renderer.
+fn shade(world: vec3<f32>, n: vec3<f32>, base: vec3<f32>, m: Mat) -> vec3<f32> {
+    if (m.extra.x > 0.5) {
+        return base + m.emissive.rgb;
+    }
+    var vis = 1.0;
+    if (g.shadow.x > 0.5) {
+        vis = shadow_visibility(world, n);
+    }
+    var diffuse = g.ambient.rgb;
+    var spec = vec3<f32>(0.0);
+    let view_dir = normalize(g.eye.xyz - world);
+    let count = u32(g.ambient.w);
+    for (var k = 0u; k < count; k = k + 1u) {
+        let l = lights[k];
+        var to_light: vec3<f32>;
+        var lc = l.b.rgb;
+        if (l.a.w < 0.5) {
+            to_light = -normalize(l.a.xyz);
+            if (k == u32(g.shadow2.x)) {
+                lc = lc * vis;
+            }
+        } else {
+            let d = l.a.xyz - world;
+            let dist = length(d);
+            let f = max(1.0 - dist / max(l.b.w, 1e-4), 0.0);
+            to_light = d / max(dist, 1e-6);
+            lc = lc * f * f;
+        }
+        let ndl = dot(n, to_light);
+        if (ndl <= 0.0) {
+            continue;
+        }
+        diffuse = diffuse + lc * ndl;
+        if (m.color.w > 0.0) {
+            let h = normalize(to_light + view_dir);
+            spec = spec + lc * m.color.w * pow(max(dot(n, h), 0.0), m.emissive.w);
+        }
+    }
+    return base * diffuse + spec + m.emissive.rgb;
+}
+
+fn hash2(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(0.1031, 0.1030));
+    let r = q + dot(q, q.yx + 33.33);
+    return fract((r.x + r.y) * r.x);
+}
+
+// Where a pixel sits in its surface's glyph grid (in glyph cells).
+fn glyph_coords(i: VsOut, ln: vec3<f32>, m: Mat) -> vec2<f32> {
+    if (m.glyph2.z > 1.5) {
+        return i.uv * m.glyph_uv.xy;
+    }
+    let cell = max(m.glyph.xy, vec2<f32>(1e-6));
+    // Box: project along the dominant object axis; walls stay upright,
+    // and each face reads left to right seen from outside.
+    let a = abs(ln);
+    let p = i.local;
+    var q: vec2<f32>;
+    if (a.x >= a.y && a.x >= a.z) {
+        q = vec2<f32>(-p.z * sign(ln.x), -p.y);
+    } else if (a.z >= a.y) {
+        q = vec2<f32>(p.x * sign(ln.z), -p.y);
+    } else {
+        q = vec2<f32>(p.x, p.z * sign(ln.y));
+    }
+    return q / cell;
+}
+
 @fragment
 fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     let m = mats[i.mat];
     let t = textureSample(tex, samp, i.uv);
+    var n = normalize(i.normal);
+    var ln = i.lnormal;
+    if (!front) {
+        n = -n;
+        ln = -ln;
+    }
+    // Derivatives first, while every pixel of the quad still runs.
+    let gp = glyph_coords(i, ln, m);
+    let gx = dpdx(gp);
+    let gy = dpdy(gp);
+    let wx = dpdx(i.world);
+    let wy = dpdy(i.world);
+    let ux = dpdx(i.uv);
+    let uy = dpdy(i.uv);
+    let nx = dpdx(n);
+    let ny = dpdy(n);
     if (t.a < m.uv.z) {
         discard;
     }
-    let base = i.color * t.rgb;
-    var n = normalize(i.normal);
-    if (!front) {
-        n = -n;
-    }
     var color: vec3<f32>;
-    if (m.extra.x > 0.5) {
-        color = base + m.emissive.rgb;
+    if (g.glyph.x > 0.5 && m.glyph2.z > 0.5) {
+        // Light the glyph cell at its center: step from this pixel to the
+        // center in screen space (inverting the glyph-space derivatives),
+        // then move the world position and UV by the same step.
+        let cell = floor(gp);
+        let d = cell + 0.5 - gp;
+        let det = gx.x * gy.y - gy.x * gx.y;
+        var s = vec2<f32>(0.0);
+        if (abs(det) > 1e-12) {
+            s = vec2<f32>(d.x * gy.y - gy.x * d.y, gx.x * d.y - d.x * gx.y) / det;
+        }
+        let sl = length(s);
+        if (sl > 256.0) {
+            s = s * (256.0 / sl);
+        }
+        // Everything the light depends on moves to the center, the normal
+        // too: on curved surfaces every pixel of a cell then sees the same
+        // light and picks the same glyph (no glyph split down the middle).
+        let wc = i.world + wx * s.x + wy * s.y;
+        let uc = i.uv + ux * s.x + uy * s.y;
+        let nc = normalize(n + nx * s.x + ny * s.y);
+        let base = i.color * textureSampleGrad(tex, samp, uc, ux, uy).rgb;
+        let lit = shade(wc, nc, base, m);
+        // Brightness picks the glyph (sparse to dense), jitter varies it.
+        let count = max(m.glyph2.y, 1.0);
+        let b = clamp(dot(lit, vec3<f32>(0.299, 0.587, 0.114)) * m.glyph.w, 0.0, 1.0);
+        let pick = b * (count - 1.0) + (hash2(cell) - 0.5) * m.glyph.z;
+        let idx = i32(m.glyph2.x + clamp(round(pick), 0.0, count - 1.0));
+        let cov = textureSampleGrad(glyph_tex, glyph_samp, fract(gp), idx, gx, gy).r;
+        // Glyphs take the cell's light (one color per glyph); the paper
+        // between them is lit per pixel, so it shades smoothly with no
+        // steps at cell borders.
+        var paper = vec3<f32>(0.0);
+        if (any(m.paper.rgb > vec3<f32>(0.0))) {
+            paper = shade(i.world, n, i.color * t.rgb, m) * m.paper.rgb;
+        }
+        color = mix(paper, lit * m.ink.rgb, cov);
     } else {
-        var vis = 1.0;
-        if (g.shadow.x > 0.5) {
-            vis = shadow_visibility(i.world, n);
-        }
-        var diffuse = g.ambient.rgb;
-        var spec = vec3<f32>(0.0);
-        let view_dir = normalize(g.eye.xyz - i.world);
-        let count = u32(g.ambient.w);
-        for (var k = 0u; k < count; k = k + 1u) {
-            let l = lights[k];
-            var to_light: vec3<f32>;
-            var lc = l.b.rgb;
-            if (l.a.w < 0.5) {
-                to_light = -normalize(l.a.xyz);
-                if (k == u32(g.shadow2.x)) {
-                    lc = lc * vis;
-                }
-            } else {
-                let d = l.a.xyz - i.world;
-                let dist = length(d);
-                let f = max(1.0 - dist / max(l.b.w, 1e-4), 0.0);
-                to_light = d / max(dist, 1e-6);
-                lc = lc * f * f;
-            }
-            let ndl = dot(n, to_light);
-            if (ndl <= 0.0) {
-                continue;
-            }
-            diffuse = diffuse + lc * ndl;
-            if (m.color.w > 0.0) {
-                let h = normalize(to_light + view_dir);
-                spec = spec + lc * m.color.w * pow(max(dot(n, h), 0.0), m.emissive.w);
-            }
-        }
-        color = base * diffuse + spec + m.emissive.rgb;
+        color = shade(i.world, n, i.color * t.rgb, m);
     }
     if (g.fog2.y > 0.5) {
         let d = length(i.world - g.eye.xyz);

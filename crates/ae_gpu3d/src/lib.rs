@@ -14,15 +14,23 @@
 use ae_core::{Grid, Point, Rect};
 use ae_raster::ascii::Style;
 use ae_raster::glam::{Mat3, Mat4, Vec3};
-use ae_raster::{Camera3D, Fog, Light, Material, Mesh, Raster, Ray, Shadow, Texture, TextureId};
+use ae_raster::{
+    Camera3D, Fog, GlyphMapping, GlyphSetId, Light, Material, Mesh, Raster, Ray, Shadow, Texture, TextureId,
+};
 pub use ae_render::{GpuContext, Layer};
 use bytemuck::{Pod, Zeroable};
 
 mod ascii_pass;
 mod gbuffer;
+mod glyphs;
+mod layer_pass;
 
 use ascii_pass::AsciiPass;
 use gbuffer::Targets;
+use glyphs::GlyphAtlas;
+pub use glyphs::MAX_SURFACE_GLYPHS;
+pub use layer_pass::Bloom;
+use layer_pass::LayerPass;
 
 /// Most lights per frame.
 pub const MAX_LIGHTS: usize = 256;
@@ -70,6 +78,7 @@ struct Globals {
     shadow2: [f32; 4],
     fog: [f32; 4],
     fog2: [f32; 4],
+    glyph: [f32; 4],
 }
 
 #[repr(C)]
@@ -86,16 +95,57 @@ struct MaterialRaw {
     emissive: [f32; 4],
     extra: [f32; 4],
     uv: [f32; 4],
+    /// Surface glyphs: cell width and height (world, `Box`), jitter, gain.
+    glyph: [f32; 4],
+    /// First layer, count, mapping (0 off, 1 box, 2 along UVs).
+    glyph2: [f32; 4],
+    /// Glyph cells per (scaled) UV unit, for the UV mappings.
+    glyph_uv: [f32; 4],
+    ink: [f32; 4],
+    paper: [f32; 4],
+}
+
+/// Where a material's glyph set lives and how big UV units are.
+struct GlyphFit {
+    first: u32,
+    count: u32,
+    aspect: f32,
+    /// World length per raw UV unit of the mesh, times the object's scale.
+    uv_world: ae_raster::glam::Vec2,
 }
 
 impl MaterialRaw {
-    fn from(m: &Material) -> Self {
-        Self {
+    fn from(m: &Material, fit: Option<GlyphFit>) -> Self {
+        let mut raw = Self {
             color: [m.color.x, m.color.y, m.color.z, m.specular],
             emissive: [m.emissive.x, m.emissive.y, m.emissive.z, m.shininess],
             extra: [if m.unlit { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
             uv: [m.uv_scale.x, m.uv_scale.y, m.alpha_cutoff, 0.0],
-        }
+            glyph: [0.0; 4],
+            glyph2: [0.0; 4],
+            glyph_uv: [0.0; 4],
+            ink: [0.0; 4],
+            paper: [0.0; 4],
+        };
+        let (Some(sg), Some(f)) = (m.glyphs, fit) else { return raw };
+        let size = sg.size.max(1e-6);
+        let cell = (size * f.aspect, size);
+        let (mapping, ku, kv) = match sg.mapping {
+            GlyphMapping::Box => (1.0, 0.0, 0.0),
+            // Whole glyphs per raw UV unit, so wrapped UVs meet cleanly.
+            GlyphMapping::Surface => {
+                let nu = (f.uv_world.x / cell.0).round().max(1.0);
+                let nv = (f.uv_world.y / cell.1).round().max(1.0);
+                (2.0, nu / m.uv_scale.x.max(1e-6), nv / m.uv_scale.y.max(1e-6))
+            }
+            GlyphMapping::Uv => (2.0, 1.0 / cell.0, 1.0 / cell.1),
+        };
+        raw.glyph = [cell.0, cell.1, sg.jitter, sg.gain];
+        raw.glyph2 = [f.first as f32, f.count as f32, mapping, 0.0];
+        raw.glyph_uv = [ku, kv, 0.0, 0.0];
+        raw.ink = [sg.ink.x, sg.ink.y, sg.ink.z, 0.0];
+        raw.paper = [sg.paper.x, sg.paper.y, sg.paper.z, 0.0];
+        raw
     }
 }
 
@@ -103,6 +153,8 @@ struct GpuMesh {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_count: u32,
+    /// World length of one UV unit (u, v), for `GlyphMapping::Surface`.
+    uv_scale: ae_raster::glam::Vec2,
 }
 
 struct DrawCmd {
@@ -125,6 +177,8 @@ pub struct Gpu3D {
     /// Shadow map for the first directional light (`None` = no shadows).
     pub shadow: Option<Shadow>,
     pub fog: Option<Fog>,
+    /// Glow in the pixel output ([`Gpu3D::render_layer`]).
+    pub bloom: Option<Bloom>,
     pub stats: Stats,
     view: Rect,
     sub: (u32, u32),
@@ -156,14 +210,15 @@ pub struct Gpu3D {
     shadow_layout: wgpu::BindGroupLayout,
     /// The shadow map (size, depth view, bind group for the scene pass).
     shadow_target: (u32, wgpu::TextureView, wgpu::BindGroup),
-    pipe_layer: wgpu::RenderPipeline,
-    layer_layout: wgpu::BindGroupLayout,
-    /// The output layer and its bind group reading the G-buffer color.
-    layer: Option<(wgpu::Texture, Layer, wgpu::BindGroup)>,
-    /// Bumped whenever the G-buffer is rebuilt; the layer's bind group
-    /// was made for `layer_gen` and must follow it.
+    /// The pixel output: copy (+ bloom) passes, and the layer texture.
+    layer_pass: LayerPass,
+    layer: Option<(wgpu::Texture, Layer)>,
+    glyph_atlas: GlyphAtlas,
+    /// Draw surface glyphs in this frame's scene pass (pixel output only).
+    glyph_pass: bool,
+    /// Bumped whenever the G-buffer is rebuilt; the layer pass's bind
+    /// groups follow it.
     targets_gen: u64,
-    layer_gen: u64,
 }
 
 impl Gpu3D {
@@ -282,9 +337,10 @@ impl Gpu3D {
                 },
             ],
         });
+        let glyph_atlas = GlyphAtlas::new(&device);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ae scene"),
-            bind_group_layouts: &[Some(&bind_layout), Some(&tex_layout), Some(&shadow_layout)],
+            bind_group_layouts: &[Some(&bind_layout), Some(&tex_layout), Some(&shadow_layout), Some(&glyph_atlas.layout)],
             immediate_size: 0,
         });
         let shadow_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -404,7 +460,7 @@ impl Gpu3D {
         );
         let bind = Self::make_bind(&device, &bind_layout, &globals, &lights_buf, &materials_buf);
         let ascii = AsciiPass::new(&device);
-        let (pipe_layer, layer_layout) = layer_pipeline(&device);
+        let layer_pass = LayerPass::new(&device);
         let white = make_texture(&device, &queue, &tex_layout, &sampler, &Texture::solid(ae_raster::glam::Vec4::ONE));
         Self {
             device,
@@ -444,11 +500,12 @@ impl Gpu3D {
             pipe_shadow,
             shadow_layout,
             shadow_target,
-            pipe_layer,
-            layer_layout,
+            bloom: None,
+            layer_pass,
             layer: None,
+            glyph_atlas,
+            glyph_pass: false,
             targets_gen: 0,
-            layer_gen: 0,
         }
     }
 
@@ -504,7 +561,12 @@ impl Gpu3D {
             contents: bytemuck::cast_slice(idx_contents),
             usage: wgpu::BufferUsages::INDEX,
         });
-        self.meshes.push(GpuMesh { vertices, indices: ibuf, index_count: indices.len() as u32 });
+        self.meshes.push(GpuMesh {
+            vertices,
+            indices: ibuf,
+            index_count: indices.len() as u32,
+            uv_scale: mesh.uv_world_scale(),
+        });
         MeshId(self.meshes.len() as u32 - 1)
     }
 
@@ -584,7 +646,13 @@ impl Gpu3D {
             return;
         }
         let mat = self.materials.len() as u32;
-        self.materials.push(MaterialRaw::from(material));
+        let fit = material.glyphs.and_then(|g| self.glyph_atlas.range(g.set)).map(|(first, count, aspect)| {
+            // Object scale from the first instance (glyph size stays in world units).
+            let m = Mat3::from_mat4(models[0]);
+            let scale = (m.x_axis.length() + m.y_axis.length() + m.z_axis.length()) / 3.0;
+            GlyphFit { first, count, aspect, uv_world: self.meshes[mesh.0 as usize].uv_scale * scale }
+        });
+        self.materials.push(MaterialRaw::from(material, fit));
         let first = self.instances.len() as u32;
         for m in models {
             let n = Mat3::from_mat4(*m).inverse().transpose();
@@ -656,6 +724,7 @@ impl Gpu3D {
             shadow2,
             fog,
             fog2,
+            glyph: [if self.glyph_pass { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         if !lights.is_empty() {
@@ -776,6 +845,7 @@ impl Gpu3D {
         });
         pass.set_bind_group(0, &self.bind, &[]);
         pass.set_bind_group(2, &self.shadow_target.2, &[]);
+        pass.set_bind_group(3, &self.glyph_atlas.bind, &[]);
         self.draw_all(&mut pass, true);
     }
 
@@ -795,50 +865,56 @@ impl Gpu3D {
     /// entirely on the GPU. Show it with `Ctx::set_backdrop`; the texture
     /// is reused while the size stays the same (the returned id too).
     pub fn render_layer(&mut self) -> Layer {
+        self.glyph_pass = true;
         self.upload_frame();
+        self.glyph_pass = false;
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.encode_scene(&mut encoder);
-        // A new texture only when the size changes (so the window keeps
-        // its bind group); a new bind group whenever the G-buffer was rebuilt.
-        let stale = self.layer.is_none() || self.layer_gen != self.targets_gen;
-        if stale {
-            let t = self.targets.as_ref().expect("fit before rendering");
-            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ae layer"),
-                layout: &self.layer_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&t.color_view),
-                }],
-            });
-            let (tex, layer) = match self.layer.take() {
-                Some((tex, layer, _)) if layer.size == self.size => (tex, layer),
-                _ => Layer::create(&self.device, self.size),
-            };
-            self.layer = Some((tex, layer, bind));
-            self.layer_gen = self.targets_gen;
+        // A new texture only when the size changes (the window keeps its
+        // bind group); the pass itself follows G-buffer rebuilds.
+        if self.layer.as_ref().is_none_or(|l| l.1.size != self.size) {
+            self.layer = Some(Layer::create(&self.device, self.size));
         }
-        let (_, layer, bind) = self.layer.as_ref().unwrap();
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ae layer"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &layer.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.pipe_layer);
-            pass.set_bind_group(0, bind, &[]);
-            pass.draw(0..3, 0..1);
-        }
+        let (_, layer) = self.layer.as_ref().unwrap();
+        let t = self.targets.as_ref().expect("fit before rendering");
+        self.layer_pass.encode(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &t.color_view,
+            (self.targets_gen, self.size),
+            &layer.view,
+            self.bloom,
+        );
         self.queue.submit([encoder.finish()]);
         layer.clone()
+    }
+
+    /// Register glyphs for [`ae_raster::SurfaceGlyphs`], in any order: they
+    /// are sorted from the sparsest to the densest (by mean ink), so
+    /// brightness walks up the set. Include a space for empty dark areas.
+    /// The set is cropped to the box its glyphs ink, so they pack tightly
+    /// (a set of `+=-` makes short wide cells). All sets share
+    /// [`MAX_SURFACE_GLYPHS`] slots.
+    pub fn add_glyph_set(&mut self, chars: &str) -> Result<GlyphSetId, String> {
+        self.add_glyph_set_weighted(chars, 1.0)
+    }
+
+    /// [`Gpu3D::add_glyph_set`] with a stroke weight: pixels added around
+    /// each stroke of the 48 px master glyphs (0 = the font as is, 1 is
+    /// the default, 2–3 bold and full).
+    pub fn add_glyph_set_weighted(&mut self, chars: &str, weight: f32) -> Result<GlyphSetId, String> {
+        self.glyph_atlas.add_set(&self.queue, chars, weight)
+    }
+
+    /// Mean ink (0..1) of each glyph in a set, sparsest first.
+    pub fn glyph_inks(&self, set: GlyphSetId) -> Option<&[f32]> {
+        self.glyph_atlas.inks(set)
+    }
+
+    /// Glyph cell width / height of a set (its glyphs' cropped box).
+    pub fn glyph_aspect(&self, set: GlyphSetId) -> Option<f32> {
+        self.glyph_atlas.range(set).map(|r| r.2)
     }
 
     /// Block until the GPU has finished all submitted work (benchmarks,
@@ -1003,51 +1079,4 @@ fn make_shadow_target(
         ],
     });
     (size, view, bind)
-}
-
-fn layer_pipeline(device: &wgpu::Device) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("ae layer"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("layer.wgsl").into()),
-    });
-    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("ae layer"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        }],
-    });
-    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("ae layer"),
-        bind_group_layouts: &[Some(&layout)],
-        immediate_size: 0,
-    });
-    let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("ae layer"),
-        layout: Some(&pl),
-        vertex: wgpu::VertexState {
-            module: &module,
-            entry_point: Some("vs"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some("fs"),
-            compilation_options: Default::default(),
-            targets: &[Some(Layer::FORMAT.into())],
-        }),
-        multiview_mask: None,
-        cache: None,
-    });
-    (pipe, layout)
 }

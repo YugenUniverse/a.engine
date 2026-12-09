@@ -17,7 +17,8 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ae_core::Grid;
-use ae_font::{Atlas, FontSpec, Image};
+use ae_font::{Atlas, FontSpec};
+pub use ae_font::Image;
 use bytemuck::Zeroable;
 use wgpu::util::DeviceExt;
 

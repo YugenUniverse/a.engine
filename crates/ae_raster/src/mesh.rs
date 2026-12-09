@@ -64,6 +64,30 @@ impl Mesh {
         }
     }
 
+    /// Average world length of one UV unit along u and along v
+    /// (area-weighted over the triangles). Zero for meshes without UVs.
+    /// Used to size things given in world units along the UVs.
+    pub fn uv_world_scale(&self) -> Vec2 {
+        let (mut su, mut sv, mut area) = (0.0f32, 0.0f32, 0.0f32);
+        for t in self.indices.as_chunks::<3>().0 {
+            let v = |k: usize| self.vertices.get(t[k] as usize);
+            let (Some(a), Some(b), Some(c)) = (v(0), v(1), v(2)) else { continue };
+            let (e1, e2) = (b.pos - a.pos, c.pos - a.pos);
+            let (d1, d2) = (b.uv - a.uv, c.uv - a.uv);
+            let det = d1.x * d2.y - d2.x * d1.y;
+            let w = e1.cross(e2).length() * 0.5;
+            if det.abs() < 1e-12 || w <= 0.0 {
+                continue;
+            }
+            let du = (e1 * d2.y - e2 * d1.y) / det;
+            let dv = (e2 * d1.x - e1 * d2.x) / det;
+            su += du.length() * w;
+            sv += dv.length() * w;
+            area += w;
+        }
+        if area <= 0.0 { Vec2::ZERO } else { Vec2::new(su, sv) / area }
+    }
+
     /// Axis-aligned bounds (min, max); zero for an empty mesh.
     pub fn bounds(&self) -> (Vec3, Vec3) {
         if self.vertices.is_empty() {
@@ -339,6 +363,18 @@ fn grid_indices(out: &mut Vec<u32>, cols: u32, rows: u32) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn uv_world_scale_measures_uv_units() {
+        let p = Mesh::plane(3.0, 4).uv_world_scale();
+        assert!((p - Vec2::splat(3.0)).abs().max_element() < 1e-3, "{p}");
+        // Torus: u goes around the ring (2πR, a bit more as the outer side
+        // has more area), v around the tube (2πr).
+        let t = Mesh::torus(1.0, 0.25, 64, 32).uv_world_scale();
+        assert!(t.x > TAU && t.x < TAU * 1.06 && (t.y - TAU * 0.25).abs() < 0.02, "{t}");
+        assert_eq!(Mesh::default().uv_world_scale(), Vec2::ZERO);
+    }
+
     use super::*;
 
     /// Every triangle's winding must agree with its vertex normals (front = CCW).

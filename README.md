@@ -38,6 +38,8 @@ In any game, Ctrl + wheel or Ctrl + `=` / `-` / `0` changes the font zoom in the
 - `c` color, `b` background, `d` dither, `[` `]` edge sensitivity, `e` / `E` exposure, `o` orthographic.
 - `g` switches between the GPU renderer (default) and the CPU reference.
 - `p` switches the 3D view between ASCII and pixels: the picture is drawn straight into the window on its own GPU device, under the grid, and the panel and labels stay on top.
+- `u` toggles surface glyphs in pixels mode: glyphs painted on the surfaces themselves, anchored as the camera moves and zooms (wheel), fading to tone far away.
+- `l` (glow) also drives bloom in pixels mode: bright light, such as the orb and hot glyphs, spreads a soft halo.
 - `t` switches textures on and off (tiled floor, wooden crate).
 - `s` toggles shadows (on by default), `f` toggles distance fog.
 - `l` toggles glow (on by default): the orb marking the purple light glows and tints the cells around it.

@@ -7,7 +7,7 @@ use std::time::Instant;
 use ae_core::{Grid, Rect};
 use ae_gpu3d::Gpu3D;
 use ae_raster::glam::{Mat4, Vec3};
-use ae_raster::{Camera3D, Light, Material, Mesh, Mode, Renderer3D, Style, ascii};
+use ae_raster::{Camera3D, Light, Material, Mesh, Mode, Renderer3D, Style, SurfaceGlyphs, ascii};
 
 fn scene(t: f32) -> Vec<(Mesh, Mat4, Material)> {
     let mut v = vec![
@@ -101,16 +101,24 @@ fn main() {
         }
     }
 
-    // Pixels straight to a window layer: no glyphs, no readback.
+    // Pixels straight to a window layer (no readback), plain and with
+    // surface glyphs on every surface.
     let sc = scene(0.0);
     let ids: Vec<_> = sc.iter().map(|(m, _, _)| gpu.upload(m)).collect();
-    for (w, h) in [(960, 540), (1920, 1080)] {
+    let set = gpu.add_glyph_set(" .:-=+*#%@").unwrap();
+    let cases = [((960, 540), false, false), ((1920, 1080), false, false), ((1920, 1080), true, false), ((1920, 1080), true, true)];
+    for ((w, h), glyphs, bloom) in cases {
         gpu.fit_pixels(Rect::new(0, 0, 240, 135), (w, h));
+        gpu.bloom = bloom.then(ae_gpu3d::Bloom::default);
         let run = |f: usize, gpu: &mut Gpu3D| {
             let sc2 = scene(f as f32 * 0.05);
             gpu.begin(Vec3::ZERO);
             for ((_, model, mat), id) in sc2.iter().zip(&ids) {
-                gpu.draw(*id, *model, mat);
+                let mut mat = *mat;
+                if glyphs {
+                    mat.glyphs = Some(SurfaceGlyphs::new(set, 0.1));
+                }
+                gpu.draw(*id, *model, &mat);
             }
             gpu.render_layer();
             gpu.wait();
@@ -121,6 +129,7 @@ fn main() {
             run(f, &mut gpu);
         }
         let ms = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
-        println!("layer {w}×{h} px: GPU {ms:6.2} ms");
+        let extra = format!("{}{}", if glyphs { " + surface glyphs" } else { "" }, if bloom { " + bloom" } else { "" });
+        println!("layer {w}×{h} px{extra}: GPU {ms:6.2} ms");
     }
 }

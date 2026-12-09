@@ -1,0 +1,157 @@
+//! Surface glyphs: world-anchored ASCII drawn in the pixel output.
+
+use ae_core::Rect;
+use ae_gpu3d::{GpuContext, Gpu3D};
+use ae_raster::glam::{Mat4, Vec3};
+use ae_raster::{Camera3D, Light, Material, Mesh, Projection, Style, SurfaceGlyphs};
+use ae_render::gpu::{Image, headless_context, read_texture};
+
+const SIZE: (u32, u32) = (320, 200);
+const VIEW: Rect = Rect::new(0, 0, 80, 25);
+
+struct Setup {
+    ctx: GpuContext,
+    g: Gpu3D,
+    wall: ae_gpu3d::MeshId,
+}
+
+/// A wall facing the camera (+Z), lit head-on, seen orthographically.
+fn setup() -> Option<Setup> {
+    let ctx = match headless_context() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipping surface glyph test: {e}");
+            return None;
+        }
+    };
+    let mut g = Gpu3D::with_context(&ctx).ok()?;
+    let mut cam = Camera3D::looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 60.0);
+    cam.projection = Projection::Orthographic { height: 4.0 };
+    g.camera = cam;
+    g.lights = vec![Light::Directional { dir: Vec3::new(0.0, 0.0, -1.0), color: Vec3::splat(0.6) }];
+    g.ambient = Vec3::splat(0.2);
+    g.fit_pixels(VIEW, SIZE);
+    let wall = g.upload(&Mesh::plane(20.0, 1));
+    Some(Setup { ctx, g, wall })
+}
+
+fn wall_model() -> Mat4 {
+    Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2) // floor plane turned to face +Z
+}
+
+fn layer(s: &mut Setup, mat: &Material) -> Image {
+    s.g.begin(Vec3::ZERO);
+    s.g.draw(s.wall, wall_model(), mat);
+    s.g.render_layer();
+    read_texture(&s.ctx.device, &s.ctx.queue, s.g.layer_texture().unwrap()).unwrap()
+}
+
+fn gray() -> Material {
+    Material { specular: 0.0, ..Material::color(Vec3::splat(0.5)) }
+}
+
+#[test]
+fn glyphs_only_in_pixel_output() {
+    let Some(mut s) = setup() else { return };
+    let set = s.g.add_glyph_set(" .:-=+*#%@").unwrap();
+    let plain = layer(&mut s, &gray());
+    let glyphs = Material { glyphs: Some(SurfaceGlyphs::new(set, 0.3)), ..gray() };
+    let with = layer(&mut s, &glyphs);
+    let differ = plain.rgba.chunks(4).zip(with.rgba.chunks(4)).filter(|(a, b)| a != b).count();
+    assert!(differ > plain.rgba.len() / 4 / 4, "glyphs should show in the layer ({differ} px differ)");
+
+    // The screen-grid and readback paths shade the surface plainly.
+    let raster = |s: &mut Setup, m: &Material| {
+        s.g.begin(Vec3::ZERO);
+        s.g.draw(s.wall, wall_model(), m);
+        s.g.render_raster().unwrap()
+    };
+    let a = raster(&mut s, &gray());
+    let b = raster(&mut s, &glyphs);
+    assert_eq!(a.color, b.color);
+    let mut grid = ae_core::Grid::new(VIEW.w, VIEW.h);
+    s.g.begin(Vec3::ZERO);
+    s.g.draw(s.wall, wall_model(), &glyphs);
+    s.g.render_ascii(&mut grid, &Style::default()).unwrap();
+}
+
+#[test]
+fn glyphs_are_anchored_to_the_surface() {
+    let Some(mut s) = setup() else { return };
+    let set = s.g.add_glyph_set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ").unwrap();
+    // Jitter: a varied pattern, so a wrong match can't pass by symmetry.
+    let mat = Material { glyphs: Some(SurfaceGlyphs { jitter: 20.0, ..SurfaceGlyphs::new(set, 0.4) }), ..gray() };
+    let a = layer(&mut s, &mat);
+    // Move the camera right by exactly `dx` pixels.
+    let dx = 7;
+    let px_world = 4.0 / SIZE.1 as f32;
+    s.g.camera.position.x += dx as f32 * px_world;
+    let b = layer(&mut s, &mat);
+
+    let mut varied = 0;
+    let mut worst = 0;
+    for y in 0..SIZE.1 {
+        for x in 0..SIZE.0 - dx {
+            let pa = a.pixel(x + dx, y);
+            let pb = b.pixel(x, y);
+            worst = worst.max((pa.r as i32 - pb.r as i32).abs());
+            if x > 0 && a.pixel(x, y) != a.pixel(x - 1, y) {
+                varied += 1;
+            }
+        }
+    }
+    assert!(varied > 2000, "the pattern is too uniform to test ({varied})");
+    // Sub-pixel float differences only touch glyph edges slightly.
+    assert!(worst <= 24, "the pattern slid on the surface (worst {worst}/255)");
+}
+
+#[test]
+fn far_glyphs_fade_to_their_average_tone() {
+    let Some(mut s) = setup() else { return };
+    let set = s.g.add_glyph_set(" .:-=+*#%@").unwrap();
+    let sg = SurfaceGlyphs::new(set, 0.002).colors(Vec3::splat(1.5), Vec3::new(0.1, 0.2, 0.3));
+    let img = layer(&mut s, &Material { glyphs: Some(sg), ..gray() });
+
+    // Lit = 0.5 × (0.2 + 0.6) = 0.4; brightness picks one glyph everywhere.
+    let lit = 0.4f32;
+    let inks = s.g.glyph_inks(set).unwrap();
+    let idx = (lit * (inks.len() - 1) as f32).round() as usize;
+    let want = lit * (sg.paper + (sg.ink - sg.paper) * inks[idx]) * 255.0;
+
+    let (mut sum, mut n, mut worst_step) = (Vec3::ZERO, 0.0, 0);
+    for y in 20..SIZE.1 - 20 {
+        for x in 20..SIZE.0 - 20 {
+            let p = img.pixel(x, y);
+            sum += Vec3::new(p.r as f32, p.g as f32, p.b as f32);
+            n += 1.0;
+            worst_step = worst_step.max((p.r as i32 - img.pixel(x - 1, y).r as i32).abs());
+        }
+    }
+    let mean = sum / n;
+    assert!((mean - want).abs().max_element() < 3.0, "tone {mean} vs {want} (per channel: ink and paper colors)");
+    assert!(worst_step <= 3, "far glyphs should be smooth, not noise (step {worst_step})");
+}
+
+#[test]
+fn bloom_spreads_bright_light_only() {
+    let Some(mut s) = setup() else { return };
+    let orb = s.g.upload(&Mesh::sphere(0.3, 24, 16));
+    let frame = |s: &mut Setup, bloom| {
+        s.g.bloom = bloom;
+        s.g.begin(Vec3::ZERO);
+        s.g.draw(s.wall, Mat4::from_translation(Vec3::new(0.0, 0.0, -1.0)) * wall_model(), &gray());
+        s.g.draw(orb, Mat4::IDENTITY, &Material { unlit: true, ..Material::color(Vec3::new(3.0, 1.5, 0.5)) });
+        s.g.render_layer();
+        read_texture(&s.ctx.device, &s.ctx.queue, s.g.layer_texture().unwrap()).unwrap()
+    };
+    let plain = frame(&mut s, None);
+    let glow = frame(&mut s, Some(ae_gpu3d::Bloom::default()));
+    let (cx, cy) = (SIZE.0 / 2, SIZE.1 / 2);
+    // The orb is 0.6 of 4 world units tall: radius 15 px. Just outside it:
+    let near = |img: &Image| img.pixel(cx + 20, cy);
+    assert!(near(&glow).r as i32 > near(&plain).r as i32 + 20, "halo: {:?} vs {:?}", near(&glow), near(&plain));
+    assert!(near(&glow).r > near(&glow).b, "warm light makes a warm halo");
+    // Far from the orb nothing changes (the gray wall is below threshold).
+    let far = |img: &Image| img.pixel(20, 20);
+    assert_eq!(far(&glow), far(&plain));
+}

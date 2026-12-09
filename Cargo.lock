@@ -71,6 +71,7 @@ name = "ae_gpu3d"
 version = "0.1.0"
 dependencies = [
  "ae_core",
+ "ae_font",
  "ae_raster",
  "ae_render",
  "bytemuck",

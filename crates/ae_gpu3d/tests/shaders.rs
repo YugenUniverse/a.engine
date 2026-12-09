@@ -22,3 +22,8 @@ fn ascii_shader_is_valid() {
 fn layer_shader_is_valid() {
     check("layer.wgsl", include_str!("../src/layer.wgsl"));
 }
+
+#[test]
+fn bloom_shader_is_valid() {
+    check("bloom.wgsl", include_str!("../src/bloom.wgsl"));
+}

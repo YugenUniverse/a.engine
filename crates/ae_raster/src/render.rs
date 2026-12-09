@@ -129,6 +129,83 @@ pub struct Material {
     /// Pixels whose texture alpha is below this are not drawn (leaves,
     /// grass, fences). 0 = off.
     pub alpha_cutoff: f32,
+    /// Glyphs painted on the surface (world-anchored ASCII). Only the GPU
+    /// pixel output draws them (`Gpu3D::render_layer`); the screen-grid
+    /// paths and the CPU renderer shade the surface plainly.
+    pub glyphs: Option<SurfaceGlyphs>,
+}
+
+/// A glyph set registered with a renderer (`Gpu3D::add_glyph_set`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GlyphSetId(pub u32);
+
+/// How glyph cells are laid out on a surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GlyphMapping {
+    /// From the object's own position, projected along the axis the
+    /// surface faces most (x, y or z), upright on walls. Glyphs move and
+    /// turn with the object; scaled objects keep the glyph size.
+    #[default]
+    Box,
+    /// Along the mesh's UV directions, with `size` still in world units:
+    /// glyph rows follow the surface, so curved meshes (torus, sphere,
+    /// cylinder) wrap smoothly. The glyph count per UV unit is rounded to
+    /// a whole number, so rows meet cleanly where UVs wrap around.
+    Surface,
+    /// From the mesh UVs (after `uv_scale`): `size` is a glyph's height
+    /// in UV units. For surfaces that need glyphs to follow a layout.
+    Uv,
+}
+
+/// Glyphs on a surface. Each glyph cell is lit at its center; that
+/// brightness picks a glyph from the set (sparse for dark, dense for
+/// bright), drawn in `ink` over `paper`, both multiplied by the lit color
+/// there (so a texture colors glyphs one by one). Far away, glyphs fade
+/// into their average tone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceGlyphs {
+    pub set: GlyphSetId,
+    /// Glyph height in world units (`Box`) or UV units (`Uv`); the width
+    /// follows the font's cell shape.
+    pub size: f32,
+    pub mapping: GlyphMapping,
+    /// Brightness to density: higher fills dim areas with denser glyphs.
+    pub gain: f32,
+    /// Random spread of the pick, in glyphs. 0 = a strict ramp; 2–6 gives
+    /// varied "inscribed text" with the same overall density.
+    pub jitter: f32,
+    /// Glyph color = lit color × `ink` (per channel: tint glyphs).
+    pub ink: Vec3,
+    /// Background between glyphs = lit color × `paper` (black = none;
+    /// raise it for fuller, less empty surfaces).
+    pub paper: Vec3,
+}
+
+impl SurfaceGlyphs {
+    pub fn new(set: GlyphSetId, size: f32) -> Self {
+        Self {
+            set,
+            size,
+            mapping: GlyphMapping::Box,
+            gain: 1.0,
+            jitter: 0.0,
+            ink: Vec3::splat(1.4),
+            paper: Vec3::splat(0.15),
+        }
+    }
+
+    pub fn mapping(self, mapping: GlyphMapping) -> Self {
+        Self { mapping, ..self }
+    }
+
+    pub fn jitter(self, jitter: f32) -> Self {
+        Self { jitter, ..self }
+    }
+
+    /// Glyph and background color multipliers.
+    pub fn colors(self, ink: Vec3, paper: Vec3) -> Self {
+        Self { ink, paper, ..self }
+    }
 }
 
 impl Default for Material {
@@ -143,6 +220,7 @@ impl Default for Material {
             texture: None,
             uv_scale: Vec2::ONE,
             alpha_cutoff: 0.0,
+            glyphs: None,
         }
     }
 }

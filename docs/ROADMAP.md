@@ -239,6 +239,24 @@ Measured on the dev machine (Intel UHD 620, GL), 64 meshes, `cargo run --release
   - `Layer::create` also accepts textures painted on the CPU.
   - Tests: the backdrop composites correctly (clear, opaque, half-transparent and glyph cells). The layer on the shared device matches the read-back raster within 1/255, and its texture is reused while the size holds.
   - `ascii_shader`: `p` switches between ASCII and pixels. Cost: a 1920×1080 layer in 4.6 ms, 960×540 in 2.6 ms (`bench3d`, waiting on the GPU each frame).
+- [x] **Surface glyphs (step 6):** world-anchored ASCII in the pixel output.
+  - `Material::glyphs: Option<SurfaceGlyphs>` sets the glyph set, size (world or UV units), mapping, gain, jitter, ink and paper.
+  - Mapping: `Box` projects from object space along the axis each surface faces most, so glyphs move and turn with the object. `Uv` follows the mesh UVs.
+  - `Gpu3D::add_glyph_set(chars)` registers a set, sorted from the sparsest to the densest glyph by mean ink. All sets share a 256-layer mipmapped texture array (bundled font at 48 px, cropped to the inked band so rows pack like dense text).
+  - Each glyph cell is lit once, at its center (found by inverting the screen-space derivatives), with texture color taken there too. That brightness picks the glyph; jitter spreads the pick for an "inscribed" look.
+  - Far away, mipmaps fade glyphs into their exact average tone, with no flicker. Only `render_layer` draws them: the ASCII and read-back paths and the CPU renderer shade surfaces plainly, so the existing CPU-vs-GPU tests still hold.
+  - Tests: glyphs appear only in the layer; moving the camera by 7 px moves the pattern by exactly 7 px (anchored); tiny glyphs average to the predicted tone within 3/255 and stay smooth; mip downsampling keeps mean ink.
+  - `ascii_shader`: in pixels mode `u` toggles them (a ramp on the floor and the torus, varied text on the crate). Cost: 1.2 ms at 1080p (6.9 vs 5.7 ms for the layer, `bench3d`).
+  - **Fuller and smoother (after testing):**
+    - Each set is cropped to the box its glyphs ink and scaled to fill the cell, so rows pack tightly. The cell's shape is kept per set.
+    - `add_glyph_set_weighted` thickens the strokes.
+    - `ink` and `paper` are RGB colors. Since every glyph takes the texture color at its center, a painted texture colors glyphs one by one (moss over stone).
+    - `GlyphMapping::Surface` lays glyph rows along the mesh UVs with sizes in world units (`Mesh::uv_world_scale`). The glyph count per UV unit is rounded, so rows wrap cleanly around a torus or sphere.
+  - **Bloom for the pixel output:** `Gpu3D::bloom: Option<Bloom>` (threshold, radius, strength).
+    - Light above the threshold is extracted at quarter resolution, blurred with a separable Gaussian (bilinear tap pairs), and added in the layer pass.
+    - Tests: a warm halo around a bright orb, and nothing changes far from it.
+  - Cost at 1080p (`bench3d`): layer 5.7 ms, + surface glyphs 7.6 ms, + bloom 9.0 ms.
+  - **Fix: glyphs split down the middle on curved meshes.** The cell center moved the position and UV but not the normal, so pixels of one cell saw different light and picked different glyphs. The normal now moves to the center too. The paper between glyphs is lit per pixel, so it no longer steps at cell borders (a second lighting evaluation; re-measure the cost on an idle machine).
 
 Scene rendering plus readback is about 4 ms at 1920×540 px. Drawing cells straight from GPU memory (a device shared with the window backend) would remove the readback wait. That is postponed: the pipeline already fits the frame budget at the target sizes.
 
@@ -367,7 +385,7 @@ How the rasterizer works:
 ## Part 4: Next step
 M4 steps 1–4 are done (GPU renderer and ASCII pass, textures, shadows, fog, glow). Next in M4, re-ordered after the main inspiration video:
 1. ~~**Direct-to-window 3D**~~ (done). Later: the screen-grid ASCII path can also skip the readback by drawing cells from the GPU buffer.
-2. **Surface glyphs:** a glyph atlas with mipmaps, per-material glyph modes and sizes, and glyphs anchored to surfaces at any zoom.
+2. ~~**Surface glyphs**~~ (done, with per-glyph color through textures, `Surface` mapping for curved meshes, and bloom). Later: custom fonts for glyph sets.
 3. **Stroke grass:** instanced curved blades, wind, flowers.
 4. **Many point lights** (light culling once scenes have dozens).
 5. **Screen-grid stability:** hysteresis so grid glyphs don't shimmer, and tiny-font presets.
