@@ -17,6 +17,25 @@ The user loves ASCII-styled games and art, the kind seen in roguelikes like Brog
 
 That needs a GPU 3D pipeline, real assets and animation, a world and gameplay layer, audio, UI and an editor. Milestones M4–M13 below get there. The art & animation editor (old M4) is now M10.
 
+**Main inspiration (2026-12-09):** a video of a top-down ASCII action RPG in development ("Making the ASCII MMORPG of my dreams"). The plan from here on targets software capable of that. Studied frame by frame, it shows:
+1. **Glyphs fixed to surfaces, not to the screen.** Stone is covered in characters (`WMMMQB#@`, `bedNN#0%z**` …). When the camera zooms, the same strings grow and stay on the stone. It is a text texture painted onto the world, not a fixed screen grid. *This is the biggest difference from M3's screen-space conversion.*
+2. **A huge zoom range,** from glyphs of 2–4 px that read as fine texture to close-ups with large readable letters. This follows from (1): the output is pixels, not a fixed grid.
+3. **Grass as strokes:** a dense field of individual blades drawn like curved glyph strokes, dark green with tiny white flowers. Brighter green moss and vines grow over stone.
+4. **Animated characters** (a rider on a horse, running fighters, a cloaked figure with a sword) in fine, bright glyphs against a dark world.
+5. **Fire** with warm glow and flames, a large glyph moon, and a high follow camera that zooms smoothly.
+6. **Multiplayer** ("MMORPG"): many players in one world. *Kept under M13 "Beyond": the focus is the ASCII creation side.*
+
+The engine therefore gets **two render paths**:
+- **Screen-grid ASCII** (M3–M4 so far): the image is converted into a grid of cells. It works in terminals and suits UI and retro looks.
+- **Surface glyphs** (new in M4): materials carry a glyph set and a glyph size in world units, lighting picks the glyph, and the GPU draws straight into the window. Far away, glyphs fade into their average tone (glyph mipmaps) instead of flickering. This also fixes shimmer for 3D.
+
+**The video sets the quality bar, not the content.** The aim is not to recreate that game, but to give the engine full creative range in ASCII, so a game *like* it (or very different from it) can be built and managed comfortably:
+- every visual choice exposed to the game: glyph sets, sizes, ramps, colors, per material and per object
+- both render paths mixable in one scene
+- tools and tests that keep the look stable
+
+The engine and the Lanterns flagship stay original.
+
 ---
 
 ## Part 1: Deep dive (what ASCII rendering really is)
@@ -166,6 +185,15 @@ Every milestone moves one flagship project forward: **"Lanterns"**, a small thir
   - temporal stability, so glyphs don't shimmer while the camera moves (hysteresis and motion-aware selection)
   - tiny-font presets (4×6, 6×8, 8×8) for 250+ column scenes
 - Example: `night_garden`, the style test with ground, stones, lanterns, fireflies and a stand-in character.
+- **Added after the main inspiration video:**
+  - **Direct-to-window 3D:** `Gpu3D` shares the window backend's device and draws a 3D layer under the cell grid, with no readback. Required for surface glyphs, because the output is pixels.
+  - **Surface glyphs** (world-anchored ASCII): a glyph atlas built from the font, with mipmaps, so far glyphs average into tone. Each material has a glyph mode:
+    - a ramp chosen by lit brightness
+    - or a fixed random "text" field weighted by brightness, like inscribed stone
+    - plus a glyph size in world units
+  - The glyph is chosen per glyph cell from the lighting at that cell, so it stays put while the camera moves and zooms. Each object chooses the surface-glyph path or the screen-grid path.
+  - **Stroke grass:** instanced blades drawn as curved strokes, with wind sway and scattered flowers. M5 scales it up.
+  - **Zoom range:** smooth camera zoom from about 2 px glyphs to large close-ups.
 
 *M4 progress, step 1 (the GPU spike) is done:*
 - [x] `ae_gpu3d::Gpu3D` uploads meshes once (`upload → MeshId`), queues `draw` / `draw_instanced` per frame (per-instance model and normal matrix plus a material index; materials and lights live in storage buffers), and renders a G-buffer: lit color in Rgba16Float with view depth in its alpha, and normal plus a material style id.
@@ -211,7 +239,8 @@ Scene rendering plus readback is about 4 ms at 1920×540 px. Drawing cells strai
 - `ae_asset`: an asset manager with handles, async loading, hot reload of textures, models and shaders, and baked caches.
 - glTF 2.0 import: meshes, PBR materials, textures, scene hierarchy, cameras and lights.
 - Skeletal animation: skinning on the GPU, clips, blending and cross-fades, events (footsteps), root motion.
-- GPU instancing for grass, foliage and rocks (hundreds of thousands of instances), wind sway, LOD and distance fade.
+- GPU instancing for grass, foliage and rocks: 1M+ stroke blades with flowers, wind sway, LOD and distance fade. Moss and vines on surfaces.
+- Particles on the GPU: flames, embers, sparks and fireflies in surface-glyph style.
 - 2D ASCII sprites and animations placed in 3D as billboards (bridges to the M10 editor).
 - Example: an animated character walking through an instanced grass field at 60 fps.
 
@@ -261,12 +290,12 @@ Scene rendering plus readback is about 4 ms at 1920×540 px. Drawing cells strai
 **M13: Beyond** (pick by need after the slice ships)
 - Rendering: screen-space ambient occlusion, volumetric light and god rays expressed in glyphs, water with reflections, GPU particles (fireflies, rain, embers by the thousand), glyph transitions (dissolve, scramble, typewriter).
 - World: procedural 3D generation (terrain, villages, dungeons), day/night and weather.
-- Networking: client-server multiplayer with prediction (`renet` or `quinn`), and possibly rollback for action games.
+- Networking: client-server multiplayer with a dedicated server, replication and interest management, client prediction, persistence (`renet` or `quinn`); rollback for fast action games.
 - A gameplay-ready terminal mode: a full 3D game playable over SSH through the CPU path at reduced detail.
 
 **Performance targets on the dev machine** (Intel UHD 620, Mesa GL; see the dev-machine notes):
-- M4: the `night_garden` scene at about 240×135 cells (1080p, 8×8 font) at 60 fps, with the ASCII pass on the GPU in under 2 ms.
-- M5: an instanced grass field of 200k+ blades and an animated character at 60 fps at that resolution.
+- M4: the style-test scene at 1080p at 60 fps. Surface glyphs from about 2 px to 32 px; the screen-grid ASCII pass at 240×135 cells in under 2 ms.
+- M5: a stroke-grass field of 1M+ blades (with level of detail) and several animated characters at 60 fps at 1080p.
 - Every milestone checks this with a headless benchmark scene, so regressions show up in tests, not by feel.
 
 **Main risks and how they are handled**
@@ -329,12 +358,13 @@ How the rasterizer works:
 ---
 
 ## Part 4: Next step
-The M4 GPU spike is done (see "M4 progress" above). Next in M4:
-1. ~~Speed: a separate edge pass~~ (done). Later: no readback stall.
-2. ~~Textures~~ (done).
-3. Light: ~~a shadow map, fog, glow~~ (done). Next: many point lights (light culling once scenes have dozens).
-4. Art direction: per-material glyph sets through the material-id buffer, stroke glyphs for grass, temporal hysteresis, and tiny-font presets.
-5. `night_garden`.
+M4 steps 1–4 are done (GPU renderer and ASCII pass, textures, shadows, fog, glow). Next in M4, re-ordered after the main inspiration video:
+1. **Direct-to-window 3D:** share the window's GPU device and draw the 3D layer under the cell grid, with no readback.
+2. **Surface glyphs:** a glyph atlas with mipmaps, per-material glyph modes and sizes, and glyphs anchored to surfaces at any zoom.
+3. **Stroke grass:** instanced curved blades, wind, flowers.
+4. **Many point lights** (light culling once scenes have dozens).
+5. **Screen-grid stability:** hysteresis so grid glyphs don't shimmer, and tiny-font presets.
+6. **Style-test scene** (our own design): high ground, a stone structure with moss, stroke grass, a fire with glow, a glyph moon, a walking stand-in figure, and a follow camera that zooms from wide to close.
 
 ## Verification
 - `cargo test --workspace`: grid ops, clipping, box-joining, FOV symmetry, converter outputs on known images (golden tests: small expected `.txt` snapshots)
