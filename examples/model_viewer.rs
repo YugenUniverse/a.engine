@@ -14,6 +14,9 @@
 //! `figure`: our own robed wanderer, built and animated in code
 //! (`ae_asset::Humanoid`) instead of loaded from a file.
 //!
+//! A file loads in the background (`ae_asset::Assets`) and reloads when it
+//! changes on disk: export again from your modeller and watch it update.
+//!
 //! 1 / 2 / 3 (or tab): clip · n: pack of 1 / 8 / 32 foxes (all bent on
 //! the GPU) · l: grass level of detail on / off (off: every blade in
 //! view, to compare) · r: resolution (auto by default: fewer pixels when
@@ -26,7 +29,7 @@
 
 use std::f32::consts::TAU;
 
-use aengine::asset::{Humanoid, Model, Play, Player, Pose};
+use aengine::asset::{AssetEventKind, Assets, Handle, Humanoid, Model, Play, Player, Pose};
 use aengine::gpu3d::{
     DynamicScale, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GpuModel, GrassLayer, GroundField, MeshId,
     ParticleEmitter, Particles, SpriteField, SpriteLod, SpriteStyle, Wind,
@@ -80,6 +83,14 @@ struct Scene {
 struct Viewer {
     path: String,
     model: Option<Model>,
+    /// The model file, loading in the background and reloading when it
+    /// changes (none for the figure, made in code).
+    assets: Assets,
+    file: Option<Handle<Model>>,
+    /// The model changed since it was uploaded.
+    reupload: bool,
+    /// A passing message (reloaded, reload failed) and when it was shown.
+    notice: Option<(String, f32)>,
     /// Scale to metres.
     scale: f32,
     /// Per clip: ground speed (m/s) that keeps its feet from sliding, and
@@ -127,6 +138,10 @@ impl Viewer {
         let mut v = Self {
             path,
             model: None,
+            assets: Assets::new(".").hot_reload(true),
+            file: None,
+            reupload: false,
+            notice: None,
             scale: 1.0,
             lift: 0.0,
             strides: Vec::new(),
@@ -150,48 +165,76 @@ impl Viewer {
             drag: None,
             t: 0.0,
         };
-        let loaded = if v.path == "figure" { Ok(Humanoid::default().build()) } else { Model::load(&v.path) };
-        match loaded {
-            Ok(mut m) => {
-                // Footstep events in every clip (from where the feet land).
-                for c in 0..m.animations.len() {
-                    m.mark_footsteps(c);
-                }
-                // Fit about a metre tall model whatever its units.
-                let (lo, hi) = m.bounds();
-                let size = (hi - lo).max_element().max(1e-6);
-                v.scale = if size > 20.0 { 0.01 } else { 1.0 };
-                v.lift = -lo.y * v.scale;
-                v.strides = (0..m.animations.len())
-                    .map(|c| {
-                        let st = m.stride(c);
-                        let (speed, ground) = (st.speed, st.ground);
-                        (speed * v.scale, -ground * v.scale)
-                    })
-                    .collect();
-                // The Fox's run is authored slow (a lazy lope at 1x): 1.7x
-                // reads as a run, tuned by eye.
-                v.pace = m
-                    .animations
-                    .iter()
-                    .map(|a| if v.path == FOX && a.name == "Run" { RUN_PACE } else { 1.0 })
-                    .collect();
-                // Start on the walk if there is one.
-                v.clip = m.animations.iter().position(|a| a.name.eq_ignore_ascii_case("walk")).unwrap_or(0);
-                v.players = (0..PACKS[PACKS.len() - 1])
-                    .map(|k| {
-                        let mut p = Player::new();
-                        p.play(&m, 0, v.clip, Play::default().speed(v.pace.get(v.clip).copied().unwrap_or(1.0)));
-                        p.update(&m, k as f32 * 0.37);
-                        p
-                    })
-                    .collect();
-                (v.speed, v.lift) = v.strides.get(v.clip).copied().unwrap_or((0.0, v.lift));
-                v.model = Some(m);
-            }
-            Err(e) => v.error = Some(e),
+        if v.path == "figure" {
+            v.set_model(Humanoid::default().build());
+        } else {
+            v.file = Some(v.assets.load::<Model>(&v.path));
         }
         v
+    }
+
+    /// Take a model (first or reloaded): measure its clips, find its
+    /// footsteps, start everyone on the clip playing (or the walk).
+    fn set_model(&mut self, mut m: Model) {
+        // Footstep events in every clip (from where the feet land).
+        for c in 0..m.animations.len() {
+            m.mark_footsteps(c);
+        }
+        // Fit about a metre tall model whatever its units.
+        let (lo, hi) = m.bounds();
+        let size = (hi - lo).max_element().max(1e-6);
+        self.scale = if size > 20.0 { 0.01 } else { 1.0 };
+        self.lift = -lo.y * self.scale;
+        let scale = self.scale;
+        self.strides = (0..m.animations.len())
+            .map(|c| {
+                let st = m.stride(c);
+                (st.speed * scale, -st.ground * scale)
+            })
+            .collect();
+        // The Fox's run is authored slow (a lazy lope at 1x): 1.7x reads
+        // as a run, tuned by eye.
+        let fox = self.path == FOX;
+        self.pace = m.animations.iter().map(|a| if fox && a.name == "Run" { RUN_PACE } else { 1.0 }).collect();
+        // Keep the clip on a reload; start on the walk if there is one.
+        let walk = m.animations.iter().position(|a| a.name.eq_ignore_ascii_case("walk")).unwrap_or(0);
+        if self.model.is_none() || self.clip >= m.animations.len() {
+            self.clip = walk;
+        }
+        let pace = self.pace.get(self.clip).copied().unwrap_or(1.0);
+        self.players = (0..PACKS[PACKS.len() - 1])
+            .map(|k| {
+                let mut p = Player::new();
+                p.play(&m, 0, self.clip, Play::default().speed(pace));
+                p.update(&m, k as f32 * 0.37);
+                p
+            })
+            .collect();
+        (self.speed, self.lift) = self.strides.get(self.clip).copied().unwrap_or((0.0, self.lift));
+        self.reupload = self.model.is_some();
+        self.model = Some(m);
+    }
+
+    /// Take in finished loads and reloads of the model file.
+    fn poll_assets(&mut self) {
+        let Some(file) = self.file else { return };
+        for e in self.assets.update() {
+            if !e.is(file) {
+                continue;
+            }
+            match e.kind {
+                AssetEventKind::Failed(err) if self.model.is_none() => self.error = Some(err),
+                AssetEventKind::Failed(err) => self.notice = Some((format!("reload failed: {err}"), self.t)),
+                kind => {
+                    if let Some(m) = self.assets.get(file).cloned() {
+                        self.set_model(m);
+                    }
+                    if kind == AssetEventKind::Reloaded {
+                        self.notice = Some(("reloaded from disk".into(), self.t));
+                    }
+                }
+            }
+        }
     }
 
     fn set_clip(&mut self, clip: usize) {
@@ -274,8 +317,12 @@ impl Scene {
 
 impl Game for Viewer {
     fn update(&mut self, ctx: &mut Ctx) {
-        if self.scene.is_none() && self.error.is_none() {
-            let model = self.model.as_ref().expect("loaded or errored");
+        self.poll_assets();
+        if self.scene.is_none()
+            && self.error.is_none()
+            && let Some(model) = &self.model
+        {
+            self.reupload = false;
             match ctx.gpu().map(Gpu3D::with_context) {
                 Some(Ok(r)) => match Scene::new(r, model) {
                     Ok(s) => self.scene = Some(s),
@@ -407,6 +454,10 @@ impl Game for Viewer {
             s.print(pt(2, 1), e, Rgba::WHITE, rgb(120, 20, 20));
             return;
         }
+        if self.model.is_none() {
+            s.print(pt(2, 1), &format!("loading {}…", self.path), rgb(170, 180, 200), Rgba::TRANSPARENT);
+            return;
+        }
         let Some(px) = ctx.layer_px() else { return };
         let Some(layer) = self.render(s.rect(), px) else { return };
         ctx.set_backdrop(Some(layer));
@@ -453,6 +504,11 @@ impl Game for Viewer {
         s.fill(bar, Cell::new(' ', Rgba::WHITE, Rgba::new(0, 0, 0, 160)));
         s.print_markup(pt(1, 0), &status, rgb(170, 180, 200), Rgba::TRANSPARENT);
         s.print_markup(pt(1, 1), &keys, rgb(140, 150, 170), Rgba::TRANSPARENT);
+        if let Some((text, at)) = &self.notice
+            && self.t - at < 4.0
+        {
+            s.print(pt(1, 2), &format!(" {text} "), Rgba::WHITE, Rgba::new(30, 60, 90, 200));
+        }
     }
 }
 
@@ -464,6 +520,10 @@ impl Viewer {
             (0..foxes).map(|k| (self.players[k].pose(model), self.placement(k))).collect();
         let (pos, _) = poses[0].1;
         let sc = self.scene.as_mut()?;
+        if std::mem::take(&mut self.reupload) {
+            // (The old buffers stay: nothing frees GPU memory yet.)
+            sc.pack = vec![sc.r.upload_model(model)];
+        }
         while sc.pack.len() < foxes {
             let copy = sc.r.copy_model(&sc.pack[0], model);
             sc.pack.push(copy);

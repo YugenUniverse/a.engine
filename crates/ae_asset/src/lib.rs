@@ -7,12 +7,14 @@
 //! - [`Humanoid`]: a ready robed figure made with it (idle, walk, run).
 
 pub mod anim;
+pub mod assets;
 pub mod humanoid;
 pub mod model;
 pub mod player;
 pub mod rig;
 
 pub use anim::{Pose, Stride, skin_mesh};
+pub use assets::{Asset, AssetEvent, AssetEventKind, AssetId, Assets, Handle, LoadState};
 pub use humanoid::Humanoid;
 pub use player::{FiredEvent, Mask, Play, Player};
 pub use rig::{Bone, Rig};
