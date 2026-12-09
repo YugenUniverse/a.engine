@@ -28,6 +28,7 @@ mod field;
 mod gbuffer;
 mod glyphs;
 mod layer_pass;
+mod model;
 mod sprites;
 
 use ascii_pass::AsciiPass;
@@ -38,6 +39,7 @@ use glyphs::GlyphAtlas;
 pub use glyphs::MAX_SURFACE_GLYPHS;
 pub use layer_pass::Bloom;
 use layer_pass::LayerPass;
+pub use model::GpuModel;
 pub use sprites::{Facing, GlyphSprite, SpriteBatch, SpriteStyle, Wind};
 use sprites::{SPRITE_LIT_STRIDE, SPRITE_STRIDE, SpriteDraw, SpriteRaw, SpriteSource, SpriteStyleRaw};
 
@@ -141,6 +143,8 @@ struct GlyphFit {
     aspect: f32,
     /// World length per raw UV unit of the mesh, times the object's scale.
     uv_world: ae_raster::glam::Vec2,
+    /// G-buffer pixels per output pixel (`render_scale`), for `Screen`.
+    px_scale: f32,
 }
 
 impl MaterialRaw {
@@ -187,6 +191,8 @@ impl MaterialRaw {
                 (2.0, nu / m.uv_scale.x.max(1e-6), nv / m.uv_scale.y.max(1e-6))
             }
             GlyphMapping::Uv => (2.0, 1.0 / cell.0, 1.0 / cell.1),
+            // Glyph cells in G-buffer pixels.
+            GlyphMapping::Screen => (3.0, cell.0 * f.px_scale, cell.1 * f.px_scale),
         };
         raw.glyph = [cell.0, cell.1, sg.jitter, sg.gain];
         raw.glyph2 = [f.first as f32, f.count as f32, mapping, 0.0];
@@ -199,12 +205,17 @@ impl MaterialRaw {
 
 struct GpuMesh {
     vertices: wgpu::Buffer,
+    vertex_count: u32,
     indices: wgpu::Buffer,
     index_count: u32,
     /// World length of one UV unit (u, v), for `GlyphMapping::Surface`.
     uv_scale: ae_raster::glam::Vec2,
     /// Which way u and v run in the mesh's own space ([`Mesh::uv_axes`]).
     uv_axes: (Vec3, Vec3),
+}
+
+fn vertex_raw(v: &ae_raster::Vertex) -> VertexRaw {
+    VertexRaw { pos: v.pos.to_array(), normal: v.normal.to_array(), color: v.color.to_array(), uv: v.uv.to_array() }
 }
 
 struct DrawCmd {
@@ -718,17 +729,29 @@ impl Gpu3D {
 
     /// Put a mesh on the GPU. Keep the id; draw it any number of times.
     pub fn upload(&mut self, mesh: &Mesh) -> MeshId {
+        let gpu = self.make_mesh(mesh);
+        self.meshes.push(gpu);
+        MeshId(self.meshes.len() as u32 - 1)
+    }
+
+    /// Move the vertices of an uploaded mesh (an animated, CPU-skinned
+    /// mesh). With the same vertex count only the vertices are rewritten,
+    /// and glyph sizes on its surface stay those of the first upload, so
+    /// surface glyphs don't swim as it bends. Otherwise the mesh is
+    /// replaced whole.
+    pub fn update_mesh(&mut self, id: MeshId, mesh: &Mesh) {
+        let Some(gpu) = self.meshes.get(id.0 as usize) else { return };
+        if gpu.vertex_count == mesh.vertices.len() as u32 && gpu.vertex_count > 0 {
+            let verts: Vec<VertexRaw> = mesh.vertices.iter().map(vertex_raw).collect();
+            self.queue.write_buffer(&gpu.vertices, 0, bytemuck::cast_slice(&verts));
+        } else {
+            self.meshes[id.0 as usize] = self.make_mesh(mesh);
+        }
+    }
+
+    fn make_mesh(&self, mesh: &Mesh) -> GpuMesh {
         use wgpu::util::DeviceExt;
-        let verts: Vec<VertexRaw> = mesh
-            .vertices
-            .iter()
-            .map(|v| VertexRaw {
-                pos: v.pos.to_array(),
-                normal: v.normal.to_array(),
-                color: v.color.to_array(),
-                uv: v.uv.to_array(),
-            })
-            .collect();
+        let verts: Vec<VertexRaw> = mesh.vertices.iter().map(vertex_raw).collect();
         let n = verts.len() as u32;
         // Drop triangles with bad indices instead of letting the GPU read garbage.
         let indices: Vec<u32> =
@@ -737,7 +760,7 @@ impl Gpu3D {
         let vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ae mesh vertices"),
             contents: bytemuck::cast_slice(if verts.is_empty() { &dummy } else { &verts }),
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
         let idx_contents: &[u32] = if indices.is_empty() { &[0, 0, 0] } else { &indices };
         let ibuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -745,14 +768,14 @@ impl Gpu3D {
             contents: bytemuck::cast_slice(idx_contents),
             usage: wgpu::BufferUsages::INDEX,
         });
-        self.meshes.push(GpuMesh {
+        GpuMesh {
             vertices,
+            vertex_count: n,
             indices: ibuf,
             index_count: indices.len() as u32,
             uv_scale: mesh.uv_world_scale(),
             uv_axes: mesh.uv_axes(),
-        });
-        MeshId(self.meshes.len() as u32 - 1)
+        }
     }
 
     /// Put a texture on the GPU (with mipmaps) for materials to use. Ids
@@ -900,7 +923,8 @@ impl Gpu3D {
                 }
             };
             let uv_world = gm.uv_scale * ae_raster::glam::Vec2::new(stretch(gm.uv_axes.0), stretch(gm.uv_axes.1));
-            GlyphFit { first, count, aspect, uv_world }
+            let px_scale = self.size.1 as f32 / self.out_size.1.max(1) as f32;
+            GlyphFit { first, count, aspect, uv_world, px_scale }
         });
         self.materials.push(MaterialRaw::from(material, fit));
         let first = self.instances.len() as u32;

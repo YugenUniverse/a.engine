@@ -34,8 +34,8 @@ struct Mat {
     extra: vec4<f32>,     // x = unlit, y = style id, z = field light (1 ground, 2 grass), w = field surface (1 water, 2 soft)
     uv: vec4<f32>,        // xy = uv scale, z = alpha cutoff, w = soft ground depth
     glyph: vec4<f32>,     // surface glyphs: xy = cell size (world, box), z = jitter, w = gain
-    glyph2: vec4<f32>,    // x = first layer, y = count, z = mapping (0 off, 1 box, 2 along UVs)
-    glyph_uv: vec4<f32>,  // xy = glyph cells per UV unit
+    glyph2: vec4<f32>,    // x = first layer, y = count, z = mapping (0 off, 1 box, 2 along UVs, 3 screen)
+    glyph_uv: vec4<f32>,  // xy = glyph cells per UV unit (screen: glyph cell in pixels)
     ink: vec4<f32>,       // rgb glyph color multiplier
     paper: vec4<f32>,     // rgb background multiplier
     surf: vec4<f32>,      // field surfaces: rgb = sky color reflected (water); w = 1: no fog
@@ -330,6 +330,9 @@ fn hash2(p: vec2<f32>) -> f32 {
 
 // Where a pixel sits in its surface's glyph grid (in glyph cells).
 fn glyph_coords(i: VsOut, ln: vec3<f32>, m: Mat) -> vec2<f32> {
+    if (m.glyph2.z > 2.5) {
+        return i.clip.xy / max(m.glyph_uv.xy, vec2<f32>(1e-3));
+    }
     if (m.glyph2.z > 1.5) {
         return i.uv * m.glyph_uv.xy;
     }

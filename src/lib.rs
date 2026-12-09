@@ -21,6 +21,7 @@
 //! ```
 
 pub use ae_app as app;
+pub use ae_asset as asset;
 pub use ae_core as core;
 pub use ae_font as font;
 pub use ae_fx as fx;

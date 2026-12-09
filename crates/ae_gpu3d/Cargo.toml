@@ -9,6 +9,7 @@ ae_core = { path = "../ae_core" }
 ae_raster = { path = "../ae_raster" }
 ae_render = { path = "../ae_render" }
 ae_font = { path = "../ae_font" }
+ae_asset = { path = "../ae_asset" }
 wgpu = "31"
 pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }

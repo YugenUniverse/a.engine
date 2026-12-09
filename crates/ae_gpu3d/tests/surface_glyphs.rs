@@ -1,9 +1,9 @@
 //! Surface glyphs: world-anchored ASCII drawn in the pixel output.
 
 use ae_core::Rect;
-use ae_gpu3d::{GpuContext, Gpu3D};
+use ae_gpu3d::{Gpu3D, GpuContext};
 use ae_raster::glam::{Mat4, Vec3};
-use ae_raster::{Camera3D, Light, Material, Mesh, Projection, Style, SurfaceGlyphs};
+use ae_raster::{Camera3D, GlyphMapping, Light, Material, Mesh, Projection, Style, SurfaceGlyphs};
 use ae_render::gpu::{Image, headless_context, read_texture};
 
 const SIZE: (u32, u32) = (320, 200);
@@ -103,6 +103,24 @@ fn glyphs_are_anchored_to_the_surface() {
     assert!(varied > 2000, "the pattern is too uniform to test ({varied})");
     // Sub-pixel float differences only touch glyph edges slightly.
     assert!(worst <= 24, "the pattern slid on the surface (worst {worst}/255)");
+}
+
+/// Screen mapping is the opposite: glyphs stay on a fixed pixel grid and
+/// the surface slides under them, so an evenly lit wall looks the same
+/// wherever the camera is.
+#[test]
+fn screen_glyphs_stay_on_the_screen_grid() {
+    let Some(mut s) = setup() else { return };
+    let set = s.g.add_glyph_set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ").unwrap();
+    let glyphs = SurfaceGlyphs { jitter: 20.0, ..SurfaceGlyphs::new(set, 10.0) }.mapping(GlyphMapping::Screen);
+    let mat = Material { glyphs: Some(glyphs), ..gray() };
+    let a = layer(&mut s, &mat);
+    s.g.camera.position.x += 7.0 * 4.0 / SIZE.1 as f32;
+    let b = layer(&mut s, &mat);
+    let varied = (1..SIZE.0).filter(|&x| a.pixel(x, 100) != a.pixel(x - 1, 100)).count();
+    assert!(varied > 40, "the pattern is too uniform to test ({varied})");
+    let differ = a.rgba.chunks(4).zip(b.rgba.chunks(4)).filter(|(p, q)| p != q).count();
+    assert_eq!(differ, 0, "screen glyphs moved with the camera");
 }
 
 #[test]

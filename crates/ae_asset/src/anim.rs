@@ -1,0 +1,226 @@
+//! Skeletal animation: sample clips into poses, blend poses, and skin
+//! meshes with them.
+//!
+//! A [`Pose`] is one local [`Transform`] per node of a [`Model`]. Clips
+//! write into it ([`Animation::sample_into`]), poses blend
+//! ([`Pose::blend`]) for cross-fades, and [`Pose::skin_matrices`] turns it
+//! into the per-joint matrices a skinned mesh bends with (on the GPU, or on
+//! the CPU through [`skin_mesh`]).
+
+use ae_raster::Mesh;
+use ae_raster::glam::{Mat4, Quat, Vec3};
+
+use crate::model::{Animation, Channel, ChannelValues, Interpolation, Model, Primitive, Transform};
+
+/// Local transforms for every node of a model.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pose {
+    pub locals: Vec<Transform>,
+}
+
+impl Pose {
+    /// The model at rest (its nodes' own transforms).
+    pub fn rest(model: &Model) -> Self {
+        Self { locals: model.nodes.iter().map(|n| n.transform).collect() }
+    }
+
+    /// Mix toward `other` by `t` (0 = this pose, 1 = the other).
+    pub fn blend(&mut self, other: &Pose, t: f32) {
+        let t = t.clamp(0.0, 1.0);
+        for (a, b) in self.locals.iter_mut().zip(&other.locals) {
+            a.translation = a.translation.lerp(b.translation, t);
+            a.rotation = nlerp(a.rotation, b.rotation, t);
+            a.scale = a.scale.lerp(b.scale, t);
+        }
+    }
+
+    /// Model-space transform of every node.
+    pub fn world(&self, model: &Model) -> Vec<Mat4> {
+        let local: Vec<Mat4> = self.locals.iter().map(Transform::matrix).collect();
+        model.world_from_local(&local)
+    }
+
+    /// Per joint of `skin`: the matrix moving a bind-pose vertex (in the
+    /// skinned mesh's space) to where the pose puts it, in model space.
+    pub fn skin_matrices(&self, model: &Model, skin: usize) -> Vec<Mat4> {
+        let world = self.world(model);
+        Self::skin_matrices_from(model, skin, &world)
+    }
+
+    /// Same as [`Pose::skin_matrices`], from already computed world transforms.
+    pub fn skin_matrices_from(model: &Model, skin: usize, world: &[Mat4]) -> Vec<Mat4> {
+        let Some(s) = model.skins.get(skin) else { return Vec::new() };
+        s.joints
+            .iter()
+            .zip(&s.inverse_bind)
+            .map(|(&j, ib)| world.get(j).copied().unwrap_or(Mat4::IDENTITY) * *ib)
+            .collect()
+    }
+}
+
+impl Animation {
+    /// Write this clip at time `t` (seconds, looping) into `pose`. Nodes
+    /// the clip does not move keep their transform.
+    pub fn sample_into(&self, t: f32, pose: &mut Pose) {
+        let t = if self.duration > 0.0 { t.rem_euclid(self.duration) } else { 0.0 };
+        for c in &self.channels {
+            let Some(local) = pose.locals.get_mut(c.node) else { continue };
+            match &c.values {
+                ChannelValues::Translation(v) => local.translation = sample(c, v, t, Vec3::lerp),
+                ChannelValues::Rotation(v) => local.rotation = sample(c, v, t, nlerp).normalize(),
+                ChannelValues::Scale(v) => local.scale = sample(c, v, t, Vec3::lerp),
+            }
+        }
+    }
+
+    /// This clip at time `t` over the model's rest pose.
+    pub fn pose(&self, model: &Model, t: f32) -> Pose {
+        let mut pose = Pose::rest(model);
+        self.sample_into(t, &mut pose);
+        pose
+    }
+}
+
+/// Shortest-path normalized lerp (good enough between close keyframes).
+fn nlerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let b = if a.dot(b) < 0.0 { -b } else { b };
+    (a * (1.0 - t) + b * t).normalize()
+}
+
+fn sample<T>(c: &Channel, values: &[T], t: f32, lerp: fn(T, T, f32) -> T) -> T
+where
+    T: Copy + std::ops::Mul<f32, Output = T> + std::ops::Add<Output = T>,
+{
+    let times = &c.times;
+    let cubic = c.interpolation == Interpolation::CubicSpline;
+    // Cubic splines store (in-tangent, value, out-tangent) per key.
+    let value = |k: usize| if cubic { values[3 * k + 1] } else { values[k] };
+    let n = times.len().min(if cubic { values.len() / 3 } else { values.len() });
+    if n == 0 {
+        return values[0];
+    }
+    if n == 1 || t <= times[0] {
+        return value(0);
+    }
+    if t >= times[n - 1] {
+        return value(n - 1);
+    }
+    let k = times[..n].partition_point(|&x| x <= t) - 1;
+    let (t0, t1) = (times[k], times[k + 1]);
+    let dt = t1 - t0;
+    let u = if dt > 0.0 { (t - t0) / dt } else { 0.0 };
+    match c.interpolation {
+        Interpolation::Step => value(k),
+        Interpolation::Linear => lerp(value(k), value(k + 1), u),
+        Interpolation::CubicSpline => {
+            let (p0, m0) = (values[3 * k + 1], values[3 * k + 2] * dt);
+            let (p1, m1) = (values[3 * k + 4], values[3 * k + 3] * dt);
+            let (u2, u3) = (u * u, u * u * u);
+            p0 * (2.0 * u3 - 3.0 * u2 + 1.0) + m0 * (u3 - 2.0 * u2 + u) + p1 * (-2.0 * u3 + 3.0 * u2) + m1 * (u3 - u2)
+        }
+    }
+}
+
+/// A skinned primitive bent by joint matrices (from [`Pose::skin_matrices`]),
+/// on the CPU. Primitives without skin weights come back unchanged.
+pub fn skin_mesh(prim: &Primitive, joints: &[Mat4]) -> Mesh {
+    let mut mesh = prim.mesh.clone();
+    let Some(weights) = &prim.skin else { return mesh };
+    for (v, w) in mesh.vertices.iter_mut().zip(weights) {
+        let mut m = Mat4::ZERO;
+        for k in 0..4 {
+            if w.weights[k] > 0.0 {
+                m += joints.get(w.joints[k] as usize).copied().unwrap_or(Mat4::IDENTITY) * w.weights[k];
+            }
+        }
+        v.pos = m.transform_point3(v.pos);
+        v.normal = m.transform_vector3(v.normal).normalize_or(Vec3::Y);
+    }
+    mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fox() -> Model {
+        Model::load(format!("{}/../../assets/models/fox/fox.glb", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    fn skinned(model: &Model) -> (usize, &Primitive) {
+        let node = model.nodes.iter().find(|n| n.skin.is_some()).unwrap();
+        (node.skin.unwrap(), &model.meshes[node.mesh.unwrap()].primitives[0])
+    }
+
+    #[test]
+    fn rest_pose_skins_to_the_bind_mesh() {
+        let fox = fox();
+        let (skin, prim) = skinned(&fox);
+        let m = Pose::rest(&fox).skin_matrices(&fox, skin);
+        let bent = skin_mesh(prim, &m);
+        let worst =
+            bent.vertices.iter().zip(&prim.mesh.vertices).map(|(a, b)| a.pos.distance(b.pos)).fold(0.0, f32::max);
+        // Centimetre model: within a millimetre.
+        assert!(worst < 0.1, "rest pose moved a vertex by {worst}");
+    }
+
+    #[test]
+    fn walk_moves_the_legs_and_loops() {
+        let fox = fox();
+        let (skin, prim) = skinned(&fox);
+        let walk = fox.animation("Walk").unwrap();
+        let at = |t: f32| skin_mesh(prim, &walk.pose(&fox, t).skin_matrices(&fox, skin));
+        let a = at(0.0);
+        let b = at(walk.duration * 0.5);
+        let moved = a.vertices.iter().zip(&b.vertices).map(|(p, q)| p.pos.distance(q.pos)).fold(0.0, f32::max);
+        assert!(moved > 5.0, "half a stride apart, a leg should move (max {moved} cm)");
+        // One loop later: the same pose.
+        let c = at(walk.duration);
+        let back = a.vertices.iter().zip(&c.vertices).map(|(p, q)| p.pos.distance(q.pos)).fold(0.0, f32::max);
+        assert!(back < 0.05, "looping: {back}");
+        // Sampling in between is continuous (no jumps between frames).
+        // Moving 4x shorter time moves about 4x less: no jumps anywhere
+        // in the loop.
+        let step = |t: f32, dt: f32| {
+            let (p, q) = (at(t), at(t + dt));
+            p.vertices.iter().zip(&q.vertices).map(|(p, q)| p.pos.distance(q.pos)).fold(0.0, f32::max)
+        };
+        for i in 0..40 {
+            let t = walk.duration * i as f32 / 40.0;
+            let (long, short) = (step(t, 0.004), step(t, 0.001));
+            assert!(short < long * 0.5 + 0.01, "jump at {t}: {short} in 1 ms vs {long} in 4 ms");
+        }
+    }
+
+    #[test]
+    fn blend_goes_between_poses() {
+        let fox = fox();
+        let walk = fox.animation("Walk").unwrap().pose(&fox, 0.2);
+        let run = fox.animation("Run").unwrap().pose(&fox, 0.2);
+        let mut zero = walk.clone();
+        zero.blend(&run, 0.0);
+        assert_eq!(zero, walk);
+        let mut one = walk.clone();
+        one.blend(&run, 1.0);
+        for (a, b) in one.locals.iter().zip(&run.locals) {
+            assert!(a.translation.abs_diff_eq(b.translation, 1e-4));
+            assert!(a.rotation.abs_diff_eq(b.rotation, 1e-4) || a.rotation.abs_diff_eq(-b.rotation, 1e-4));
+        }
+    }
+
+    #[test]
+    fn cubic_spline_hits_its_keys() {
+        let c = Channel {
+            node: 0,
+            interpolation: Interpolation::CubicSpline,
+            times: vec![0.0, 1.0],
+            values: ChannelValues::Translation(vec![]),
+        };
+        // (in, value, out) per key: 0 → 10 with flat tangents.
+        let v = [Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::splat(10.0), Vec3::ZERO];
+        assert_eq!(sample(&c, &v, 0.0, Vec3::lerp), Vec3::ZERO);
+        assert_eq!(sample(&c, &v, 1.0, Vec3::lerp), Vec3::splat(10.0));
+        let mid = sample(&c, &v, 0.5, Vec3::lerp);
+        assert!(mid.abs_diff_eq(Vec3::splat(5.0), 1e-4), "{mid}");
+    }
+}

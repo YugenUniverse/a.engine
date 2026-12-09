@@ -167,6 +167,11 @@ pub enum GlyphMapping {
     /// From the mesh UVs (after `uv_scale`): `size` is a glyph's height
     /// in UV units. For surfaces that need glyphs to follow a layout.
     Uv,
+    /// On a fixed grid on the screen, like a font: `size` is a glyph's
+    /// height in output pixels (at full resolution). Rows stay level
+    /// whatever the surface does, and the surface slides under the grid as
+    /// it moves: the classic "ASCII shader" look on objects.
+    Screen,
 }
 
 /// Glyphs on a surface. Each glyph cell is lit at its center; that
@@ -177,7 +182,8 @@ pub enum GlyphMapping {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfaceGlyphs {
     pub set: GlyphSetId,
-    /// Glyph height in world units (`Box`) or UV units (`Uv`); the width
+    /// Glyph height in world units (`Box`, `Surface`), UV units (`Uv`) or
+    /// output pixels (`Screen`); the width
     /// follows the font's cell shape.
     pub size: f32,
     pub mapping: GlyphMapping,

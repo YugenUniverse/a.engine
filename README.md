@@ -15,6 +15,7 @@ cargo run --example colors                # colors, box styles, blocks, braille
 cargo run --example rogue_demo            # playable roguelike (M2 showcase)
 cargo run --release --example ascii_shader [model.obj]   # 3D scene in every ASCII mode, GPU by default (g: CPU)
 cargo run --release --example night_garden               # the M4 style test: a lantern-bearer walks a grassy hill to a mossy ruin round a fire under a glyph moon; follow camera from wide to close; arrows/wasd walk, 1 2 3 shots, c cinematic (GPU window)
+cargo run --release --example model_viewer [model.glb]  # M5: a glTF model with skeletal animation in fur glyphs (the Khronos Fox by default), clips cross-fading; 1 2 3 / tab clips, t glyphs (GPU window)
 cargo run --release --example meadow                     # night meadow: grass and a pond by a bonfire on one fluid field, crossing winds rolling in waves, a walking @ trampling, fireflies, glyph fire; x: crosswind, p: stone, e: shockwave (GPU window)
 cargo run --release --example bench3d                    # CPU vs GPU 3D → ASCII timings
 cargo run --release --example donut3d     # the classic spinning donut

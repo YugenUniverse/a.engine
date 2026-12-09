@@ -1,0 +1,9 @@
+[package]
+name = "ae_asset"
+description = "a.engine assets: glTF 2.0 models (meshes, materials, textures, hierarchy, skins, animations)"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ae_raster = { path = "../ae_raster" }
+gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names", "KHR_materials_unlit"] }

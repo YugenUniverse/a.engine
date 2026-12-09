@@ -1,0 +1,477 @@
+//! M5 first look: a glTF model with skeletal animation, in glyphs. The
+//! Khronos sample Fox (see assets/models/CREDITS.md) trots in a circle
+//! through grass under a low moon, cross-fading between its clips; its
+//! feet part the grass. Three looks for the model (t):
+//! - **screen** (default, the reference game's look): tiny glyphs in level
+//!   rows on a fixed screen grid, brightness picking each one, colored by
+//!   the texture; the dark side falls away to black.
+//! - **fur**: glyphs stuck to the skin (along its UVs), bending with it.
+//! - **plain**: the textured model, no glyphs.
+//!
+//!     cargo run --release --example model_viewer [path/to/model.glb]
+//!
+//! 1 / 2 / 3 (or tab): clip · t: look · [ / ]: glyph size · drag: orbit · wheel:
+//! zoom · , / .: this clip's pace (legs and ground speed together, so
+//! the feet stay planted) · - / +: slow motion / fast forward (all
+//! time) · space: pause · q: quit.
+//!
+//! The skeleton bends the mesh on the CPU each frame (fine for a few
+//! characters; GPU skinning is planned in M5). Needs the GPU window.
+
+use std::f32::consts::TAU;
+
+use aengine::asset::{Model, Pose, skin_mesh};
+use aengine::gpu3d::{
+    FieldLayers, FieldPush, GlyphSprite, Gpu3D, GpuModel, GrassLayer, GroundField, MeshId, SpriteBatch, SpriteStyle,
+    Wind,
+};
+use aengine::prelude::*;
+use aengine::raster::glam::{Mat4, Vec2, Vec3};
+use aengine::raster::{Follow, GlyphMapping, GlyphSetId, Light, Material, Mesh, Orbit, Shadow, SurfaceGlyphs};
+
+const FOX: &str = "assets/models/fox/fox.glb";
+/// Radius of the circle the model walks.
+/// (Wide: a 1.5 m fox running a tight circle looks like it skids.)
+const PATH: f32 = 5.0;
+/// Seconds to cross-fade between clips.
+const FADE: f32 = 0.35;
+const GRASS: usize = 40_000;
+/// Pace of the Fox's run clip (see `Viewer::new`).
+const RUN_PACE: f32 = 1.7;
+const LOOKS: [&str; 3] = ["screen", "fur", "plain"];
+
+/// What the loaded model needs from the renderer.
+struct Scene {
+    r: Gpu3D,
+    model: GpuModel,
+    ground: MeshId,
+    grass: SpriteBatch,
+    grass_set: GlyphSetId,
+    fur: GlyphSetId,
+    letters: GlyphSetId,
+    soil: GlyphSetId,
+}
+
+struct Viewer {
+    path: String,
+    model: Option<Model>,
+    /// Scale to metres.
+    scale: f32,
+    /// Per clip: ground speed (m/s) that keeps its feet from sliding, and
+    /// the lift (m) that puts its planted feet on the ground.
+    strides: Vec<(f32, f32)>,
+    /// Current lift, easing between clips like the speed.
+    lift: f32,
+    scene: Option<Scene>,
+    error: Option<String>,
+    clip: usize,
+    /// The clip fading out, its time, and the fade's progress (0..1).
+    previous: Option<(usize, f32)>,
+    fade: f32,
+    clip_t: f32,
+    speed: f32,
+    angle: f32,
+    rate: f32,
+    /// Per clip: playback pace (1 = as authored). Ground speed follows it.
+    pace: Vec<f32>,
+    /// 0 screen, 1 fur, 2 plain.
+    look: usize,
+    /// Screen glyph height in output pixels.
+    glyph_px: f32,
+    paused: bool,
+    camera: Follow,
+    drag: Option<Point>,
+    t: f32,
+}
+
+/// How a clip meets the ground, in model units: the speed the ground
+/// passes under its planted feet (moving the model at that speed keeps the
+/// feet from sliding), and the height its planted feet are at (to stand
+/// it on the ground: a gallop sinks lower than the rest pose).
+///
+/// In each sampled moment the feet on the ground are the vertices within a
+/// little of that moment's lowest point; moments with every foot in the
+/// air (the gallop's flight) don't count. The speed is their backward
+/// motion along the model's forward axis (+z), median over the loop.
+fn stride(model: &Model, clip: usize) -> (f32, f32) {
+    let Some(node) = model.nodes.iter().find(|n| n.skin.is_some() && n.mesh.is_some()) else { return (0.0, 0.0) };
+    let (skin, prim) = (node.skin.unwrap(), &model.meshes[node.mesh.unwrap()].primitives[0]);
+    let anim = &model.animations[clip];
+    let (lo, hi) = model.bounds();
+    let height = (hi.y - lo.y).max(1e-6);
+    if anim.duration <= 0.0 {
+        return (0.0, lo.y);
+    }
+    const STEPS: usize = 64;
+    let dt = anim.duration / STEPS as f32;
+    let at = |t: f32| skin_mesh(prim, &anim.pose(model, t).skin_matrices(model, skin));
+    let frames: Vec<Mesh> = (0..STEPS).map(|i| at(i as f32 * dt)).collect();
+    let low = |m: &Mesh| m.vertices.iter().map(|v| v.pos.y).fold(f32::MAX, f32::min);
+    let lows: Vec<f32> = frames.iter().map(low).collect();
+    let lowest = lows.iter().copied().fold(f32::MAX, f32::min);
+    let (mut speeds, mut grounds) = (Vec::new(), Vec::new());
+    for (i, f) in frames.iter().enumerate() {
+        if lows[i] > lowest + height * 0.04 {
+            continue; // in the air
+        }
+        grounds.push(lows[i]);
+        // A short step ahead, for the velocity at this moment.
+        let ahead = at(i as f32 * dt + dt * 0.25);
+        for (a, b) in f.vertices.iter().zip(&ahead.vertices) {
+            if a.pos.y < lows[i] + height * 0.015 {
+                speeds.push(-(b.pos.z - a.pos.z) / (dt * 0.25));
+            }
+        }
+    }
+    let median = |v: &mut Vec<f32>| {
+        v.sort_by(f32::total_cmp);
+        v.get(v.len() / 2).copied().unwrap_or(0.0)
+    };
+    let ground = if grounds.is_empty() { lo.y } else { median(&mut grounds) };
+    let s = median(&mut speeds);
+    // Standing clips shuffle a little: that's zero.
+    (if s < height * 0.05 { 0.0 } else { s }, ground)
+}
+
+impl Viewer {
+    fn new(path: String) -> Self {
+        let orbit =
+            Orbit { distance: 4.0, yaw: 0.6, pitch: -0.35, min_distance: 0.8, max_distance: 20.0, ..Orbit::default() };
+        let mut camera = Follow::new(orbit);
+        camera.lag = 0.25;
+        let mut v = Self {
+            path,
+            model: None,
+            scale: 1.0,
+            lift: 0.0,
+            strides: Vec::new(),
+            scene: None,
+            error: None,
+            clip: 0,
+            previous: None,
+            fade: 1.0,
+            clip_t: 0.0,
+            speed: 0.0,
+            angle: 0.0,
+            rate: 1.0,
+            pace: Vec::new(),
+            look: 0,
+            glyph_px: 9.0,
+            paused: false,
+            camera,
+            drag: None,
+            t: 0.0,
+        };
+        match Model::load(&v.path) {
+            Ok(m) => {
+                // Fit about a metre tall model whatever its units.
+                let (lo, hi) = m.bounds();
+                let size = (hi - lo).max_element().max(1e-6);
+                v.scale = if size > 20.0 { 0.01 } else { 1.0 };
+                v.lift = -lo.y * v.scale;
+                v.strides = (0..m.animations.len())
+                    .map(|c| {
+                        let (speed, ground) = stride(&m, c);
+                        (speed * v.scale, -ground * v.scale)
+                    })
+                    .collect();
+                // The Fox's run is authored slow (a lazy lope at 1x): 1.7x
+                // reads as a run, tuned by eye.
+                v.pace = m
+                    .animations
+                    .iter()
+                    .map(|a| if v.path == FOX && a.name == "Run" { RUN_PACE } else { 1.0 })
+                    .collect();
+                // Start on the walk if there is one.
+                v.clip = m.animations.iter().position(|a| a.name.eq_ignore_ascii_case("walk")).unwrap_or(0);
+                (v.speed, v.lift) = v.strides.get(v.clip).copied().unwrap_or((0.0, v.lift));
+                v.model = Some(m);
+            }
+            Err(e) => v.error = Some(e),
+        }
+        v
+    }
+
+    fn set_clip(&mut self, clip: usize) {
+        let Some(m) = &self.model else { return };
+        if clip >= m.animations.len() || clip == self.clip {
+            return;
+        }
+        self.previous = Some((self.clip, self.clip_t));
+        self.fade = 0.0;
+        // Start the new clip at the same point of its cycle (gaits begin
+        // on the same footfall), so the legs don't scramble in the fade.
+        let (old, new) = (m.animations[self.clip].duration, m.animations[clip].duration);
+        let phase = if old > 0.0 { (self.clip_t / old).fract() } else { 0.0 };
+        self.clip = clip;
+        self.clip_t = phase * new;
+    }
+
+    fn pose(&self, m: &Model) -> Pose {
+        if m.animations.is_empty() {
+            return Pose::rest(m);
+        }
+        let mut pose = m.animations[self.clip].pose(m, self.clip_t);
+        if let Some((prev, t)) = self.previous {
+            let from = m.animations[prev].pose(m, t);
+            let mut mixed = from;
+            mixed.blend(&pose, smooth(self.fade));
+            pose = mixed;
+        }
+        pose
+    }
+
+    /// Where the model stands and which way it faces.
+    fn placement(&self) -> (Vec3, Vec3) {
+        let a = self.angle;
+        let pos = Vec3::new(PATH * a.cos(), 0.0, PATH * a.sin());
+        (pos, Vec3::new(-a.sin(), 0.0, a.cos()))
+    }
+}
+
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+impl Scene {
+    fn new(mut r: Gpu3D, model: &Model) -> Result<Self, String> {
+        let grass_set = r.add_glyph_set_ordered("\\|/(|)`!'", 0.4)?;
+        let fur = r.add_glyph_set_weighted(" .,:;~-=+*#%", 1.3)?;
+        // Sparse to dense, letters in the middle like the reference.
+        let letters = r.add_glyph_set_weighted(" .:-=+*xzcvunroaesdbpq08&$#@", 1.4)?;
+        let soil = r.add_glyph_set_weighted(" .,'`:;", 1.0)?;
+        let mut rng = Rng::new(5);
+        let grass: Vec<GlyphSprite> = (0..GRASS)
+            .map(|_| {
+                let (a, d) = (rng.f32() * TAU, 9.0 * rng.f32().sqrt());
+                let shade = rng.range_f32(0.5, 1.2);
+                GlyphSprite {
+                    pos: Vec3::new(d * a.cos(), 0.0, d * a.sin()),
+                    size: rng.range_f32(0.12, 0.26),
+                    color: Vec3::new(0.15, 0.4, 0.13) * shade,
+                    phase: rng.f32(),
+                    glyph: (rng.f32() * 3.0) as u32,
+                }
+            })
+            .collect();
+        let mut ground = Mesh::cylinder(10.0, 0.1, 64);
+        ground.transform(Mat4::from_translation(Vec3::Y * -0.1));
+        Ok(Self {
+            model: r.upload_model(model),
+            ground: r.upload(&ground),
+            grass: r.upload_sprites(&grass),
+            r,
+            grass_set,
+            fur,
+            letters,
+            soil,
+        })
+    }
+}
+
+impl Game for Viewer {
+    fn update(&mut self, ctx: &mut Ctx) {
+        if self.scene.is_none() && self.error.is_none() {
+            let model = self.model.as_ref().expect("loaded or errored");
+            match ctx.gpu().map(Gpu3D::with_context) {
+                Some(Ok(r)) => match Scene::new(r, model) {
+                    Ok(s) => self.scene = Some(s),
+                    Err(e) => self.error = Some(e),
+                },
+                Some(Err(e)) => self.error = Some(e),
+                None => self.error = Some("model_viewer needs the GPU window (run without --term)".into()),
+            }
+        }
+        if ctx.pressed_any(&[Key::Char('q'), Key::Escape]) {
+            ctx.quit();
+        }
+        let clips = self.model.as_ref().map_or(0, |m| m.animations.len());
+        for (i, k) in ['1', '2', '3', '4', '5', '6', '7', '8', '9'].into_iter().enumerate() {
+            if ctx.pressed(Key::Char(k)) {
+                self.set_clip(i);
+            }
+        }
+        if ctx.pressed(Key::Tab) && clips > 0 {
+            self.set_clip((self.clip + 1) % clips);
+        }
+        if ctx.pressed(Key::Char('t')) {
+            self.look = (self.look + 1) % LOOKS.len();
+        }
+        if ctx.pressed(Key::Char('[')) {
+            self.glyph_px = (self.glyph_px - 1.0).max(4.0);
+        }
+        if ctx.pressed(Key::Char(']')) {
+            self.glyph_px = (self.glyph_px + 1.0).min(24.0);
+        }
+        if ctx.pressed(Key::Char('-')) {
+            self.rate = (self.rate / 1.5).max(0.1);
+        }
+        if ctx.pressed_any(&[Key::Char('+'), Key::Char('=')]) {
+            self.rate = (self.rate * 1.5).min(3.0);
+        }
+        if let Some(p) = self.pace.get_mut(self.clip) {
+            if ctx.pressed(Key::Char(',')) {
+                *p = (*p / 1.1).max(0.3);
+            }
+            if ctx.pressed(Key::Char('.')) {
+                *p = (*p * 1.1).min(4.0);
+            }
+        }
+        if ctx.pressed(Key::Char(' ')) {
+            self.paused = !self.paused;
+        }
+        for e in ctx.events() {
+            let Event::Mouse(m) = e else { continue };
+            match m.kind {
+                MouseKind::Down(MouseButton::Left) => self.drag = Some(m.pos),
+                MouseKind::Drag(MouseButton::Left) => {
+                    if let Some(last) = self.drag {
+                        let d = m.pos - last;
+                        self.camera.orbit.rotate(d.x as f32 * 0.03, -d.y as f32 * 0.05);
+                    }
+                    self.drag = Some(m.pos);
+                }
+                MouseKind::Up(_) => self.drag = None,
+                MouseKind::ScrollUp => self.camera.zoom_by(1.0 / 1.15),
+                MouseKind::ScrollDown => self.camera.zoom_by(1.15),
+                _ => {}
+            }
+        }
+        self.camera.orbit.pitch = self.camera.orbit.pitch.clamp(-1.4, -0.03);
+        let dt = if self.paused { 0.0 } else { ctx.dt().min(0.1) * self.rate };
+        self.t += dt;
+        let pace = |c: usize| self.pace.get(c).copied().unwrap_or(1.0);
+        self.clip_t += dt * pace(self.clip);
+        if let Some((prev, t)) = &mut self.previous {
+            *t += dt * pace(*prev);
+        }
+        self.fade = (self.fade + dt / FADE).min(1.0);
+        if self.fade >= 1.0 {
+            self.previous = None;
+        }
+        // Ground speed eases toward the clip's, matching the cross-fade.
+        let (goal, lift) = self.strides.get(self.clip).copied().unwrap_or((0.0, self.lift));
+        let goal = goal * pace(self.clip);
+        let ease = 1.0 - (-dt / (FADE * 0.6)).exp();
+        self.speed += (goal - self.speed) * ease;
+        self.lift += (lift - self.lift) * ease;
+        self.angle += self.speed * dt / PATH;
+        let (pos, ahead) = self.placement();
+        self.camera.track(pos + Vec3::Y * 0.35, Some(ahead));
+        self.camera.turn = 0.0;
+        self.camera.update(ctx.dt());
+    }
+
+    fn draw(&mut self, ctx: &Ctx, s: &mut Grid) {
+        s.fill(s.rect(), Cell::TRANSPARENT);
+        if let Some(e) = &self.error {
+            s.print(pt(2, 1), e, Rgba::WHITE, rgb(120, 20, 20));
+            return;
+        }
+        let Some(px) = ctx.layer_px() else { return };
+        let Some(layer) = self.render(s.rect(), px) else { return };
+        ctx.set_backdrop(Some(layer));
+        let Some(m) = &self.model else { return };
+        let clips: Vec<String> = m
+            .animations
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let name = if a.name.is_empty() { format!("clip {}", i + 1) } else { a.name.clone() };
+                if i == self.clip {
+                    format!("[#fff]{}[/] [#8cf]{name}[/]", i + 1)
+                } else {
+                    format!("[#fff]{}[/] {name}", i + 1)
+                }
+            })
+            .collect();
+        let status = format!(
+            " model viewer · [#fff]{}[/] fps · {} · {} triangles · {:.1} m/s · pace [#8cf]{:.2}x[/] · time [#8cf]{:.2}x[/]",
+            ctx.fps().round(),
+            self.path,
+            m.meshes.iter().flat_map(|x| &x.primitives).map(|p| p.mesh.triangle_count()).sum::<usize>(),
+            self.speed,
+            self.pace.get(self.clip).copied().unwrap_or(1.0),
+            self.rate,
+        );
+        let keys = format!(
+            " clip: {} · [#fff]tab[/] next · [#fff]t[/] look [#8cf]{}[/] · [#fff][ ][/] glyph [#8cf]{}px[/] · [#fff]drag[/] orbit · [#fff]wheel[/] zoom · \
+             [#fff], .[/] pace · [#fff]- +[/] time · [#fff]space[/] pause · [#fff]q[/] quit ",
+            clips.join(" "),
+            LOOKS[self.look],
+            self.glyph_px,
+        );
+        let bar = Rect::new(0, 0, s.width(), 2);
+        s.fill(bar, Cell::new(' ', Rgba::WHITE, Rgba::new(0, 0, 0, 160)));
+        s.print_markup(pt(1, 0), &status, rgb(170, 180, 200), Rgba::TRANSPARENT);
+        s.print_markup(pt(1, 1), &keys, rgb(140, 150, 170), Rgba::TRANSPARENT);
+    }
+}
+
+impl Viewer {
+    fn render(&mut self, view: Rect, px: (u32, u32)) -> Option<aengine::gpu3d::Layer> {
+        let model = self.model.as_ref()?;
+        let pose = self.pose(model);
+        let (pos, ahead) = self.placement();
+        let sc = self.scene.as_mut()?;
+        let r = &mut sc.r;
+        self.camera.apply(&mut r.camera);
+        r.fit_pixels(view, px);
+        r.time = self.t;
+        r.winds = vec![Wind { strength: 0.25, ..Wind::default() }];
+        r.lights =
+            vec![Light::Directional { dir: Vec3::new(0.4, -0.6, 0.7).normalize(), color: Vec3::new(0.75, 0.8, 1.0) }];
+        r.ambient = Vec3::new(0.12, 0.13, 0.2);
+        r.shadow = Some(Shadow { center: pos, radius: 5.0, resolution: 1024, ..Shadow::default() });
+        r.field = Some(GroundField {
+            center: Vec2::new(pos.x, pos.z),
+            size: 14.0,
+            resolution: 256,
+            grass: GrassLayer { recovery: 0.25, ..GrassLayer::default() },
+            ..GroundField::default()
+        });
+        r.push_field(FieldPush::radial(Vec2::new(pos.x, pos.z), 0.35, 5.0).on(FieldLayers::GRASS));
+
+        r.begin(Vec3::new(0.02, 0.025, 0.05));
+        let sg = |set, size| SurfaceGlyphs::new(set, size);
+        r.draw(
+            sc.ground,
+            Mat4::IDENTITY,
+            &Material {
+                specular: 0.0,
+                field_lit: true,
+                glyphs: Some(sg(sc.soil, 0.1).jitter(1.5).colors(Vec3::splat(1.3), Vec3::splat(0.35))),
+                ..Material::color(Vec3::new(0.16, 0.24, 0.12))
+            },
+        );
+        let yaw = ahead.x.atan2(ahead.z);
+        let placement = Mat4::from_translation(pos + Vec3::Y * self.lift)
+            * Mat4::from_rotation_y(yaw)
+            * Mat4::from_scale(Vec3::splat(self.scale));
+        let glyphs = match self.look {
+            // Level rows on the screen grid; no paper, so shade is empty.
+            0 => Some(
+                sg(sc.letters, self.glyph_px)
+                    .mapping(GlyphMapping::Screen)
+                    .jitter(1.5)
+                    .colors(Vec3::splat(1.6), Vec3::ZERO),
+            ),
+            // Fur glyphs follow the skin's UVs, so they ride along as it bends.
+            1 => Some(sg(sc.fur, 0.03).mapping(GlyphMapping::Surface).jitter(2.0)),
+            _ => None,
+        };
+        r.draw_model_posed(&sc.model, model, &pose, placement, |m| Material { glyphs, ..*m });
+        r.draw_sprite_batch(sc.grass, &SpriteStyle::grass(sc.grass_set, 3));
+        Some(r.render_layer())
+    }
+}
+
+fn main() -> std::io::Result<()> {
+    let path = std::env::args().nth(1).unwrap_or_else(|| FOX.to_string());
+    let config =
+        Config {
+            title: "a.engine · model viewer".into(), cols: 160, rows: 50, fit_window: true, ..Default::default()
+        };
+    aengine::run(config, Viewer::new(path))
+}

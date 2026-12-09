@@ -335,6 +335,17 @@ Measured on the dev machine (Intel UHD 620, GL), 64 meshes, `cargo run --release
 Scene rendering plus readback is about 4 ms at 1920×540 px. Drawing cells straight from GPU memory (a device shared with the window backend) would remove the readback wait. That is postponed: the pipeline already fits the frame budget at the target sizes.
 
 **M5: Assets and animation**
+
+Progress:
+- [x] **glTF 2.0 import (`ae_asset::Model`).** Meshes (positions, normals, UVs, vertex colors), materials (base color, emissive, alpha cutout, double-sided, unlit; roughness maps to the highlight), textures, the node hierarchy, skins and animation clips (step, linear and cubic-spline keys). Uses the `gltf` crate. Test models: the Khronos Fox and Rigged Figure in `assets/models/` (credits in `CREDITS.md`).
+- [x] **Models on the GPU.** `Gpu3D::upload_model`, `draw_model`, `draw_model_with` (restyle each material, e.g. add surface glyphs, keeping its texture), and `update_mesh` (rewrites the vertices in place; glyph sizes stay those of the first upload so surface glyphs don't swim as a mesh bends).
+- [x] **Skeletal animation on the CPU (`ae_asset::Pose`).** Sample clips (looping), blend poses for cross-fades, joint matrices, `skin_mesh`. `Gpu3D::draw_model_posed` skins on the CPU each frame and writes the result into the model's meshes: fine for a few characters. One pose per `GpuModel` per frame: upload once per character.
+- [x] **`model_viewer` example.** The Fox trots a circle through grass in fur glyphs, cross-fading between clips; ground speed comes from the clip's planted feet so they don't slide. Takes any `.glb` path.
+- [x] **Screen glyphs (`GlyphMapping::Screen`), the reference look on objects.** In the reference game, objects (the character, stones, roofs) are drawn as tiny glyphs in level rows on a fixed screen grid: rows stay level on a leaning stone, brightness picks each glyph (letters in the middle of the ramp), the texture colors it, the dark side falls to black. `size` is the glyph height in output pixels (kept under dynamic resolution). Default look in `model_viewer`.
+- [ ] **GPU skinning (next).** Joint matrices in a storage buffer per drawn instance; joints and weights as extra vertex attributes; the vertex shader blends the matrices. Removes the CPU cost and the one-pose-per-upload limit, so many animated characters can share one upload (and instancing works for crowds). Keep `skin_mesh` as the reference the GPU result is tested against.
+- [ ] Animation events (footsteps), root motion, a clip player with layers and masks.
+
+Plan:
 - `ae_asset`: an asset manager with handles, async loading, hot reload of textures, models and shaders, and baked caches.
 - glTF 2.0 import: meshes, PBR materials, textures, scene hierarchy, cameras and lights.
 - Skeletal animation: skinning on the GPU, clips, blending and cross-fades, events (footsteps), root motion.
