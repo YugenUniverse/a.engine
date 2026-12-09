@@ -33,6 +33,9 @@ const MAX_SAMPLES: usize = 64;
 
 pub struct AsciiPass {
     pipeline: wgpu::ComputePipeline,
+    edge_pipeline: wgpu::ComputePipeline,
+    edges: wgpu::Buffer,
+    edges_cap: usize,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
     ramp: wgpu::Buffer,
@@ -99,6 +102,7 @@ impl AsciiPass {
                 buf(3, true),
                 buf(4, true),
                 buf(5, false),
+                buf(6, false),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -106,14 +110,18 @@ impl AsciiPass {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("ae ascii"),
-            layout: Some(&pl),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let make = |entry| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let pipeline = make("main");
+        let edge_pipeline = make("edges_main");
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ae ascii params"),
             size: std::mem::size_of::<Params>() as u64,
@@ -123,6 +131,9 @@ impl AsciiPass {
         let cells_cap = 1;
         Self {
             pipeline,
+            edge_pipeline,
+            edges: storage_buf(device, "ae ascii edges", 16, wgpu::BufferUsages::empty()),
+            edges_cap: 1,
             layout,
             params,
             ramp: storage_buf(device, "ae ascii ramp", 64 * 4, wgpu::BufferUsages::empty()),
@@ -236,6 +247,11 @@ impl AsciiPass {
                 mapped_at_creation: false,
             });
         }
+        let pixels = (raster_size.0 * raster_size.1) as usize;
+        if mode == Mode::Edges && pixels > self.edges_cap {
+            self.edges_cap = pixels.next_power_of_two();
+            self.edges = storage_buf(device, "ae ascii edges", self.edges_cap * 16, wgpu::BufferUsages::empty());
+        }
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ae ascii"),
             layout: &self.layout,
@@ -246,13 +262,18 @@ impl AsciiPass {
                 wgpu::BindGroupEntry { binding: 3, resource: self.ramp.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: self.glyphs.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: self.cells.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: self.edges.as_entire_binding() },
             ],
         });
         {
             let mut pass = encoder
                 .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ae ascii"), timestamp_writes: None });
-            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind, &[]);
+            if mode == Mode::Edges {
+                pass.set_pipeline(&self.edge_pipeline);
+                pass.dispatch_workgroups(raster_size.0.div_ceil(8), raster_size.1.div_ceil(8), 1);
+            }
+            pass.set_pipeline(&self.pipeline);
             pass.dispatch_workgroups(cols.div_ceil(8), rows.div_ceil(8), 1);
         }
         let bytes = (n * std::mem::size_of::<CellOut>()) as u64;

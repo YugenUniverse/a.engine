@@ -42,6 +42,8 @@ struct CellOut {
 @group(0) @binding(3) var<storage, read> ramp: array<u32>;
 @group(0) @binding(4) var<storage, read> glyphs: array<f32>;   // per glyph: char bits, mean, sx*sy coverage
 @group(0) @binding(5) var<storage, read_write> cells: array<CellOut>;
+// Per-pixel edge data from `edges_main` (strength, structure tensor xx, yy, xy).
+@group(0) @binding(6) var<storage, read_write> edge_buf: array<vec4<f32>>;
 
 const LUM: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 const QUADRANTS: array<u32, 16> = array<u32, 16>(
@@ -275,12 +277,12 @@ fn edge_cell(idx: u32, cx: u32, cy: u32) -> bool {
     var covered = 0u;
     for (var y = cy * sy; y < (cy + 1u) * sy; y = y + 1u) {
         for (var x = cx * sx; x < (cx + 1u) * sx; x = x + 1u) {
-            let e = edge_px(x, y);
-            if (e.strength > 1.0) {
+            let e = edge_buf[y * p.counts.y + x];
+            if (e.x > 1.0) {
                 count = count + 1u;
-                xx = xx + e.xx;
-                yy = yy + e.yy;
-                xy = xy + e.xy;
+                xx = xx + e.y;
+                yy = yy + e.z;
+                xy = xy + e.w;
             }
             let t = texel(x, y);
             if (t.a > 0.0) {
@@ -468,6 +470,15 @@ fn shape_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32) {
     write(idx, best_ch, glyph_fg(c, tone(c)), cell_bg(c));
 }
 
+// Pass 1 (edges mode only): one invocation per G-buffer pixel.
+@compute @workgroup_size(8, 8)
+fn edges_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.counts.y || id.y >= p.counts.z) { return; }
+    let e = edge_px(id.x, id.y);
+    edge_buf[id.y * p.counts.y + id.x] = vec4<f32>(e.strength, e.xx, e.yy, e.xy);
+}
+
+// Pass 2: one invocation per cell.
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let cols = u32(p.view.z);

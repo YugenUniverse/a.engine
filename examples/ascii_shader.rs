@@ -14,10 +14,10 @@ use std::sync::Arc;
 
 use aengine::gpu3d::{Gpu3D, MeshId};
 use aengine::prelude::*;
-use aengine::raster::glam::{Mat4, Vec3};
+use aengine::raster::glam::{Mat4, Vec2, Vec3, Vec4};
 use aengine::raster::{
     Background, Camera3D, ColorStyle, GlyphSet, Light, Material, Mesh, Mode, Orbit, Projection, Renderer3D, Style,
-    ascii,
+    Texture, TextureId, ascii,
 };
 
 struct Object {
@@ -39,6 +39,7 @@ struct Shader {
     r3d: Renderer3D,
     gpu: Option<Gpu>,
     use_gpu: bool,
+    textured: bool,
     orbit: Orbit,
     objects: Vec<Object>,
     floor: Mesh,
@@ -53,6 +54,42 @@ struct Shader {
 }
 
 const PANEL_W: i32 = 30;
+const TILES: TextureId = TextureId(0);
+const CRATE: TextureId = TextureId(1);
+
+/// Cheap hash noise in 0..1 for procedural textures.
+fn hash(x: usize, y: usize) -> f32 {
+    let mut h = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    (h ^ (h >> 16)) as f32 / u32::MAX as f32
+}
+
+/// Stone floor tiles with dark grout.
+fn tile_texture() -> Texture {
+    Texture::from_fn(32, 32, |x, y| {
+        let grout = x % 16 < 1 || y % 16 < 1;
+        let shade = if grout { 0.25 } else { 0.75 + 0.25 * hash(x / 16 + (y / 16) * 7, 1) - 0.1 * hash(x, y) };
+        Vec4::new(shade, shade * 0.97, shade * 0.92, 1.0)
+    })
+}
+
+/// A wooden crate: planks with a frame.
+fn crate_texture() -> Texture {
+    Texture::from_fn(32, 32, |x, y| {
+        let frame = !(4..28).contains(&x) || !(4..28).contains(&y);
+        let diagonal = (x as i32 - y as i32).abs() <= 2; // the brace across the face
+        let seam = (y % 8) < 2;
+        let grain = 0.6 + 0.15 * hash(x / 3, y);
+        let k = if frame || diagonal {
+            1.0
+        } else if seam {
+            0.15
+        } else {
+            grain
+        };
+        Vec4::new(k, 0.72 * k, 0.42 * k, 1.0)
+    })
+}
 
 impl Shader {
     fn new(obj_path: Option<String>) -> Self {
@@ -113,6 +150,11 @@ impl Shader {
         let mut r3d = Renderer3D::new(1, 1, 1.0);
         r3d.ambient = Vec3::splat(0.12);
         r3d.camera = Camera3D::default();
+        // Textures go to both renderers in the same order, so ids match.
+        let textures = [tile_texture(), crate_texture()];
+        for t in &textures {
+            r3d.add_texture(t.clone());
+        }
         let style = Style {
             mode: Mode::Edges,
             glyphs: Some(Arc::new(GlyphSet::ascii(Mode::Shapes.sub().0 as usize, Mode::Shapes.sub().1 as usize))),
@@ -121,6 +163,9 @@ impl Shader {
         let floor = Mesh::plane(12.0, 12);
         let gpu = match Gpu3D::new() {
             Ok(mut r) => {
+                for t in &textures {
+                    r.add_texture(t);
+                }
                 let meshes =
                     std::iter::once(&floor).chain(objects.iter().map(|o| &o.mesh)).map(|m| r.upload(m)).collect();
                 Some(Gpu { r, meshes })
@@ -133,6 +178,7 @@ impl Shader {
         Self {
             r3d,
             use_gpu: gpu.is_some(),
+            textured: true,
             gpu,
             orbit: Orbit {
                 distance: 6.8,
@@ -198,6 +244,9 @@ impl Game for Shader {
         }
         if ctx.pressed(Key::Char('E')) {
             self.style.exposure = (self.style.exposure / 1.2).max(0.1);
+        }
+        if ctx.pressed(Key::Char('t')) {
+            self.textured = !self.textured;
         }
         if ctx.pressed(Key::Char('g')) && self.gpu.is_some() {
             self.use_gpu = !self.use_gpu;
@@ -269,13 +318,21 @@ impl Game for Shader {
                 range: 7.0,
             },
         ];
-        let floor_mat = Material { specular: 0.0, ..Material::color(Vec3::splat(0.22)) };
+        let mut floor_mat = Material { specular: 0.0, ..Material::color(Vec3::splat(0.22)) };
+        if self.textured {
+            floor_mat = Material { texture: Some(TILES), uv_scale: Vec2::splat(6.0), ..floor_mat };
+            floor_mat.color = Vec3::splat(0.45);
+        }
         let mats: Vec<(Mat4, Material)> = self
             .objects
             .iter()
             .enumerate()
             .map(|(i, o)| {
                 let mut mat = o.material;
+                if self.textured && o.name == "cube" {
+                    mat.texture = Some(CRATE);
+                    mat.color = Vec3::ONE;
+                }
                 if self.hover == Some(i) {
                     mat.emissive = Vec3::splat(0.25);
                 }
@@ -346,6 +403,7 @@ impl Game for Shader {
             format!("[#fff]e E[/] expo   [#8cf]{:.2}[/]", self.style.exposure),
             format!("[#fff]o[/] proj    [#8cf]{proj}[/]"),
             format!("[#fff]g[/] render  [#8cf]{}[/]", if self.use_gpu { "gpu" } else { "cpu" }),
+            format!("[#fff]t[/] texture [#8cf]{}[/]", if self.textured { "on" } else { "off" }),
             String::new(),
             "[#fff]drag[/] orbit".into(),
             "[#fff]wheel[/] zoom".into(),

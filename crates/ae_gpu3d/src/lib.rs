@@ -7,7 +7,7 @@
 use ae_core::{Grid, Point, Rect};
 use ae_raster::ascii::Style;
 use ae_raster::glam::{Mat3, Mat4, Vec3};
-use ae_raster::{Camera3D, Light, Material, Mesh, Raster, Ray};
+use ae_raster::{Camera3D, Light, Material, Mesh, Raster, Ray, Texture, TextureId};
 use bytemuck::{Pod, Zeroable};
 
 mod ascii_pass;
@@ -72,6 +72,7 @@ struct MaterialRaw {
     color: [f32; 4],
     emissive: [f32; 4],
     extra: [f32; 4],
+    uv: [f32; 4],
 }
 
 impl MaterialRaw {
@@ -80,6 +81,7 @@ impl MaterialRaw {
             color: [m.color.x, m.color.y, m.color.z, m.specular],
             emissive: [m.emissive.x, m.emissive.y, m.emissive.z, m.shininess],
             extra: [if m.unlit { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            uv: [m.uv_scale.x, m.uv_scale.y, m.alpha_cutoff, 0.0],
         }
     }
 }
@@ -95,6 +97,7 @@ struct DrawCmd {
     first_instance: u32,
     count: u32,
     double_sided: bool,
+    texture: Option<TextureId>,
 }
 
 /// GPU scene renderer. One per view; it owns its own device so it also
@@ -128,6 +131,11 @@ pub struct Gpu3D {
     materials: Vec<MaterialRaw>,
     draws: Vec<DrawCmd>,
     ascii: AsciiPass,
+    tex_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    /// Bind groups for registered textures; `white` stands in for none.
+    textures: Vec<wgpu::BindGroup>,
+    white: wgpu::BindGroup,
 }
 
 impl Gpu3D {
@@ -185,9 +193,39 @@ impl Gpu3D {
                 storage(2),
             ],
         });
+        let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ae texture"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ae texture"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ae scene"),
-            bind_group_layouts: &[Some(&bind_layout)],
+            bind_group_layouts: &[Some(&bind_layout), Some(&tex_layout)],
             immediate_size: 0,
         });
         let vertex_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2];
@@ -262,6 +300,7 @@ impl Gpu3D {
         );
         let bind = Self::make_bind(&device, &bind_layout, &globals, &lights_buf, &materials_buf);
         let ascii = AsciiPass::new(&device);
+        let white = make_texture(&device, &queue, &tex_layout, &sampler, &Texture::solid(ae_raster::glam::Vec4::ONE));
         Self {
             device,
             queue,
@@ -291,6 +330,10 @@ impl Gpu3D {
             materials: Vec::new(),
             draws: Vec::new(),
             ascii,
+            tex_layout,
+            sampler,
+            textures: Vec::new(),
+            white,
         }
     }
 
@@ -348,6 +391,15 @@ impl Gpu3D {
         });
         self.meshes.push(GpuMesh { vertices, indices: ibuf, index_count: indices.len() as u32 });
         MeshId(self.meshes.len() as u32 - 1)
+    }
+
+    /// Put a texture on the GPU (with mipmaps) for materials to use. Ids
+    /// count up from 0 like `Renderer3D::add_texture`, so registering the
+    /// same textures in the same order lets both share materials.
+    pub fn add_texture(&mut self, texture: &Texture) -> TextureId {
+        let bind = make_texture(&self.device, &self.queue, &self.tex_layout, &self.sampler, texture);
+        self.textures.push(bind);
+        TextureId(self.textures.len() as u32 - 1)
     }
 
     /// Size the G-buffer for `view` at `sub` pixels per cell (`cell_aspect`
@@ -418,6 +470,7 @@ impl Gpu3D {
             first_instance: first,
             count: models.len() as u32,
             double_sided: material.double_sided,
+            texture: material.texture,
         });
     }
 
@@ -523,6 +576,8 @@ impl Gpu3D {
                 continue;
             }
             pass.set_pipeline(if d.double_sided { &self.pipe_double } else { &self.pipe_cull });
+            let tex = d.texture.and_then(|t| self.textures.get(t.0 as usize)).unwrap_or(&self.white);
+            pass.set_bind_group(1, tex, &[]);
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             let start = d.first_instance as u64 * stride;
             pass.set_vertex_buffer(1, self.instances_buf.slice(start..start + d.count as u64 * stride));
@@ -611,4 +666,52 @@ impl Gpu3D {
         let y = (1.0 - ndc.y) / 2.0 * self.view.h as f32;
         Some(self.view.pos() + Point::new(x.floor() as i32, y.floor() as i32))
     }
+}
+
+fn make_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    texture: &Texture,
+) -> wgpu::BindGroup {
+    let mips = texture.mips();
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ae texture"),
+        size: wgpu::Extent3d {
+            width: texture.width() as u32,
+            height: texture.height() as u32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: mips.len() as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    for (level, m) in mips.iter().enumerate() {
+        let (w, h) = (m.width() as u32, m.height() as u32);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            m.rgba(),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+    }
+    let view = tex.create_view(&Default::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("ae texture"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+        ],
+    })
 }

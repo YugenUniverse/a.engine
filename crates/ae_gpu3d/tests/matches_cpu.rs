@@ -2,8 +2,8 @@
 
 use ae_core::{Grid, Rect};
 use ae_gpu3d::Gpu3D;
-use ae_raster::glam::{Mat4, Vec3};
-use ae_raster::{Camera3D, Light, Material, Mesh, Mode, Raster, Renderer3D, Style, ascii};
+use ae_raster::glam::{Mat4, Vec2, Vec3, Vec4};
+use ae_raster::{Camera3D, Light, Material, Mesh, Mode, Raster, Renderer3D, Style, Texture, TextureId, ascii};
 
 struct Obj {
     mesh: Mesh,
@@ -11,12 +11,27 @@ struct Obj {
     mat: Material,
 }
 
+/// Registered in this order on both renderers: ids 0, 1, 2.
+fn textures() -> Vec<Texture> {
+    vec![
+        Texture::checker(4, Vec4::new(0.9, 0.9, 0.9, 1.0), Vec4::new(0.3, 0.35, 0.4, 1.0)),
+        Texture::from_fn(8, 8, |x, y| Vec4::new(x as f32 / 7.0, y as f32 / 7.0, 0.5, 1.0)),
+        // Alpha stripes for cutout.
+        Texture::from_fn(8, 1, |x, _| Vec4::new(1.0, 0.8, 0.3, if x % 2 == 0 { 1.0 } else { 0.0 })),
+    ]
+}
+
 fn scene() -> (Vec<Obj>, Camera3D, Vec<Light>) {
     let objs = vec![
         Obj {
             mesh: Mesh::plane(12.0, 6),
             model: Mat4::IDENTITY,
-            mat: Material { specular: 0.0, ..Material::color(Vec3::splat(0.4)) },
+            mat: Material {
+                specular: 0.0,
+                texture: Some(TextureId(0)),
+                uv_scale: Vec2::splat(2.0),
+                ..Material::color(Vec3::splat(0.4))
+            },
         },
         Obj {
             mesh: Mesh::torus(0.8, 0.32, 40, 20),
@@ -26,7 +41,7 @@ fn scene() -> (Vec<Obj>, Camera3D, Vec<Light>) {
         Obj {
             mesh: Mesh::cube(1.2),
             model: Mat4::from_translation(Vec3::new(-2.4, 0.6, 0.5)) * Mat4::from_rotation_y(0.6),
-            mat: Material::color(Vec3::new(0.3, 0.75, 1.0)),
+            mat: Material { texture: Some(TextureId(1)), ..Material::color(Vec3::new(0.3, 0.75, 1.0)) },
         },
         Obj {
             mesh: Mesh::sphere(0.75, 32, 20),
@@ -36,7 +51,13 @@ fn scene() -> (Vec<Obj>, Camera3D, Vec<Light>) {
         Obj {
             mesh: Mesh::plane(1.5, 1),
             model: Mat4::from_translation(Vec3::new(0.0, 1.0, -2.0)) * Mat4::from_rotation_x(1.2),
-            mat: Material { double_sided: true, emissive: Vec3::new(0.3, 0.1, 0.0), ..Material::default() },
+            mat: Material {
+                double_sided: true,
+                emissive: Vec3::new(0.3, 0.1, 0.0),
+                texture: Some(TextureId(2)),
+                alpha_cutoff: 0.5,
+                ..Material::default()
+            },
         },
     ];
     let cam = Camera3D::looking_at(Vec3::new(3.0, 3.5, 7.0), Vec3::new(0.0, 0.6, 0.0), 60.0);
@@ -56,6 +77,9 @@ fn cpu() -> Raster {
     r.camera = cam;
     r.lights = lights;
     r.ambient = Vec3::splat(0.12);
+    for t in textures() {
+        r.add_texture(t);
+    }
     r.begin(Vec3::ZERO);
     for o in &objs {
         r.draw(&o.mesh, o.model, &o.mat);
@@ -76,6 +100,9 @@ fn gpu() -> Option<Raster> {
     g.lights = lights;
     g.ambient = Vec3::splat(0.12);
     g.fit(VIEW, SUB, 0.5);
+    for t in textures() {
+        g.add_texture(&t);
+    }
     let ids: Vec<_> = objs.iter().map(|o| g.upload(&o.mesh)).collect();
     g.begin(Vec3::ZERO);
     for (o, id) in objs.iter().zip(&ids) {
@@ -166,4 +193,42 @@ fn gpu_ascii_matches_cpu_ascii() {
             assert!(cs > 0.99, "{} colors agree in {:.2}%", mode.name(), cs * 100.0);
         }
     }
+}
+
+/// Alpha cutout drops the transparent stripes on both renderers.
+#[test]
+fn alpha_cutout_matches() {
+    let Ok(mut g) = Gpu3D::new() else { return };
+    let stripes = &textures()[2];
+    let quad = Mesh::plane(2.0, 1);
+    let model = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2); // face +Z, toward the camera
+    let cam = Camera3D::looking_at(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, 60.0);
+    let view = Rect::new(0, 0, 40, 20);
+    let count = |r: &Raster| (0..r.width() * r.height()).filter(|&i| r.is_covered(i)).count();
+    let mut results = Vec::new();
+    for cutoff in [0.0, 0.5] {
+        let mat =
+            Material { texture: Some(TextureId(0)), alpha_cutoff: cutoff, double_sided: true, ..Material::default() };
+        let mut c = Renderer3D::for_view(view, SUB, 0.5);
+        c.camera = cam;
+        c.add_texture(stripes.clone());
+        c.begin(Vec3::ZERO);
+        c.draw(&quad, model, &mat);
+        if cutoff == 0.0 {
+            g.camera = cam;
+            g.fit(view, SUB, 0.5);
+            g.add_texture(stripes);
+        }
+        let id = g.upload(&quad);
+        g.begin(Vec3::ZERO);
+        g.draw(id, model, &mat);
+        let gr = g.render_raster().unwrap();
+        results.push((count(&c.raster), count(&gr)));
+    }
+    eprintln!("covered (cpu, gpu): full {:?}, cutout {:?}", results[0], results[1]);
+    let (full, cut) = (results[0].0 as f64, results[1].0 as f64);
+    assert!(full > 1000.0);
+    assert!((cut / full - 0.5).abs() < 0.1, "about half survives: {cut} / {full}");
+    let gpu_cut = results[1].1 as f64;
+    assert!((gpu_cut - cut).abs() / cut < 0.02, "GPU {gpu_cut} vs CPU {cut}");
 }

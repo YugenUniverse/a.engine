@@ -7,6 +7,8 @@
 use ae_core::{Point, Rect};
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4, Vec4Swizzles};
 
+use crate::texture::{Texture, TextureId};
+
 use crate::camera::{Camera3D, Ray};
 use crate::mesh::Mesh;
 
@@ -119,6 +121,13 @@ pub struct Material {
     pub unlit: bool,
     /// Draw back faces too (thin objects, open meshes).
     pub double_sided: bool,
+    /// Texture multiplied into `color` (see `Renderer3D::add_texture`).
+    pub texture: Option<TextureId>,
+    /// UV multiplier, to repeat a texture across a surface.
+    pub uv_scale: Vec2,
+    /// Pixels whose texture alpha is below this are not drawn (leaves,
+    /// grass, fences). 0 = off.
+    pub alpha_cutoff: f32,
 }
 
 impl Default for Material {
@@ -130,6 +139,9 @@ impl Default for Material {
             shininess: 24.0,
             unlit: false,
             double_sided: false,
+            texture: None,
+            uv_scale: Vec2::ONE,
+            alpha_cutoff: 0.0,
         }
     }
 }
@@ -137,6 +149,11 @@ impl Default for Material {
 impl Material {
     pub fn color(color: Vec3) -> Self {
         Self { color, ..Self::default() }
+    }
+
+    /// A textured material (white base color).
+    pub fn textured(texture: TextureId) -> Self {
+        Self { texture: Some(texture), ..Self::default() }
     }
 }
 
@@ -154,6 +171,7 @@ struct ClipVert {
     world: Vec3,
     normal: Vec3,
     color: Vec3,
+    uv: Vec2,
 }
 
 impl ClipVert {
@@ -163,6 +181,7 @@ impl ClipVert {
             world: self.world.lerp(o.world, t),
             normal: self.normal.lerp(o.normal, t),
             color: self.color.lerp(o.color, t),
+            uv: self.uv.lerp(o.uv, t),
         }
     }
 }
@@ -182,6 +201,7 @@ pub struct Renderer3D {
     view: Rect,
     sub: (u32, u32),
     view_proj: Mat4,
+    textures: Vec<Texture>,
 }
 
 impl Renderer3D {
@@ -196,6 +216,7 @@ impl Renderer3D {
             view: Rect::new(0, 0, w as i32, h as i32),
             sub: (1, 1),
             view_proj: Mat4::IDENTITY,
+            textures: Vec::new(),
         }
     }
 
@@ -249,6 +270,16 @@ impl Renderer3D {
         Some(self.view.pos() + Point::new(x.floor() as i32, y.floor() as i32))
     }
 
+    /// Register a texture for materials to use.
+    pub fn add_texture(&mut self, texture: Texture) -> TextureId {
+        self.textures.push(texture);
+        TextureId(self.textures.len() as u32 - 1)
+    }
+
+    pub fn texture(&self, id: TextureId) -> Option<&Texture> {
+        self.textures.get(id.0 as usize)
+    }
+
     /// Draw a mesh with a model transform.
     pub fn draw(&mut self, mesh: &Mesh, model: Mat4, mat: &Material) {
         let normal_m = Mat3::from_mat4(model).inverse().transpose();
@@ -263,6 +294,7 @@ impl Renderer3D {
                     world,
                     normal: (normal_m * v.normal).normalize_or_zero(),
                     color: v.color * mat.color,
+                    uv: v.uv * mat.uv_scale,
                 }
             })
             .collect();
@@ -380,7 +412,15 @@ impl Renderer3D {
                 if !front {
                     n = -n;
                 }
-                let base = lerp3(|v| v.color);
+                let mut base = lerp3(|v| v.color);
+                if let Some(tex) = mat.texture.and_then(|t| self.textures.get(t.0 as usize)) {
+                    let uv = v[0].uv * pw[0] + v[1].uv * pw[1] + v[2].uv * pw[2];
+                    let t = tex.sample(uv);
+                    if t.w < mat.alpha_cutoff {
+                        continue;
+                    }
+                    base *= t.truncate();
+                }
                 let color = if mat.unlit { base + mat.emissive } else { self.shade(world, n, base, eye, mat) };
                 self.raster.zbuf[i] = z;
                 self.raster.depth[i] = self.camera.linear_depth(z);

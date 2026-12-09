@@ -186,7 +186,13 @@ Measured on the dev machine (Intel UHD 620, GL), 64 meshes, `cargo run --release
 | 480×135 | edges | 147.9 ms | 17.9 ms |
 | 480×135 | braille | 63.3 ms | 3.9 ms |
 
-Edges is the slow mode, because each pixel samples its 8 neighbors from all three buffers. The next optimization is a separate per-pixel edge pass, sampled once per cell. After that, avoid the readback stall by drawing the cells straight from GPU memory (a cell buffer shared with the window backend).
+*Step 2, speed and textures:*
+- [x] Edges mode now runs a separate per-pixel edge pass (one thread per pixel into a buffer) before the per-cell pass. At 480×135 it dropped from 17.9 to 10.8 ms, and at 240×68 from 6.0 to 3.4 ms. A shared-memory tiled version was tried and was *slower* on the Intel GPU (17 ms), because its texture cache already does that job.
+- [x] Textures: `Texture` (RGBA8; `from_fn`, `checker`, `solid`, `load`; bilinear sampling with repeat; mip chain) and `TextureId`. Both renderers have an `add_texture` registry, and ids count from 0 on each, so one `Material` works on both. `Material` gained `texture`, `uv_scale` and `alpha_cutoff`. The GPU uses mipmaps; the CPU samples level 0.
+- [x] Tests: the textured scene (checker floor, gradient cube, cutout panel) matches CPU and GPU (color error 0.0004, glyphs > 99.9% in every mode). Alpha cutout removes exactly the same pixels on both.
+- [x] `ascii_shader` has a tiled floor and a wooden crate (`t` toggles them).
+
+Scene rendering plus readback is about 4 ms at 1920×540 px. Drawing cells straight from GPU memory (a device shared with the window backend) would remove the readback wait. That is postponed: the pipeline already fits the frame budget at the target sizes.
 
 **M5: Assets and animation**
 - `ae_asset`: an asset manager with handles, async loading, hot reload of textures, models and shaders, and baked caches.
@@ -311,8 +317,8 @@ How the rasterizer works:
 
 ## Part 4: Next step
 The M4 GPU spike is done (see "M4 progress" above). Next in M4:
-1. Speed: a separate edge pass, and no readback stall (share the device with the window backend and draw cells from GPU memory).
-2. Textures: a texture registry (`Material` stays `Copy` and refers to textures by id), sampling with mipmaps, and alpha cutout.
+1. ~~Speed: a separate edge pass~~ (done). Later: no readback stall.
+2. ~~Textures~~ (done).
 3. Light: many point lights, a shadow map, fog, bloom and glow.
 4. Art direction: per-material glyph sets through the material-id buffer, stroke glyphs for grass, temporal hysteresis, and tiny-font presets.
 5. `night_garden`.

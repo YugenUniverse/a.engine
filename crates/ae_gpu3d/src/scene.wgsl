@@ -18,11 +18,14 @@ struct Mat {
     color: vec4<f32>,     // rgb, w = specular
     emissive: vec4<f32>,  // rgb, w = shininess
     extra: vec4<f32>,     // x = unlit, y = style id
+    uv: vec4<f32>,        // xy = uv scale, z = alpha cutoff
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var<storage, read> lights: array<LightG>;
 @group(0) @binding(2) var<storage, read> mats: array<Mat>;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var samp: sampler;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -58,7 +61,7 @@ fn vs(v: VsIn) -> VsOut {
     o.world = world.xyz;
     o.normal = nmat * v.normal;
     o.color = v.color * mats[v.mat].color.rgb;
-    o.uv = v.uv;
+    o.uv = v.uv * mats[v.mat].uv.xy;
     o.mat = v.mat;
     return o;
 }
@@ -71,13 +74,18 @@ struct FsOut {
 @fragment
 fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     let m = mats[i.mat];
+    let t = textureSample(tex, samp, i.uv);
+    if (t.a < m.uv.z) {
+        discard;
+    }
+    let base = i.color * t.rgb;
     var n = normalize(i.normal);
     if (!front) {
         n = -n;
     }
     var color: vec3<f32>;
     if (m.extra.x > 0.5) {
-        color = i.color + m.emissive.rgb;
+        color = base + m.emissive.rgb;
     } else {
         var diffuse = g.ambient.rgb;
         var spec = vec3<f32>(0.0);
@@ -106,7 +114,7 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
                 spec = spec + lc * m.color.w * pow(max(dot(n, h), 0.0), m.emissive.w);
             }
         }
-        color = i.color * diffuse + spec + m.emissive.rgb;
+        color = base * diffuse + spec + m.emissive.rgb;
     }
     var o: FsOut;
     // Alpha carries the view depth (0 = nothing drawn); GL can't copy depth buffers.
