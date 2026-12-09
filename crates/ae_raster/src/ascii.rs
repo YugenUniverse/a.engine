@@ -136,6 +136,70 @@ pub struct Style {
     pub glyphs: Option<Arc<GlyphSet>>,
     /// Halo around bright things (lanterns, fire, magic).
     pub glow: Option<Glow>,
+    /// Hysteresis between frames, so glyphs don't shimmer while things
+    /// move slowly (needs a [`History`]: [`draw_stable`], or the GPU's
+    /// `render_ascii`). `None`: every frame picks afresh.
+    pub stability: Option<Stability>,
+}
+
+/// Hysteresis for the screen grid: a cell keeps last frame's choice (ramp
+/// level, edge and its direction, shape glyph, block pattern, braille dots)
+/// until the new one wins by a margin, so values hovering at a threshold
+/// don't flicker. Cells whose content really changes (their depth jumps:
+/// a silhouette passes, something new comes into view) choose afresh at
+/// once, so motion doesn't smear.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stability {
+    /// How far past a threshold a new choice must go, 0..0.9: in ramp
+    /// levels for the ramp (0.35 = a level and a third), and the same share
+    /// for edges, shapes, blocks and dots.
+    pub margin: f32,
+    /// Relative change of a cell's mean inverse depth that counts as new
+    /// content (0.05 = 5%).
+    pub release: f32,
+}
+
+impl Default for Stability {
+    fn default() -> Self {
+        Self { margin: 0.35, release: 0.05 }
+    }
+}
+
+/// What each cell chose last frame, for [`Style::stability`]. Reset by
+/// itself when the grid size, mode, ramp or glyph set changes.
+#[derive(Clone, Debug, Default)]
+pub struct History {
+    key: (usize, usize, usize, usize, usize),
+    /// Per cell: the choice (kind << 24 | value, 0 = none) and the cell's
+    /// mean inverse depth.
+    cells: Vec<(u32, f32)>,
+}
+
+impl History {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forget everything (after a camera cut).
+    pub fn clear(&mut self) {
+        self.cells.clear();
+    }
+}
+
+// Kinds of choice a cell remembers (top byte of the hold).
+const HOLD_RAMP: u32 = 1;
+const HOLD_EDGE: u32 = 2;
+const HOLD_QUAD: u32 = 3;
+const HOLD_BRAILLE: u32 = 4;
+const HOLD_SHAPE: u32 = 5;
+
+fn hold(kind: u32, value: u32) -> u32 {
+    kind << 24 | (value & 0xFF_FFFF)
+}
+
+/// Last frame's value if it was a choice of this kind.
+fn held(prev: Option<u32>, kind: u32) -> Option<u32> {
+    prev.filter(|h| h >> 24 == kind).map(|h| h & 0xFF_FFFF)
 }
 
 /// Glow: light from bright pixels spreads over nearby cells, brightening
@@ -251,6 +315,7 @@ impl Default for Style {
             shape_contrast: 0.3,
             glyphs: None,
             glow: None,
+            stability: Some(Stability::default()),
         }
     }
 }
@@ -375,12 +440,39 @@ impl Sampler<'_> {
     fn cell(&self, cx: usize, cy: usize) -> Acc {
         self.part(cx, cy, 1, 1, 0, 0)
     }
+
+    /// Mean inverse depth of the cell's covered pixels (0 = none).
+    fn inv_depth(&self, cx: usize, cy: usize) -> f32 {
+        let (mut sum, mut n) = (0.0, 0u32);
+        for y in cy * self.sy..(cy + 1) * self.sy {
+            for x in cx * self.sx..(cx + 1) * self.sx {
+                let i = self.r.index(x, y);
+                if self.r.is_covered(i) {
+                    sum += 1.0 / self.r.depth[i].max(1e-6);
+                    n += 1;
+                }
+            }
+        }
+        if n == 0 { 0.0 } else { sum / n as f32 }
+    }
 }
 
 /// Convert `raster` into glyphs drawn into `view` on `grid`. The raster
 /// should be `view.w × sub.0` by `view.h × sub.1` pixels (as
 /// [`crate::Renderer3D::fit`] makes it); the sub-cell size is inferred.
+/// Every call picks afresh: for animation use [`draw_stable`].
 pub fn draw(r: &Raster, grid: &mut Grid, view: Rect, style: &Style) {
+    draw_with(r, grid, view, style, None);
+}
+
+/// [`draw`] for animation: with [`Style::stability`], cells remember their
+/// choice in `history` and keep it until a new one wins by the margin, so
+/// glyphs don't shimmer. Keep one `history` per view.
+pub fn draw_stable(r: &Raster, grid: &mut Grid, view: Rect, style: &Style, history: &mut History) {
+    draw_with(r, grid, view, style, Some(history));
+}
+
+fn draw_with(r: &Raster, grid: &mut Grid, view: Rect, style: &Style, mut history: Option<&mut History>) {
     if view.w <= 0 || view.h <= 0 || r.width() == 0 || r.height() == 0 {
         return;
     }
@@ -397,21 +489,46 @@ pub fn draw(r: &Raster, grid: &mut Grid, view: Rect, style: &Style) {
         Mode::Shapes if style.glyphs.is_none() => Mode::Ramp,
         m => m,
     };
+    // Memory from last frame, if it was made under the same conditions.
+    let key = (cols, rows, mode.index(), style.ramp.len(), style.glyphs.as_ref().map_or(0, |g| g.len()));
+    let stability = style.stability.filter(|_| history.is_some());
+    if let Some(h) = history.as_deref_mut()
+        && (h.key != key || h.cells.len() != cols * rows || stability.is_none())
+    {
+        h.key = key;
+        h.cells = vec![(0, 0.0); cols * rows];
+    }
+    let m = stability.map_or(0.0, |st| st.margin.clamp(0.0, 0.9));
     let edges = (mode == Mode::Edges).then(|| EdgeField::new(r, style.edge_threshold));
     for cy in 0..rows {
         for cx in 0..cols {
             let p = view.pos() + Point::new(cx as i32, cy as i32);
-            match mode {
-                Mode::Ramp => ramp_cell(&s, cx, cy, p, grid, style),
-                Mode::Edges => {
-                    if !edge_cell(&s, edges.as_ref().unwrap(), cx, cy, p, grid, style) {
-                        ramp_cell(&s, cx, cy, p, grid, style);
-                    }
+            let i = cy * cols + cx;
+            let inv = if history.is_some() { s.inv_depth(cx, cy) } else { 0.0 };
+            // Last frame's choice, unless the content changed under it.
+            let prev = match (stability, history.as_deref()) {
+                (Some(st), Some(h)) => {
+                    let (prev, prev_inv) = h.cells[i];
+                    (prev != 0 && (inv - prev_inv).abs() <= st.release * inv.max(prev_inv)).then_some(prev)
                 }
-                Mode::HalfBlock => half_cell(&s, cx, cy, p, grid, style),
-                Mode::Quadrant => quad_cell(&s, cx, cy, p, grid, style),
-                Mode::Braille => braille_cell(&s, cx, cy, p, grid, style),
-                Mode::Shapes => shape_cell(&s, style.glyphs.as_ref().unwrap(), cx, cy, p, grid, style),
+                _ => None,
+            };
+            let now = match mode {
+                Mode::Ramp => ramp_cell(&s, cx, cy, p, grid, style, prev, m),
+                Mode::Edges => match edge_cell(&s, edges.as_ref().unwrap(), cx, cy, p, grid, style, prev, m) {
+                    Some(h) => h,
+                    None => ramp_cell(&s, cx, cy, p, grid, style, prev, m),
+                },
+                Mode::HalfBlock => {
+                    half_cell(&s, cx, cy, p, grid, style);
+                    0
+                }
+                Mode::Quadrant => quad_cell(&s, cx, cy, p, grid, style, prev, m),
+                Mode::Braille => braille_cell(&s, cx, cy, p, grid, style, prev, m),
+                Mode::Shapes => shape_cell(&s, style.glyphs.as_ref().unwrap(), cx, cy, p, grid, style, prev, m),
+            };
+            if let Some(h) = history.as_deref_mut() {
+                h.cells[i] = (now, inv);
             }
             if let Some(g) = &style.glow {
                 add_glow_bg(grid, p, glow_tint(s.glow[cy * cols + cx], g));
@@ -420,24 +537,37 @@ pub fn draw(r: &Raster, grid: &mut Grid, view: Rect, style: &Style) {
     }
 }
 
-fn ramp_index(style: &Style, l: f32, p: Point) -> usize {
-    let n = style.ramp.len();
-    if n == 0 {
-        return 0;
-    }
-    let d = if style.dither { bayer(p.x, p.y) - 0.5 } else { 0.0 };
-    ((l * (n - 1) as f32 + d).round().max(0.0) as usize).min(n - 1)
-}
-
-fn ramp_cell(s: &Sampler, cx: usize, cy: usize, p: Point, g: &mut Grid, style: &Style) {
+/// Ramp: the level by brightness (plus dither), kept while it stays within
+/// half a level plus the margin of last frame's.
+#[allow(clippy::too_many_arguments)]
+fn ramp_cell(
+    s: &Sampler,
+    cx: usize,
+    cy: usize,
+    p: Point,
+    g: &mut Grid,
+    style: &Style,
+    prev: Option<u32>,
+    m: f32,
+) -> u32 {
     let a = s.cell(cx, cy);
     if a.coverage() < style.min_coverage || style.ramp.is_empty() {
-        return;
+        return 0;
     }
     let c = a.mean();
     let l = style.tone(c);
-    let ch = style.ramp[ramp_index(style, l, p)];
-    g.put(p, ch, style.glyph_fg(c, l), style.cell_bg(c));
+    let n = style.ramp.len();
+    let d = if style.dither { bayer(p.x, p.y) - 0.5 } else { 0.0 };
+    let v = l * (n - 1) as f32 + d;
+    let mut k = (v.round().max(0.0) as usize).min(n - 1);
+    if let Some(pk) = held(prev, HOLD_RAMP).map(|v| v as usize)
+        && pk < n
+        && (v - pk as f32).abs() <= 0.5 + m
+    {
+        k = pk;
+    }
+    g.put(p, style.ramp[k], style.glyph_fg(c, l), style.cell_bg(c));
+    hold(HOLD_RAMP, k as u32)
 }
 
 // ----- edges -------------------------------------------------------------------------
@@ -529,7 +659,21 @@ impl EdgeField {
     }
 }
 
-fn edge_cell(s: &Sampler, e: &EdgeField, cx: usize, cy: usize, p: Point, g: &mut Grid, style: &Style) -> bool {
+/// An edge glyph, or `None` for too few edge pixels. Last frame's edge
+/// stays with fewer pixels (by the margin) and keeps its direction while
+/// the angle stays within the margin of its sector.
+#[allow(clippy::too_many_arguments)]
+fn edge_cell(
+    s: &Sampler,
+    e: &EdgeField,
+    cx: usize,
+    cy: usize,
+    p: Point,
+    g: &mut Grid,
+    style: &Style,
+    prev: Option<u32>,
+    m: f32,
+) -> Option<u32> {
     let (mut count, mut xx, mut yy, mut xy) = (0u32, 0.0f32, 0.0f32, 0.0f32);
     let (mut color, mut covered) = (Vec3::ZERO, 0u32);
     for y in cy * s.sy..(cy + 1) * s.sy {
@@ -548,14 +692,16 @@ fn edge_cell(s: &Sampler, e: &EdgeField, cx: usize, cy: usize, p: Point, g: &mut
         }
     }
     color += s.glow(cx, cy) * covered as f32;
-    let need = ((s.sx * s.sy) as f32 * style.edge_fill).ceil().max(1.0) as u32;
+    let full = ((s.sx * s.sy) as f32 * style.edge_fill).ceil().max(1.0) as u32;
+    let was = held(prev, HOLD_EDGE);
+    let need = if was.is_some() { (full as f32 * (1.0 - m)).ceil().max(1.0) as u32 } else { full };
     if count < need {
-        return false;
+        return None;
     }
     // Dominant gradient direction (sign-free), then the edge runs across it.
     let theta = 0.5 * (2.0 * xy).atan2(xx - yy);
     let deg = (theta.to_degrees() + 90.0).rem_euclid(180.0);
-    let k = if !(22.5..157.5).contains(&deg) {
+    let mut k = if !(22.5..157.5).contains(&deg) {
         0
     } else if deg < 67.5 {
         1
@@ -564,6 +710,12 @@ fn edge_cell(s: &Sampler, e: &EdgeField, cx: usize, cy: usize, p: Point, g: &mut
     } else {
         3
     };
+    if let Some(pk) = was.filter(|&pk| pk < 4) {
+        let off = (deg - pk as f32 * 45.0).abs();
+        if off.min(180.0 - off) <= 22.5 + m * 45.0 {
+            k = pk as usize;
+        }
+    }
     let fg = style.edge_color.unwrap_or_else(|| {
         if covered == 0 { style.glyph_fg(Vec3::ONE, 1.0) } else { style.glyph_fg(color / covered as f32, 1.0) }
     });
@@ -573,7 +725,7 @@ fn edge_cell(s: &Sampler, e: &EdgeField, cx: usize, cy: usize, p: Point, g: &mut
         Rgba::TRANSPARENT
     };
     g.put(p, style.edge_glyphs[k], fg, bg);
-    true
+    Some(hold(HOLD_EDGE, k as u32))
 }
 
 // ----- blocks ------------------------------------------------------------------------
@@ -597,12 +749,24 @@ pub const QUADRANTS: [char; 16] = [' ', '▘', '▝', '▀', '▖', '▌', '▞'
 /// How much a split must lower the error to beat a simpler choice.
 const QUAD_MARGIN: f32 = 1e-4;
 
-fn quad_cell(s: &Sampler, cx: usize, cy: usize, p: Point, g: &mut Grid, style: &Style) {
+/// Quadrants: last frame's split stays while its error is within the
+/// margin of the best.
+#[allow(clippy::too_many_arguments)]
+fn quad_cell(
+    s: &Sampler,
+    cx: usize,
+    cy: usize,
+    p: Point,
+    g: &mut Grid,
+    style: &Style,
+    prev: Option<u32>,
+    m: f32,
+) -> u32 {
     let q = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| s.part(cx, cy, 2, 2, i, j));
     let on: Vec<bool> = q.iter().map(|a| a.coverage() >= style.min_coverage).collect();
     let mask = on.iter().enumerate().fold(0usize, |m, (i, &b)| if b { m | 1 << i } else { m });
     if mask == 0 {
-        return;
+        return 0;
     }
     let col = q.map(|a| a.mean());
     if mask != 15 {
@@ -610,13 +774,15 @@ fn quad_cell(s: &Sampler, cx: usize, cy: usize, p: Point, g: &mut Grid, style: &
         let sum: Vec3 = (0..4).filter(|&i| on[i]).map(|i| col[i]).sum();
         let avg = sum / mask.count_ones() as f32;
         g.put(p, QUADRANTS[mask], style.block_color(avg), Rgba::TRANSPARENT);
-        return;
+        return hold(HOLD_QUAD, mask as u32);
     }
     // Fully covered: the two-color split with the least error. The solid
     // block goes first and a split must beat it clearly, so near-flat cells
     // don't flip between patterns from rounding (the GPU pass agrees, and
     // animation doesn't shimmer).
     let mut best = (f32::MAX, 15usize, Vec3::ZERO, Vec3::ZERO);
+    let was = held(prev, HOLD_QUAD).map(|v| v as usize);
+    let mut kept = None;
     for pat in std::iter::once(15).chain((1..15usize).step_by(2)) {
         let (mut a, mut na, mut b, mut nb) = (Vec3::ZERO, 0.0, Vec3::ZERO, 0.0);
         for (i, c) in col.iter().enumerate() {
@@ -632,15 +798,35 @@ fn quad_cell(s: &Sampler, cx: usize, cy: usize, p: Point, g: &mut Grid, style: &
         let mb = if nb > 0.0 { b / nb } else { ma };
         let err: f32 =
             col.iter().enumerate().map(|(i, c)| (*c - if pat >> i & 1 == 1 { ma } else { mb }).length_squared()).sum();
+        if was == Some(pat) {
+            kept = Some((err, pat, ma, mb));
+        }
         if err < best.0 - QUAD_MARGIN {
             best = (err, pat, ma, mb);
         }
     }
+    if let Some(k) = kept.filter(|k| k.0 <= best.0 * (1.0 + m) + QUAD_MARGIN) {
+        best = k;
+    }
     let (_, pat, fg, bg) = best;
     g.put(p, QUADRANTS[pat], style.block_color(fg), style.block_color(bg));
+    hold(HOLD_QUAD, pat as u32)
 }
 
-fn braille_cell(s: &Sampler, cx: usize, cy: usize, p: Point, g: &mut Grid, style: &Style) {
+/// Braille: a dot that was on stays on until its brightness falls the
+/// margin (× 0.1) below the threshold; one that was off needs as much above.
+#[allow(clippy::too_many_arguments)]
+fn braille_cell(
+    s: &Sampler,
+    cx: usize,
+    cy: usize,
+    p: Point,
+    g: &mut Grid,
+    style: &Style,
+    prev: Option<u32>,
+    m: f32,
+) -> u32 {
+    let was = held(prev, HOLD_BRAILLE);
     // Dot bits: column-major as Unicode defines them.
     const BITS: [[u32; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
     let (mut bits, mut color, mut n, mut lsum) = (0u32, Vec3::ZERO, 0.0, 0.0);
@@ -655,7 +841,12 @@ fn braille_cell(s: &Sampler, cx: usize, cy: usize, p: Point, g: &mut Grid, style
             let (dx, dy) = (p.x * 2 + i as i32, p.y * 4 + j as i32);
             let t = style.dot_threshold.clamp(0.0, 1.0);
             let t = if style.dither { (bayer(dx, dy) - 0.5) * 2.0 * t.min(1.0 - t) + t } else { t };
-            if l >= t.max(0.01) {
+            let t = match was {
+                Some(b) if b & bit != 0 => t.max(0.01) - m * 0.1,
+                Some(_) => t.max(0.01) + m * 0.1,
+                None => t.max(0.01),
+            };
+            if l >= t {
                 bits |= bit;
                 color += c;
                 lsum += l;
@@ -664,11 +855,12 @@ fn braille_cell(s: &Sampler, cx: usize, cy: usize, p: Point, g: &mut Grid, style
         }
     }
     if bits == 0 {
-        return;
+        return hold(HOLD_BRAILLE, 0);
     }
     let c = color / n;
     let ch = char::from_u32(0x2800 + bits).unwrap_or(' ');
     g.put(p, ch, style.glyph_fg(c, lsum / n), style.cell_bg(c));
+    hold(HOLD_BRAILLE, bits)
 }
 
 // ----- shapes ------------------------------------------------------------------------
@@ -751,38 +943,70 @@ impl GlyphSet {
     /// stroke) and the *tone* (mean brightness vs glyph density, scaled so
     /// the densest glyph means full brightness).
     pub fn best(&self, target: &[f32]) -> char {
+        self.glyphs[self.best_index(target).0].0
+    }
+
+    /// The best glyph's index and its error.
+    fn best_index(&self, target: &[f32]) -> (usize, f32) {
         let n = target.len().max(1) as f32;
         let t_mean = target.iter().sum::<f32>() / n;
         let tone_target = t_mean * self.max_mean;
-        let mut best = (f32::MAX, ' ');
-        for (ch, v, c_mean) in &self.glyphs {
+        let mut best = (0, f32::MAX);
+        for (gi, (_, v, c_mean)) in self.glyphs.iter().enumerate() {
             let tone = (tone_target - c_mean) * (tone_target - c_mean) * n * TONE_WEIGHT;
-            if tone >= best.0 {
+            if tone >= best.1 {
                 continue;
             }
             let mut err = tone;
             for (t, c) in target.iter().zip(v) {
                 let d = (t - t_mean) * self.max_mean - (c - c_mean);
                 err += d * d;
-                if err >= best.0 {
+                if err >= best.1 {
                     break;
                 }
             }
-            if err < best.0 {
-                best = (err, *ch);
+            if err < best.1 {
+                best = (gi, err);
             }
         }
-        best.1
+        best
+    }
+
+    /// Glyph `gi`'s full error against `target` (as in [`Self::best`]).
+    fn error(&self, gi: usize, target: &[f32]) -> f32 {
+        let n = target.len().max(1) as f32;
+        let t_mean = target.iter().sum::<f32>() / n;
+        let (_, v, c_mean) = &self.glyphs[gi];
+        let tone_target = t_mean * self.max_mean;
+        let mut err = (tone_target - c_mean) * (tone_target - c_mean) * n * TONE_WEIGHT;
+        for (t, c) in target.iter().zip(v) {
+            let d = (t - t_mean) * self.max_mean - (c - c_mean);
+            err += d * d;
+        }
+        err
     }
 }
 
 /// How much matching the brightness counts against matching the shape.
 const TONE_WEIGHT: f32 = 6.0;
 
-fn shape_cell(s: &Sampler, set: &GlyphSet, cx: usize, cy: usize, p: Point, g: &mut Grid, style: &Style) {
+/// Shapes: last frame's glyph stays while its error is within the margin
+/// of the best.
+#[allow(clippy::too_many_arguments)]
+fn shape_cell(
+    s: &Sampler,
+    set: &GlyphSet,
+    cx: usize,
+    cy: usize,
+    p: Point,
+    g: &mut Grid,
+    style: &Style,
+    prev: Option<u32>,
+    m: f32,
+) -> u32 {
     let a = s.cell(cx, cy);
     if a.coverage() < style.min_coverage * 0.5 {
-        return;
+        return 0;
     }
     let mut target = vec![0.0; set.sx * set.sy];
     for j in 0..set.sy {
@@ -793,15 +1017,21 @@ fn shape_cell(s: &Sampler, set: &GlyphSet, cx: usize, cy: usize, p: Point, g: &m
     }
     let (lo, hi) = target.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &t| (lo.min(t), hi.max(t)));
     if hi - lo < style.shape_contrast {
-        ramp_cell(s, cx, cy, p, g, style); // flat: brightness says more than shape
-        return;
+        // Flat: brightness says more than shape.
+        return ramp_cell(s, cx, cy, p, g, style, prev, m);
     }
-    let ch = set.best(&target);
-    if ch == ' ' && style.background == Background::Keep {
-        return;
+    let (mut gi, best) = set.best_index(&target);
+    if let Some(pg) = held(prev, HOLD_SHAPE).map(|v| v as usize).filter(|&pg| pg < set.len() && pg != gi)
+        && set.error(pg, &target) <= best * (1.0 + m) + 1e-6
+    {
+        gi = pg;
     }
-    let c = a.mean();
-    g.put(p, ch, style.glyph_fg(c, style.tone(c)), style.cell_bg(c));
+    let ch = set.glyphs[gi].0;
+    if !(ch == ' ' && style.background == Background::Keep) {
+        let c = a.mean();
+        g.put(p, ch, style.glyph_fg(c, style.tone(c)), style.cell_bg(c));
+    }
+    hold(HOLD_SHAPE, gi as u32)
 }
 
 #[cfg(test)]
@@ -978,5 +1208,90 @@ mod tests {
         // Warm light tints warm.
         let c = g.get(Point::new(cx, cy + 3)).unwrap().bg;
         assert!(c.r >= c.b, "{c:?}");
+    }
+
+    /// A flat gray raster at depth `d` (one cell per 4×4 pixels).
+    fn flat(cols: usize, rows: usize, v: f32, d: f32) -> Raster {
+        let mut r = raster(cols * 4, rows * 4, |_, _| Some(v));
+        r.depth.iter_mut().for_each(|x| *x = d);
+        r
+    }
+
+    fn glyph(g: &Grid) -> char {
+        g.get(Point::new(0, 0)).unwrap().glyph
+    }
+
+    /// Brightness hovering at a ramp threshold flickers without memory and
+    /// holds still with it; a real change still comes through.
+    #[test]
+    fn stability_holds_glyphs_at_thresholds() {
+        let style = Style::new(Mode::Ramp);
+        let n = style.ramp.len() as f32 - 1.0;
+        // Right at the step between levels 4 and 5, wobbling a little.
+        let at = |k: f32| (k + 0.5) / n;
+        let wobble = [at(4.0) - 0.01, at(4.0) + 0.01];
+        let (mut flips_plain, mut flips_stable) = (0, 0);
+        let mut h = History::new();
+        let (mut last_p, mut last_s) = (None, None);
+        for f in 0..20 {
+            let r = flat(1, 1, wobble[f % 2], 2.0);
+            let (mut a, mut b) = (Grid::new(1, 1), Grid::new(1, 1));
+            draw(&r, &mut a, Rect::new(0, 0, 1, 1), &style);
+            draw_stable(&r, &mut b, Rect::new(0, 0, 1, 1), &style, &mut h);
+            flips_plain += (last_p.is_some_and(|c| c != glyph(&a))) as u32;
+            flips_stable += (last_s.is_some_and(|c| c != glyph(&b))) as u32;
+            last_p = Some(glyph(&a));
+            last_s = Some(glyph(&b));
+        }
+        assert_eq!(flips_plain, 19, "without memory it flickers every frame");
+        assert_eq!(flips_stable, 0, "with memory it holds");
+        // Two levels brighter: it moves.
+        let mut b = Grid::new(1, 1);
+        draw_stable(&flat(1, 1, 6.0 / n, 2.0), &mut b, Rect::new(0, 0, 1, 1), &style, &mut h);
+        assert_eq!(glyph(&b), style.ramp[6], "a real change comes through");
+    }
+
+    /// When the content under a cell changes (its depth jumps), it picks
+    /// afresh at once instead of holding the old glyph.
+    #[test]
+    fn stability_releases_on_new_content() {
+        let style = Style::new(Mode::Ramp);
+        let n = style.ramp.len() as f32 - 1.0;
+        let mut h = History::new();
+        let mut g = Grid::new(1, 1);
+        draw_stable(&flat(1, 1, 4.4 / n, 2.0), &mut g, Rect::new(0, 0, 1, 1), &style, &mut h);
+        assert_eq!(glyph(&g), style.ramp[4]);
+        // Same depth, a bit brighter (0.8 levels: within half a level plus
+        // the margin): held.
+        draw_stable(&flat(1, 1, 4.8 / n, 2.0), &mut g, Rect::new(0, 0, 1, 1), &style, &mut h);
+        assert_eq!(glyph(&g), style.ramp[4]);
+        // Something nearer passes in front with that same brightness: new.
+        draw_stable(&flat(1, 1, 4.8 / n, 1.0), &mut g, Rect::new(0, 0, 1, 1), &style, &mut h);
+        assert_eq!(glyph(&g), style.ramp[5]);
+    }
+
+    /// With no memory yet (first frame) or stability off, every mode gives
+    /// exactly what `draw` gives.
+    #[test]
+    fn stable_drawing_starts_like_draw() {
+        let r = raster(48, 48, |x, y| {
+            let (fx, fy) = (x as f32 / 47.0, y as f32 / 47.0);
+            (fx * fx + fy * fy < 1.2).then_some(((fx * 7.0).sin() * (fy * 5.0).cos()).abs())
+        });
+        let set = std::sync::Arc::new(GlyphSet::ascii(4, 6));
+        for mode in Mode::ALL {
+            for stability in [Some(Stability::default()), None] {
+                let style = Style { glyphs: Some(set.clone()), stability, dither: true, ..Style::new(mode) };
+                let view = Rect::new(0, 0, 12, 8);
+                let (mut a, mut b) = (Grid::new(12, 8), Grid::new(12, 8));
+                draw(&r, &mut a, view, &style);
+                let mut h = History::new();
+                draw_stable(&r, &mut b, view, &style, &mut h);
+                assert_eq!(a.to_text(), b.to_text(), "{mode:?}");
+                // The same frame again changes nothing either.
+                draw_stable(&r, &mut b, view, &style, &mut h);
+                assert_eq!(a.to_text(), b.to_text(), "{mode:?} again");
+            }
+        }
     }
 }

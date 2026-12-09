@@ -15,6 +15,8 @@ struct Donut {
     mesh: Mesh,
     r3d: Renderer3D,
     style: Style,
+    /// Last frame's glyphs, so they don't shimmer as the donut turns.
+    history: ascii::History,
     mode: usize,
     colored: bool,
 }
@@ -42,7 +44,7 @@ impl Game for Donut {
         let color = if self.colored { Vec3::new(1.0, 0.55, 0.2) } else { Vec3::ONE };
         self.r3d.draw(&self.mesh, spin, &Material::color(color));
         self.r3d.end();
-        ascii::draw(self.r3d.raster(), screen, view, &self.style);
+        ascii::draw_stable(self.r3d.raster(), screen, view, &self.style, &mut self.history);
         let label = format!(" {} · space: mode · c: color ", self.style.mode.name());
         screen.print(pt(1, 0), &label, Rgba::GRAY, Rgba::TRANSPARENT);
     }
@@ -59,7 +61,14 @@ fn main() -> std::io::Result<()> {
         glyphs: Some(Arc::new(GlyphSet::ascii(4, 6))),
         ..Style::default()
     };
-    let game = Donut { mesh: Mesh::torus(1.0, 0.45, 64, 32), r3d, style, mode: 0, colored: false };
+    let game = Donut {
+        mesh: Mesh::torus(1.0, 0.45, 64, 32),
+        r3d,
+        style,
+        history: ascii::History::new(),
+        mode: 0,
+        colored: false,
+    };
     let config =
         Config { title: "a.engine · donut".into(), cols: 80, rows: 40, fit_window: true, ..Default::default() };
     aengine::run(config, game)

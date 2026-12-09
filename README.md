@@ -20,6 +20,7 @@ cargo run --release --example donut3d     # the classic spinning donut
 cargo run --release -p ae_cli -- convert photo.jpg --mode edges   # image → ASCII art
 cargo run --example hello -- --term       # force the terminal
 AE_FONT=8x8 cargo run --example colors    # classic square 8×8 font
+AE_FONT=4x6 cargo run --release --example ascii_shader   # tiny 4×6 font: a dense grid (also 6x8)
 AE_HEADLESS=3 cargo run --example hello   # no output: print frame 3 as text
 cargo test --workspace
 ```
@@ -52,7 +53,7 @@ In any game, Ctrl + wheel or Ctrl + `=` / `-` / `0` changes the font zoom in the
 | variable / flag | effect |
 |---|---|
 | `--gpu`, `--term`, `AE_BACKEND=gpu\|term` | choose the backend |
-| `AE_FONT=…` | `default`, `default:20`, `8x8`, `my.ttf:18`, `cp437_sheet.png`, plus optional `@WxH` cell size |
+| `AE_FONT=…` | `default`, `default:20`, `8x8`, `6x8`, `4x6`, `my.ttf:18`, `cp437_sheet.png`, plus optional `@WxH` cell size |
 | `AE_HEADLESS=N` | run N frames with no output (fixed time step) and print the last frame as text |
 | `AE_KEYS="5:Right 9:a"` | with `AE_HEADLESS`: press keys on given frames (scripted tests) |
 | `AE_SNAPSHOT=out.png` | save the last frame as a PNG when the program ends |
@@ -97,4 +98,4 @@ The flagship sample **Lanterns** (a third-person ASCII action-RPG slice) grows w
 
 The bundled font `assets/fonts/NotoSansMono-Regular.ttf` is under the SIL Open Font
 License 1.1 (`assets/fonts/NotoSansMono-OFL.txt`). The built-in 8×8 font comes from the
-public-domain `font8x8` crate.
+public-domain `font8x8` crate. The tiny 4×6 and 6×8 fonts were drawn for this engine.

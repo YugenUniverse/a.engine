@@ -301,6 +301,25 @@ Measured on the dev machine (Intel UHD 620, GL), 64 meshes, `cargo run --release
   - Tests: crests roll downwind at the wind's speed; calm water is flat, and a stone's ripples spread outward (mean radius 12 → 30 px over half a second); a water-only push leaves soft ground alone, a soft push dents it by exactly `depth`, the dent stays with no fill and fills back with fill on; a blast-sized push (strength 300) keeps the water within `max_height`, which without the limit flew 73 units.
   - Meadow: a pond in a bowl dug into the ground, in the opening view, with a bonfire on its far shore whose light falls across the water (the water is lit per pixel, not from the field's diffuse-only light map, so the fires and the moon glint in it); `p` makes the walker throw a stone (an `o` flying in an arc, a splash of droplets, rings spreading to the shore); water bugs tap the surface now and then; `x` adds a second, gusty crosswind; `e`'s shockwave flattens grass and only sends a wave in from the pond's near shore when its front arrives; the gale rolls long crests through the grass.
   - Cost: the water and dents add nothing measurable (each part switched off changes the time within the ±2 ms noise of this machine). Measured back to back, the step-8 scene ran at 15.4 ms and this one at 16–17.5 ms (1080p, 75%).
+- [x] **Screen-grid stability and tiny fonts (step 11):**
+  - **Hysteresis:** `Style::stability` (on by default). Each cell keeps last frame's choice until a new one wins by `margin`:
+    - ramp level (kept within half a level plus the margin);
+    - an edge glyph (stays with fewer edge pixels) and its direction (within the margin of its sector);
+    - shape glyph and quadrant split (kept while their error is within the margin of the best);
+    - braille dots (a dot turns off below the threshold minus the margin, on above it plus the margin).
+  - **Motion-aware release:** a cell whose mean inverse depth jumps by more than `release` (a silhouette passes, new content) picks afresh at once, so motion doesn't smear.
+  - **CPU and GPU:** `ascii::draw_stable` with an `ascii::History` (CPU); the GPU pass keeps its memory in its cell buffer, so `Gpu3D::render_ascii` just has it. `ascii::draw` and `Gpu3D::ascii_from_raster` still pick afresh every call (`ascii_from_raster_stable` remembers). Memory resets itself when the grid size, mode, ramp or glyph set changes.
+  - **Tiny fonts:** `FontSpec::tiny_4x6()` and `tiny_6x8()` (`AE_FONT=4x6` / `6x8`) next to the 8×8: printable ASCII drawn for the engine, box, block and braille glyphs procedural. At zoom 1 on 1080p: 480×180 and 320×135 cells.
+  - Tests:
+    - a brightness hovering at a ramp threshold flips every frame without memory and never with it, while a real change still comes through;
+    - a depth jump releases;
+    - the first frame matches `draw` in every mode;
+    - the GPU matches the CPU frame by frame over a turning camera in every mode (over 99.5% of cells; a GPU ignoring its memory fails);
+    - glyph changes over that sequence fall 40–50%; through `render_ascii` while orbiting slowly, 55 → 13 (ramp) and 87 → 18 (edges);
+    - memory is dropped after a mode change or a resize;
+    - the tiny fonts cover printable ASCII with no two glyphs alike.
+  - Cost: within noise (`bench3d`).
+  - `ascii_shader`: `h` toggles hold; `donut3d` and the CPU path use `draw_stable`.
 
 Scene rendering plus readback is about 4 ms at 1920×540 px. Drawing cells straight from GPU memory (a device shared with the window backend) would remove the readback wait. That is postponed: the pipeline already fits the frame budget at the target sizes.
 
@@ -432,7 +451,7 @@ M4 steps 1–4 are done (GPU renderer and ASCII pass, textures, shadows, fog, gl
 2. ~~**Surface glyphs**~~ (done, with per-glyph color through textures, `Surface` mapping for curved meshes, and bloom). Later: custom fonts for glyph sets.
 3. ~~**Stroke grass**~~ (done, as general glyph sprites: grass, flowers, embers, fireflies).
 4. ~~**Many point lights**~~ (done: clustered culling, fireflies in the meadow).
-5. **Screen-grid stability:** hysteresis so grid glyphs don't shimmer, and tiny-font presets.
+5. ~~**Screen-grid stability:**~~ (done: hysteresis with motion-aware release, CPU and GPU; 4×6 and 6×8 fonts).
 6. **Style-test scene** (our own design): high ground, a stone structure with moss, stroke grass, a fire with glow, a glyph moon, a walking stand-in figure, and a follow camera that zooms from wide to close.
 
 ## Verification

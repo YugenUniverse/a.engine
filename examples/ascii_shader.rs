@@ -4,7 +4,9 @@
 //!
 //! Mouse: drag to orbit, wheel to zoom, hover to pick an object.
 //! 1–6: mode (ramp, edges, half blocks, quadrants, braille, shapes)
-//! c: color style · b: background · d: dither · [ ]: edge sensitivity
+//! c: color style · b: background · d: dither · h: hold glyphs between
+//! frames (screen-grid stability, so glyphs don't shimmer in motion; on by
+//! default) · [ ]: edge sensitivity
 //! e / E: exposure · o: orthographic · space: pause · F2: CRT · q: quit.
 //! g: CPU / GPU · p: ASCII / pixels (the 3D picture straight to the window,
 //! drawn on the window's own GPU device under the grid) · t s f l: textures,
@@ -12,7 +14,8 @@
 //! the surfaces, anchored to them at any zoom).
 //!
 //! A 2D panel shares the screen with the 3D view: each draws into its own
-//! rectangle of the same grid.
+//! rectangle of the same grid. For a dense grid try a tiny font:
+//! `AE_FONT=6x8` or `AE_FONT=4x6` (Ctrl + `=`/`-` zooms).
 
 use std::sync::Arc;
 
@@ -65,6 +68,8 @@ struct Shader {
     objects: Vec<Object>,
     floor: Mesh,
     style: Style,
+    /// Last frame's glyphs (CPU path), so they don't shimmer in motion.
+    history: ascii::History,
     color_mode: usize,
     bg_mode: usize,
     paused: bool,
@@ -72,6 +77,13 @@ struct Shader {
     drag: Option<Point>,
     hover: Option<usize>,
     frame_ms: f32,
+    /// The 3D view's glyphs over the last two frames, how many cells
+    /// changed glyph per frame, and how many flickered (went back to the
+    /// glyph of two frames ago): flicker is what `h` (hold) stops.
+    last_glyphs: Vec<char>,
+    before_glyphs: Vec<char>,
+    changes: f32,
+    flicker: f32,
 }
 
 const PANEL_W: i32 = 30;
@@ -207,6 +219,7 @@ impl Shader {
             objects,
             floor,
             style,
+            history: ascii::History::new(),
             color_mode: 0,
             bg_mode: 0,
             paused: false,
@@ -214,6 +227,10 @@ impl Shader {
             drag: None,
             hover: None,
             frame_ms: 0.0,
+            last_glyphs: Vec::new(),
+            before_glyphs: Vec::new(),
+            changes: 0.0,
+            flicker: 0.0,
         }
     }
 
@@ -290,6 +307,12 @@ impl Game for Shader {
         }
         if ctx.pressed(Key::Char('d')) {
             self.style.dither = !self.style.dither;
+        }
+        if ctx.pressed(Key::Char('h')) {
+            self.style.stability = match self.style.stability {
+                Some(_) => None,
+                None => Some(ascii::Stability::default()),
+            };
         }
         if ctx.pressed(Key::Char('[')) {
             self.style.edge_threshold = (self.style.edge_threshold * 0.8).max(0.1);
@@ -376,7 +399,6 @@ impl Game for Shader {
     }
 
     fn draw(&mut self, ctx: &Ctx, s: &mut Grid) {
-        let t = ctx.time() as f32;
         let size = s.size();
         let panel = Rect::new(0, 0, PANEL_W.min(size.x / 3), size.y);
         let mut view = Rect::new(panel.w, 0, size.x - panel.w, size.y);
@@ -397,7 +419,9 @@ impl Game for Shader {
         });
         self.r3d.fog = self.fog.then_some(Fog { color: Vec3::new(0.04, 0.05, 0.1), density: 0.15, start: 5.0 });
         self.style.glow = self.glow.then(Glow::default);
-        let light_pos = Vec3::new(3.5 * (t * 0.7).cos(), 2.2, 3.5 * (t * 0.7).sin());
+        // The orb circles with the scene's clock, so pause freezes it too.
+        let a = self.angle;
+        let light_pos = Vec3::new(3.5 * (a * 0.7).cos(), 2.2, 3.5 * (a * 0.7).sin());
         // Brighter than white, so it glows.
         let orb_mat = Material { unlit: true, ..Material::color(Vec3::new(3.0, 1.2, 2.8)) };
         let orb_model = Mat4::from_translation(light_pos);
@@ -472,11 +496,27 @@ impl Game for Shader {
                 }
                 self.r3d.draw(&self.orb, orb_model, &orb_mat);
                 self.r3d.end();
-                ascii::draw(self.r3d.raster(), s, view, &self.style);
+                ascii::draw_stable(self.r3d.raster(), s, view, &self.style, &mut self.history);
             }
         }
         if !pixels {
             ctx.set_backdrop(None);
+            // Count cells whose glyph changed since last frame.
+            let glyphs: Vec<char> = (view.y..view.y + view.h)
+                .flat_map(|y| (view.x..view.x + view.w).map(move |x| (x, y)))
+                .map(|(x, y)| s.get(pt(x, y)).map_or(' ', |c| c.glyph))
+                .collect();
+            if glyphs.len() == self.last_glyphs.len() {
+                let n = glyphs.iter().zip(&self.last_glyphs).filter(|(a, b)| a != b).count();
+                self.changes = self.changes * 0.9 + n as f32 * 0.1;
+                if glyphs.len() == self.before_glyphs.len() {
+                    let back = (0..glyphs.len())
+                        .filter(|&i| glyphs[i] == self.before_glyphs[i] && glyphs[i] != self.last_glyphs[i])
+                        .count();
+                    self.flicker = self.flicker * 0.9 + back as f32 * 0.1;
+                }
+            }
+            self.before_glyphs = std::mem::replace(&mut self.last_glyphs, glyphs);
         }
         self.frame_ms = self.frame_ms * 0.9 + start.elapsed().as_secs_f32() * 1000.0 * 0.1;
 
@@ -512,6 +552,9 @@ impl Game for Shader {
             format!("[#fff]c[/] color   [#8cf]{color}[/]"),
             format!("[#fff]b[/] bg      [#8cf]{bg}[/]"),
             format!("[#fff]d[/] dither  [#8cf]{}[/]", if self.style.dither { "on" } else { "off" }),
+            format!("[#fff]h[/] hold    [#8cf]{}[/]", if self.style.stability.is_some() { "on" } else { "off" }),
+            format!("[#888]  changes {:.0}/f[/]", self.changes),
+            format!("[#888]  flicker {:.0}/f[/]", self.flicker),
             format!("[#fff][[ ][/] edges  [#8cf]{:.2}[/]", self.style.edge_threshold),
             format!("[#fff]e E[/] expo   [#8cf]{:.2}[/]", self.style.exposure),
             format!("[#fff]o[/] proj    [#8cf]{proj}[/]"),

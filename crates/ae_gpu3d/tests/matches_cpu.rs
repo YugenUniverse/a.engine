@@ -429,3 +429,69 @@ fn render_scale_fills_the_layer() {
     let (again, _) = shot(&mut g, 1.0);
     assert_eq!(again.rgba, full.rgba);
 }
+
+/// The scene from a camera turned a little further each frame.
+fn cpu_turning(frame: usize) -> Raster {
+    let (objs, mut cam, lights) = scene();
+    cam.yaw += frame as f32 * 0.003;
+    let mut r = Renderer3D::for_view(VIEW, SUB, 0.5);
+    r.camera = cam;
+    r.lights = lights;
+    r.ambient = Vec3::splat(0.12);
+    for t in textures() {
+        r.add_texture(t);
+    }
+    r.begin(Vec3::ZERO);
+    for o in &objs {
+        r.draw(&o.mesh, o.model, &o.mat);
+    }
+    r.end();
+    r.raster().clone()
+}
+
+/// Glyphs that differ between two grids.
+fn changed(a: &Grid, b: &Grid) -> usize {
+    a.cells().iter().zip(b.cells()).filter(|(x, y)| x.glyph != y.glyph).count()
+}
+
+/// Screen-grid stability: over a slowly turning camera, the GPU pass with
+/// memory gives the CPU reference's cells frame after frame, in every mode,
+/// and memory cuts the glyph changes between frames.
+#[test]
+fn stable_ascii_matches_cpu_over_frames() {
+    let Ok(mut g) = Gpu3D::new() else { return };
+    let frames: Vec<Raster> = (0..8).map(cpu_turning).collect();
+    let glyphs = std::sync::Arc::new(ae_raster::GlyphSet::ascii(4, 4));
+    for mode in Mode::ALL {
+        let style = Style { glyphs: Some(glyphs.clone()), dither: mode == Mode::Braille, ..Style::new(mode) };
+        let plain = Style { stability: None, ..style.clone() };
+        let mut history = ascii::History::new();
+        let (mut last_cpu, mut last_plain): (Option<Grid>, Option<Grid>) = (None, None);
+        let (mut changes_stable, mut changes_plain) = (0, 0);
+        for (f, r) in frames.iter().enumerate() {
+            let (mut gc, mut gg, mut gp) =
+                (Grid::new(VIEW.w, VIEW.h), Grid::new(VIEW.w, VIEW.h), Grid::new(VIEW.w, VIEW.h));
+            ascii::draw_stable(r, &mut gc, VIEW, &style, &mut history);
+            g.ascii_from_raster_stable(r, &mut gg, VIEW, &style).expect("gpu ascii");
+            ascii::draw(r, &mut gp, VIEW, &plain);
+            let n = gc.cells().len();
+            let same = n - changed(&gc, &gg);
+            let share = same as f64 / n as f64;
+            assert!(share > 0.995, "{} frame {f}: glyphs agree in {:.2}%", mode.name(), share * 100.0);
+            if let (Some(lc), Some(lp)) = (&last_cpu, &last_plain) {
+                changes_stable += changed(lc, &gc);
+                changes_plain += changed(lp, &gp);
+            }
+            last_cpu = Some(gc);
+            last_plain = Some(gp);
+        }
+        eprintln!("{:10} glyph changes over 7 steps: {changes_plain} plain, {changes_stable} stable", mode.name());
+        if mode != Mode::HalfBlock {
+            assert!(
+                (changes_stable as f64) < changes_plain as f64 * 0.8,
+                "{}: memory should cut changes ({changes_plain} → {changes_stable})",
+                mode.name()
+            );
+        }
+    }
+}

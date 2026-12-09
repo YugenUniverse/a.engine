@@ -20,6 +20,7 @@ struct Params {
     glow: [f32; 4],
     glow_k: [u32; 4],
     offs: [u32; 4],
+    stab: [f32; 4],
 }
 
 #[repr(C)]
@@ -30,6 +31,10 @@ pub struct CellOut {
     pub bg: u32,
     pub flags: u32,
     pub tint: u32,
+    /// Stability memory (the choice made, the cell's mean inverse depth);
+    /// it stays in the cell buffer for the next frame.
+    pub hold: u32,
+    pub inv: f32,
 }
 
 /// Largest glyph sample grid the shader holds (sx × sy).
@@ -52,6 +57,9 @@ pub struct AsciiPass {
     cells: wgpu::Buffer,
     readback: wgpu::Buffer,
     cells_cap: usize,
+    /// What the cell buffer's memory was made under (grid size, mode, ramp
+    /// and glyph count); `None` = no usable memory.
+    memory: Option<(u32, u32, usize, usize, u32)>,
 }
 
 fn storage_buf(device: &wgpu::Device, label: &str, bytes: usize, extra: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -149,6 +157,7 @@ impl AsciiPass {
                 mapped_at_creation: false,
             }),
             cells_cap: 1,
+            memory: None,
         }
     }
 
@@ -171,7 +180,9 @@ impl AsciiPass {
         self.glyph_cache.as_ref().map(|(_, d)| d.as_slice())
     }
 
-    /// Record the pass; returns the number of cells it will produce.
+    /// Record the pass; returns the number of cells it will produce. With
+    /// `remember`, cells keep last frame's choices as `style.stability`
+    /// says (when the last frame was made under the same conditions).
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -184,6 +195,7 @@ impl AsciiPass {
         pixel_aspect: f32,
         view: Rect,
         style: &Style,
+        remember: bool,
     ) -> usize {
         let (cols, rows) = (view.w.max(0) as u32, view.h.max(0) as u32);
         let n = (cols * rows) as usize;
@@ -250,6 +262,16 @@ impl AsciiPass {
             Background::Shade(k) => (2, k),
         };
         let flags = (style.dither as u32) | (color_style << 1) | (bg_kind << 3);
+        // Memory is usable only if last frame was made the same way and the
+        // cell buffer survived (it is reallocated below when it grows).
+        let key = (cols, rows, mode.index(), style.ramp.len(), glyph_count);
+        let stability = style.stability.filter(|_| remember);
+        let valid = stability.is_some() && self.memory == Some(key) && n <= self.cells_cap;
+        self.memory = Some(key);
+        let stab = match stability {
+            Some(st) => [st.margin.clamp(0.0, 0.9), st.release, if valid { 1.0 } else { 0.0 }, 0.0],
+            None => [0.0; 4],
+        };
         let edge = style.edge_color.map_or([0.0; 4], |c| [c.r as f32, c.g as f32, c.b as f32, 1.0]);
         let params = Params {
             view: [view.x, view.y, cols as i32, rows as i32],
@@ -263,6 +285,7 @@ impl AsciiPass {
             glow,
             glow_k,
             offs: [glow_off, glyph_off, glow_a, glow_b],
+            stab,
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         if n > self.cells_cap {

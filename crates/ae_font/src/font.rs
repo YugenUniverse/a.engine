@@ -41,6 +41,9 @@ pub enum FontSource {
     Default,
     /// Built-in 8×8 bitmap font (public domain, from `font8x8`): square cells.
     Builtin8x8,
+    /// Tiny bitmap fonts for dense grids (printable ASCII; box, block and
+    /// braille glyphs drawn procedurally): 4×6 or 6×8 cells.
+    Tiny(crate::tiny::Tiny),
     /// A TrueType/OpenType file rasterized at `px` pixels.
     Ttf { path: PathBuf, px: f32 },
     /// TTF data compiled into the program.
@@ -69,6 +72,15 @@ impl FontSpec {
     pub fn builtin_8x8() -> Self {
         Self { source: FontSource::Builtin8x8, ..Default::default() }
     }
+    /// 4×6 cells: the densest grid (480×180 cells on a 1080p screen at
+    /// zoom 1, 240×90 at zoom 2).
+    pub fn tiny_4x6() -> Self {
+        Self { source: FontSource::Tiny(crate::tiny::Tiny::T4x6), ..Default::default() }
+    }
+    /// 6×8 cells: dense but easier to read (320×135 cells on 1080p).
+    pub fn tiny_6x8() -> Self {
+        Self { source: FontSource::Tiny(crate::tiny::Tiny::T6x8), ..Default::default() }
+    }
     pub fn ttf(path: impl Into<PathBuf>, px: f32) -> Self {
         Self { source: FontSource::Ttf { path: path.into(), px }, ..Default::default() }
     }
@@ -92,7 +104,7 @@ impl FontSpec {
         self
     }
 
-    /// Parse a spec string: `default`, `default:20`, `8x8`, `file.ttf`,
+    /// Parse a spec string: `default`, `default:20`, `8x8`, `6x8`, `4x6`, `file.ttf`,
     /// `file.ttf:18`, `sheet.png`, each optionally followed by `@WxH`.
     pub fn parse(s: &str) -> Result<Self, FontError> {
         let bad = || FontError::Spec(s.to_string());
@@ -111,6 +123,8 @@ impl FontSpec {
         let mut spec = match lower.as_str() {
             "default" | "noto" => FontSpec::default_px(px.unwrap_or(DEFAULT_PX)),
             "8x8" | "builtin" | "builtin8x8" => FontSpec::builtin_8x8(),
+            "6x8" | "tiny6x8" => FontSpec::tiny_6x8(),
+            "4x6" | "tiny4x6" | "tiny" => FontSpec::tiny_4x6(),
             _ if lower.ends_with(".png") => FontSpec::sheet(name),
             _ if lower.ends_with(".ttf") || lower.ends_with(".otf") => FontSpec::ttf(name, px.unwrap_or(DEFAULT_PX)),
             _ => return Err(bad()),
@@ -128,6 +142,7 @@ impl FontSpec {
                 Kind::ttf(&data, *px)?
             }
             FontSource::Builtin8x8 => Kind::Builtin8x8,
+            FontSource::Tiny(t) => Kind::Tiny(*t),
             FontSource::Sheet { path } => Kind::sheet(path)?,
         };
         let natural = kind.natural_cell();
@@ -145,6 +160,7 @@ enum Kind {
         cell: (u32, u32),
     },
     Builtin8x8,
+    Tiny(crate::tiny::Tiny),
     /// 256 glyphs indexed by CP437 code.
     Sheet {
         glyphs: Vec<Mask>,
@@ -202,6 +218,7 @@ impl Kind {
         match self {
             Kind::Ttf { cell, .. } | Kind::Sheet { cell, .. } => *cell,
             Kind::Builtin8x8 => (8, 8),
+            Kind::Tiny(t) => t.cell(),
         }
     }
 
@@ -241,6 +258,7 @@ impl Kind {
                 }
                 Some(m)
             }
+            Kind::Tiny(t) => t.glyph(ch),
             Kind::Sheet { glyphs, .. } => cp437::from_char(ch).map(|c| glyphs[c as usize].clone()),
         }
     }
@@ -319,6 +337,24 @@ mod tests {
         // Procedural lines fill the cell edge to edge.
         let line = f.rasterize('─').unwrap();
         assert!(line.get(0, 3) > 0 && line.get(7, 3) > 0);
+    }
+
+    #[test]
+    fn tiny_fonts() {
+        for (spec, cell) in [(FontSpec::tiny_4x6(), (4, 6)), (FontSpec::tiny_6x8(), (6, 8))] {
+            let f = spec.load().unwrap();
+            assert_eq!(f.cell_size(), cell);
+            assert!(!f.rasterize('A').unwrap().is_empty());
+            // Ramp characters are all there.
+            assert!(" .:;=+*#%@".chars().all(|c| f.rasterize(c).is_some()));
+            // Box and braille glyphs come out procedurally at the tiny size.
+            let line = f.rasterize('─').unwrap();
+            assert!((0..cell.1).any(|y| line.get(0, y) > 0 && line.get(cell.0 - 1, y) > 0), "edge to edge");
+            assert!(!f.rasterize('⣿').unwrap().is_empty());
+            assert!(f.rasterize('é').is_none());
+        }
+        assert_eq!(FontSpec::parse("4x6").unwrap(), FontSpec::tiny_4x6());
+        assert_eq!(FontSpec::parse("6x8").unwrap(), FontSpec::tiny_6x8());
     }
 
     #[test]

@@ -1374,6 +1374,8 @@ impl Gpu3D {
 
     /// Render the queued scene and convert it to glyphs on the GPU, written
     /// into `grid` at the fitted view. Empty pixels leave the grid as it is.
+    /// Cells remember last frame's glyphs as `style.stability` says, so
+    /// they don't shimmer while the camera or the scene moves.
     pub fn render_ascii(&mut self, grid: &mut Grid, style: &Style) -> Result<(), String> {
         self.upload_frame();
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -1389,19 +1391,45 @@ impl Gpu3D {
             self.pixel_aspect,
             self.view,
             style,
+            true,
         );
         self.queue.submit([encoder.finish()]);
         self.ascii.apply(&self.device, n, grid, self.view, style)
     }
 
     /// Convert any [`Raster`] (a picture, a CPU render) to glyphs on the GPU,
-    /// into `view` of `grid`. Same result as `ae_raster::ascii::draw`.
+    /// into `view` of `grid`. Same result as `ae_raster::ascii::draw`
+    /// (every call picks afresh).
     pub fn ascii_from_raster(
         &mut self,
         raster: &Raster,
         grid: &mut Grid,
         view: Rect,
         style: &Style,
+    ) -> Result<(), String> {
+        self.raster_to_ascii(raster, grid, view, style, false)
+    }
+
+    /// [`Self::ascii_from_raster`] for animation: cells remember last
+    /// frame's glyphs as `style.stability` says. Same result as
+    /// `ae_raster::ascii::draw_stable`.
+    pub fn ascii_from_raster_stable(
+        &mut self,
+        raster: &Raster,
+        grid: &mut Grid,
+        view: Rect,
+        style: &Style,
+    ) -> Result<(), String> {
+        self.raster_to_ascii(raster, grid, view, style, true)
+    }
+
+    fn raster_to_ascii(
+        &mut self,
+        raster: &Raster,
+        grid: &mut Grid,
+        view: Rect,
+        style: &Style,
+        remember: bool,
     ) -> Result<(), String> {
         let size = (raster.width() as u32, raster.height() as u32);
         if size.0 == 0 || size.1 == 0 {
@@ -1420,6 +1448,7 @@ impl Gpu3D {
             raster.pixel_aspect,
             view,
             style,
+            remember,
         );
         self.queue.submit([encoder.finish()]);
         self.ascii.apply(&self.device, n, grid, view, style)

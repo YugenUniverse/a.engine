@@ -17,6 +17,7 @@ struct Params {
     glow: vec4<f32>,      // threshold, strength, background, on
     glow_k: vec4<u32>,    // half-width x, half-width y (weights: x first, then y)
     offs: vec4<u32>,      // tables: glow weights, glyphs; scratch: glow a, glow b
+    stab: vec4<f32>,      // stability: margin, release, on (memory valid), 0
 };
 
 // flags
@@ -38,7 +39,28 @@ struct CellOut {
     bg: u32,
     flags: u32,   // bit 0: write this cell
     tint: u32,    // glow background tint (added to the cell's bg)
+    // Stability memory, kept in this buffer from frame to frame:
+    hold: u32,    // the choice made (kind << 24 | value, 0 = none)
+    inv: f32,     // the cell's mean inverse depth
 };
+
+// Kinds of choice a cell remembers (same as the CPU).
+const HOLD_RAMP: u32 = 1u;
+const HOLD_EDGE: u32 = 2u;
+const HOLD_QUAD: u32 = 3u;
+const HOLD_BRAILLE: u32 = 4u;
+const HOLD_SHAPE: u32 = 5u;
+const NONE: u32 = 0xFFFFFFFFu;
+
+fn hold(kind: u32, value: u32) -> u32 { return (kind << 24u) | (value & 0xFFFFFFu); }
+
+// Last frame's value if it was a choice of this kind, else NONE.
+fn held(prev: u32, kind: u32) -> u32 {
+    if (prev != 0u && (prev >> 24u) == kind) { return prev & 0xFFFFFFu; }
+    return NONE;
+}
+
+fn margin() -> f32 { return p.stab.x; }
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var color_tex: texture_2d<f32>;
@@ -189,23 +211,45 @@ fn part(cx: u32, cy: u32, nx: u32, ny: u32, i: u32, j: u32) -> Acc {
 }
 
 fn write(idx: u32, glyph: u32, fg: u32, bg: u32) {
-    cells[idx] = CellOut(glyph, fg, bg, 1u, cells[idx].tint);
+    cells[idx].glyph = glyph;
+    cells[idx].fg = fg;
+    cells[idx].bg = bg;
+    cells[idx].flags = 1u;
 }
 
-fn ramp_index(l: f32, px: i32, py: i32) -> u32 {
-    let n = p.counts.x;
-    if (n == 0u) { return 0u; }
-    var d = 0.0;
-    if ((p.sub.w & DITHER) != 0u) { d = bayer(px, py) - 0.5; }
-    return min(u32(max(rnd(l * f32(n - 1u) + d), 0.0)), n - 1u);
+// Mean inverse depth of the cell's covered pixels (0 = none).
+fn cell_inv_depth(cx: u32, cy: u32) -> f32 {
+    var sum = 0.0;
+    var n = 0u;
+    for (var y = cy * p.sub.y; y < (cy + 1u) * p.sub.y; y = y + 1u) {
+        for (var x = cx * p.sub.x; x < (cx + 1u) * p.sub.x; x = x + 1u) {
+            let t = texel(x, y);
+            if (t.a > 0.0) {
+                sum = sum + 1.0 / max(t.a, 1e-6);
+                n = n + 1u;
+            }
+        }
+    }
+    if (n == 0u) { return 0.0; }
+    return sum / f32(n);
 }
 
-fn ramp_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32) {
+// Ramp: the level by brightness (plus dither), kept while it stays within
+// half a level plus the margin of last frame's.
+fn ramp_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32, prev: u32) -> u32 {
     let a = part(cx, cy, 1u, 1u, 0u, 0u);
-    if (coverage(a) < p.f1.x || p.counts.x == 0u) { return; }
+    let n = p.counts.x;
+    if (coverage(a) < p.f1.x || n == 0u) { return 0u; }
     let c = mean(a);
     let l = tone(c);
-    write(idx, ramp_char(ramp_index(l, px, py)), glyph_fg(c, l), cell_bg(c));
+    var d = 0.0;
+    if ((p.sub.w & DITHER) != 0u) { d = bayer(px, py) - 0.5; }
+    let v = l * f32(n - 1u) + d;
+    var k = min(u32(max(rnd(v), 0.0)), n - 1u);
+    let pk = held(prev, HOLD_RAMP);
+    if (pk != NONE && pk < n && abs(v - f32(pk)) <= 0.5 + margin()) { k = pk; }
+    write(idx, ramp_char(k), glyph_fg(c, l), cell_bg(c));
+    return hold(HOLD_RAMP, k);
 }
 
 // ----- edges ---------------------------------------------------------------------------
@@ -285,7 +329,10 @@ fn edge_px(x: u32, y: u32) -> EdgePx {
     return e;
 }
 
-fn edge_cell(idx: u32, cx: u32, cy: u32) -> bool {
+// An edge glyph's hold, or 0 for too few edge pixels. Last frame's edge
+// stays with fewer pixels (by the margin) and keeps its direction while the
+// angle stays within the margin of its sector.
+fn edge_cell(idx: u32, cx: u32, cy: u32, prev: u32) -> u32 {
     let sx = p.sub.x;
     let sy = p.sub.y;
     var count = 0u;
@@ -311,14 +358,21 @@ fn edge_cell(idx: u32, cx: u32, cy: u32) -> bool {
         }
     }
     color = color + cell_glow(cx, cy) * f32(covered);
-    let need = u32(max(ceil(f32(sx * sy) * p.f0.w), 1.0));
-    if (count < need) { return false; }
+    let full = u32(max(ceil(f32(sx * sy) * p.f0.w), 1.0));
+    let was = held(prev, HOLD_EDGE);
+    var need = full;
+    if (was != NONE) { need = u32(max(ceil(f32(full) * (1.0 - margin())), 1.0)); }
+    if (count < need) { return 0u; }
     let theta = 0.5 * atan2(2.0 * xy, xx - yy);
     let raw = degrees(theta) + 90.0;
     let deg = raw - 180.0 * floor(raw / 180.0);
     var k = 0u;
     if (deg >= 22.5 && deg < 157.5) {
         if (deg < 67.5) { k = 1u; } else if (deg < 112.5) { k = 2u; } else { k = 3u; }
+    }
+    if (was != NONE && was < 4u) {
+        let off = abs(deg - f32(was) * 45.0);
+        if (min(off, 180.0 - off) <= 22.5 + margin() * 45.0) { k = was; }
     }
     var fg: u32;
     if (p.edge.w > 0.5) {
@@ -331,7 +385,7 @@ fn edge_cell(idx: u32, cx: u32, cy: u32) -> bool {
     var bg = 0u;
     if (covered * 2u >= sx * sy) { bg = cell_bg(color / f32(max(covered, 1u))); }
     write(idx, p.edge_glyphs[k], fg, bg);
-    return true;
+    return hold(HOLD_EDGE, k);
 }
 
 // ----- blocks --------------------------------------------------------------------------
@@ -350,7 +404,9 @@ fn half_cell(idx: u32, cx: u32, cy: u32) {
     }
 }
 
-fn quad_cell(idx: u32, cx: u32, cy: u32) {
+// Quadrants: last frame's split stays while its error is within the margin
+// of the best.
+fn quad_cell(idx: u32, cx: u32, cy: u32, prev: u32) -> u32 {
     var col: array<vec3<f32>, 4>;
     var on: array<bool, 4>;
     var mask = 0u;
@@ -360,15 +416,19 @@ fn quad_cell(idx: u32, cx: u32, cy: u32) {
         on[k] = coverage(a) >= p.f1.x;
         if (on[k]) { mask = mask | (1u << k); }
     }
-    if (mask == 0u) { return; }
+    if (mask == 0u) { return 0u; }
     if (mask != 15u) {
         var sum = vec3<f32>(0.0);
         for (var k = 0u; k < 4u; k = k + 1u) {
             if (on[k]) { sum = sum + col[k]; }
         }
         write(idx, QUADRANTS[mask], block_color(sum / f32(countOneBits(mask))), 0u);
-        return;
+        return hold(HOLD_QUAD, mask);
     }
+    let was = held(prev, HOLD_QUAD);
+    var kept_err = -1.0;
+    var kept_fg = vec3<f32>(0.0);
+    var kept_bg = vec3<f32>(0.0);
     var best_err = 3.4e38;
     var best_pat = 15u;
     var best_fg = vec3<f32>(0.0);
@@ -394,6 +454,11 @@ fn quad_cell(idx: u32, cx: u32, cy: u32) {
             let d = col[k] - m;
             err = err + dot(d, d);
         }
+        if (pat == was) {
+            kept_err = err;
+            kept_fg = ma;
+            kept_bg = mb;
+        }
         if (err < best_err - 1e-4) {
             best_err = err;
             best_pat = pat;
@@ -401,10 +466,19 @@ fn quad_cell(idx: u32, cx: u32, cy: u32) {
             best_bg = mb;
         }
     }
+    if (kept_err >= 0.0 && kept_err <= best_err * (1.0 + margin()) + 1e-4) {
+        best_pat = was;
+        best_fg = kept_fg;
+        best_bg = kept_bg;
+    }
     write(idx, QUADRANTS[best_pat], block_color(best_fg), block_color(best_bg));
+    return hold(HOLD_QUAD, best_pat);
 }
 
-fn braille_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32) {
+// Braille: a dot that was on stays on until its brightness falls the
+// margin (× 0.1) below the threshold; one that was off needs as much above.
+fn braille_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32, prev: u32) -> u32 {
+    let was = held(prev, HOLD_BRAILLE);
     let bits_tab = array<u32, 8>(0x01u, 0x08u, 0x02u, 0x10u, 0x04u, 0x20u, 0x40u, 0x80u);
     var bits = 0u;
     var color = vec3<f32>(0.0);
@@ -420,7 +494,11 @@ fn braille_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32) {
             if ((p.sub.w & DITHER) != 0u) {
                 t = (bayer(px * 2 + i32(i), py * 4 + i32(j)) - 0.5) * 2.0 * min(t, 1.0 - t) + t;
             }
-            if (l >= max(t, 0.01)) {
+            var thr = max(t, 0.01);
+            if (was != NONE) {
+                if ((was & bits_tab[j * 2u + i]) != 0u) { thr = thr - margin() * 0.1; } else { thr = thr + margin() * 0.1; }
+            }
+            if (l >= thr) {
                 bits = bits | bits_tab[j * 2u + i];
                 color = color + c;
                 lsum = lsum + l;
@@ -428,18 +506,21 @@ fn braille_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32) {
             }
         }
     }
-    if (bits == 0u) { return; }
+    if (bits == 0u) { return hold(HOLD_BRAILLE, 0u); }
     let c = color / n;
     write(idx, 0x2800u + bits, glyph_fg(c, lsum / n), cell_bg(c));
+    return hold(HOLD_BRAILLE, bits);
 }
 
 // ----- shapes --------------------------------------------------------------------------
 
 const TONE_WEIGHT: f32 = 6.0;
 
-fn shape_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32) {
+// Shapes: last frame's glyph stays while its error is within the margin of
+// the best.
+fn shape_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32, prev: u32) -> u32 {
     let a = part(cx, cy, 1u, 1u, 0u, 0u);
-    if (coverage(a) < p.f1.x * 0.5) { return; }
+    if (coverage(a) < p.f1.x * 0.5) { return 0u; }
     let gsx = u32(glyph_data(0));
     let gsy = u32(glyph_data(1));
     let max_mean = glyph_data(2);
@@ -460,14 +541,14 @@ fn shape_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32) {
         }
     }
     if (hi - lo < p.f1.z) {
-        ramp_cell(idx, cx, cy, px, py);
-        return;
+        return ramp_cell(idx, cx, cy, px, py, prev);
     }
     let nf = f32(max(n, 1u));
     let t_mean = tsum / nf;
     let tone_target = t_mean * max_mean;
     var best = 3.4e38;
     var best_ch = 0x20u;
+    var best_g = 0u;
     let stride = n + 2u;
     for (var g = 0u; g < p.counts.w; g = g + 1u) {
         let base = 4u + g * stride;
@@ -483,11 +564,29 @@ fn shape_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32) {
         if (err < best) {
             best = err;
             best_ch = bitcast<u32>(glyph_data(base));
+            best_g = g;
         }
     }
-    if (best_ch == 0x20u && bg_kind() == 0u) { return; }
-    let c = mean(a);
-    write(idx, best_ch, glyph_fg(c, tone(c)), cell_bg(c));
+    // Last frame's glyph, if it is still nearly as good.
+    let pg = held(prev, HOLD_SHAPE);
+    if (pg != NONE && pg < p.counts.w && pg != best_g) {
+        let base = 4u + pg * stride;
+        let c_mean = glyph_data(base + 1u);
+        var err = (tone_target - c_mean) * (tone_target - c_mean) * nf * TONE_WEIGHT;
+        for (var k = 0u; k < n; k = k + 1u) {
+            let d = (want[k] - t_mean) * max_mean - (glyph_data(base + 2u + k) - c_mean);
+            err = err + d * d;
+        }
+        if (err <= best * (1.0 + margin()) + 1e-6) {
+            best_ch = bitcast<u32>(glyph_data(base));
+            best_g = pg;
+        }
+    }
+    if (!(best_ch == 0x20u && bg_kind() == 0u)) {
+        let c = mean(a);
+        write(idx, best_ch, glyph_fg(c, tone(c)), cell_bg(c));
+    }
+    return hold(HOLD_SHAPE, best_g);
 }
 
 // Pass 1 (edges mode only): one invocation per G-buffer pixel.
@@ -564,18 +663,28 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (p.glow.w > 0.5) {
         tint = pack(to255(cell_glow(id.x, id.y) * p.glow.z), 255u);
     }
-    cells[idx] = CellOut(0u, 0u, 0u, 0u, tint);
+    // Last frame's choice, unless the content changed under it (depth jump).
+    let inv = cell_inv_depth(id.x, id.y);
+    var prev = 0u;
+    if (p.stab.z > 0.5) {
+        let old = cells[idx];
+        if (old.hold != 0u && abs(inv - old.inv) <= p.stab.y * max(inv, old.inv)) { prev = old.hold; }
+    }
+    cells[idx] = CellOut(0u, 0u, 0u, 0u, tint, 0u, inv);
     let px = p.view.x + i32(id.x);
     let py = p.view.y + i32(id.y);
+    var now = 0u;
     switch p.sub.z {
-        case 0u: { ramp_cell(idx, id.x, id.y, px, py); }
+        case 0u: { now = ramp_cell(idx, id.x, id.y, px, py, prev); }
         case 1u: {
-            if (!edge_cell(idx, id.x, id.y)) { ramp_cell(idx, id.x, id.y, px, py); }
+            now = edge_cell(idx, id.x, id.y, prev);
+            if (now == 0u) { now = ramp_cell(idx, id.x, id.y, px, py, prev); }
         }
         case 2u: { half_cell(idx, id.x, id.y); }
-        case 3u: { quad_cell(idx, id.x, id.y); }
-        case 4u: { braille_cell(idx, id.x, id.y, px, py); }
-        case 5u: { shape_cell(idx, id.x, id.y, px, py); }
+        case 3u: { now = quad_cell(idx, id.x, id.y, prev); }
+        case 4u: { now = braille_cell(idx, id.x, id.y, px, py, prev); }
+        case 5u: { now = shape_cell(idx, id.x, id.y, px, py, prev); }
         default: {}
     }
+    cells[idx].hold = now;
 }
