@@ -233,6 +233,93 @@ impl Orbit {
     }
 }
 
+/// A camera that follows something moving (a player, a cart, a bird):
+/// an [`Orbit`] whose target, distance and turn ease toward goals, so the
+/// view glides after it instead of being bolted on.
+///
+/// Each frame: [`track`](Follow::track) the subject, [`update`](Follow::update)
+/// with the frame time, then [`apply`](Follow::apply). Zooming eases in
+/// log space ([`zoom_to`](Follow::zoom_to)), so a shot from a whole valley
+/// down to a face moves at an even pace. The orbit stays free to turn by
+/// hand (`follow.orbit.rotate`); with `turn` > 0 it swings back behind the
+/// subject's heading while it moves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Follow {
+    pub orbit: Orbit,
+    /// Where the subject is (set by `track`): the orbit's target eases here.
+    pub goal: Vec3,
+    /// The distance the camera eases toward.
+    pub goal_distance: f32,
+    /// Looked-at point above the subject's feet (the chest, not the toes).
+    pub offset: Vec3,
+    /// Seconds to close most (63%) of the gap to the subject.
+    pub lag: f32,
+    /// Seconds to close most of the gap in zoom.
+    pub zoom_lag: f32,
+    /// How fast it swings behind the heading (per second; 0 = never).
+    pub turn: f32,
+    /// The subject's heading (set by `track`), if it moves.
+    pub heading: Option<Vec3>,
+}
+
+impl Follow {
+    pub fn new(orbit: Orbit) -> Self {
+        Self {
+            goal: orbit.target,
+            goal_distance: orbit.distance,
+            orbit,
+            offset: Vec3::ZERO,
+            lag: 0.25,
+            zoom_lag: 0.6,
+            turn: 0.0,
+            heading: None,
+        }
+    }
+
+    /// The subject's position this frame (feet), and its heading if it
+    /// moves (`None` standing still: the camera doesn't swing).
+    pub fn track(&mut self, at: Vec3, heading: Option<Vec3>) {
+        self.goal = at;
+        self.heading = heading.map(|h| Vec3::new(h.x, 0.0, h.z)).filter(|h| h.length_squared() > 1e-8);
+    }
+
+    /// Ease toward this distance (clamped to the orbit's limits).
+    pub fn zoom_to(&mut self, distance: f32) {
+        self.goal_distance = distance.clamp(self.orbit.min_distance, self.orbit.max_distance);
+    }
+
+    /// Ease toward a distance `factor` times closer (> 1 = closer).
+    pub fn zoom_by(&mut self, factor: f32) {
+        self.zoom_to(self.goal_distance / factor.max(1e-3));
+    }
+
+    /// Jump straight to the goals (a cut, not a glide).
+    pub fn snap(&mut self) {
+        self.orbit.target = self.goal + self.offset;
+        self.orbit.distance = self.goal_distance;
+    }
+
+    /// Advance the easing by `dt` seconds.
+    pub fn update(&mut self, dt: f32) {
+        let ease = |lag: f32| if lag <= 0.0 { 1.0 } else { 1.0 - (-dt.max(0.0) / lag).exp() };
+        let goal = self.goal + self.offset;
+        self.orbit.target += (goal - self.orbit.target) * ease(self.lag);
+        let (d, g) = (self.orbit.distance.max(1e-4).ln(), self.goal_distance.max(1e-4).ln());
+        self.orbit.distance = (d + (g - d) * ease(self.zoom_lag)).exp();
+        if let Some(h) = self.heading.filter(|_| self.turn > 0.0) {
+            // Yaw that looks along the heading (forward = heading).
+            let want = h.x.atan2(-h.z);
+            let gap =
+                (want - self.orbit.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+            self.orbit.yaw += gap * (1.0 - (-dt.max(0.0) * self.turn).exp());
+        }
+    }
+
+    pub fn apply(&self, cam: &mut Camera3D) {
+        self.orbit.apply(cam);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +374,42 @@ mod tests {
         assert!(close((o.target - cam.position).normalize(), cam.forward()));
         o.zoom_by(100.0);
         assert_eq!(o.distance, o.min_distance);
+    }
+
+    #[test]
+    fn follow_glides_after_its_subject() {
+        let mut f = Follow::new(Orbit { distance: 40.0, ..Default::default() });
+        f.offset = Vec3::Y;
+        f.turn = 2.0;
+        f.track(Vec3::new(10.0, 0.0, 0.0), Some(Vec3::X));
+        f.zoom_to(2.0);
+        f.update(1.0 / 60.0);
+        // One frame in: on its way, not there.
+        let t = f.orbit.target;
+        assert!(t.x > 0.0 && t.x < 5.0, "{t}");
+        assert!(f.orbit.distance < 40.0 && f.orbit.distance > 20.0);
+        for _ in 0..600 {
+            f.update(1.0 / 60.0);
+        }
+        assert!(close(f.orbit.target, Vec3::new(10.0, 1.0, 0.0)));
+        assert!((f.orbit.distance - 2.0).abs() < 1e-3);
+        // Swung round behind the heading: looking along +X.
+        let mut cam = Camera3D::default();
+        f.apply(&mut cam);
+        let ahead = Vec3::new(cam.forward().x, 0.0, cam.forward().z).normalize();
+        assert!(ahead.x > 0.99, "{ahead}");
+        // Log-space zoom: halfway in time is halfway in ratio.
+        let mut z = Follow::new(Orbit { distance: 100.0, ..Default::default() });
+        z.zoom_lag = 1.0;
+        z.zoom_to(1.0);
+        z.update(std::f32::consts::LN_2);
+        assert!((z.orbit.distance - 10.0).abs() < 0.01, "{}", z.orbit.distance);
+        // Standing still: no swing.
+        let yaw = f.orbit.yaw;
+        f.track(Vec3::new(10.0, 0.0, 0.0), None);
+        f.orbit.yaw += 1.0;
+        f.update(1.0);
+        assert!((f.orbit.yaw - yaw - 1.0).abs() < 1e-6);
     }
 
     #[test]

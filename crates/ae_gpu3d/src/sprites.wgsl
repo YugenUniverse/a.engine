@@ -7,7 +7,7 @@ struct SpriteStyle {
     b: vec4<f32>,   // x = facing (0 upright, 1 camera), y = wind amount, z = alpha cutoff, w = unlit
     c: vec4<f32>,   // rgb = emissive, w = style id (normal alpha, for the ASCII pass)
     d: vec4<f32>,   // rgb = tint, w = lean sensitivity
-    e: vec4<f32>,   // x = root brightness (gradient; 1 = flat), y/z = fade near/far, w = fade on
+    e: vec4<f32>,   // x = root brightness (gradient; 1 = flat), y/z = fade near/far, w = 1 fade on + 2 no fog
     f: vec4<f32>,   // x = first input sprite, y = count, z = first light slot (the lighting pass), w = ground field on
 };
 
@@ -97,7 +97,7 @@ fn flutter_at(phase: f32) -> vec3<f32> {
 // Distance thinning: a stable per-sprite random number against the share
 // kept at this distance.
 fn sprite_dropped(pos: vec3<f32>) -> bool {
-    if (st.e.w < 0.5) {
+    if ((u32(st.e.w) & 1u) == 0u) {
         return false;
     }
     let keep = clamp((st.e.z - distance(pos, g.eye.xyz)) / (st.e.z - st.e.y), 0.0, 1.0);
@@ -212,7 +212,7 @@ fn vs_sprite(@builtin(vertex_index) vi: u32, s: SpriteIn) -> SpriteOut {
     o.world = p;
     o.uv = vec2<f32>(c.x + 0.5, 1.0 - c.y);
     var lit = s.lit.rgb;
-    if (g.fog2.y > 0.5) {
+    if (g.fog2.y > 0.5 && (u32(st.e.w) & 2u) == 0u) {
         let d = length(p - g.eye.xyz);
         let fog = 1.0 - exp(-max(d - g.fog2.x, 0.0) * max(g.fog.w, 0.0));
         lit = mix(lit, g.fog.rgb, fog);

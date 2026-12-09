@@ -49,6 +49,26 @@ struct Gfx {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     renderer: GpuRenderer,
+    /// Everything submitted up to the last frame (the grid and any 3D
+    /// drawn on this device): the next frame waits for it.
+    last_frame: Option<wgpu::SubmissionIndex>,
+}
+
+impl Gfx {
+    /// Keep at most about one frame of GPU work queued ahead. Without
+    /// this, a GPU slower than the loop lets work pile up in the driver,
+    /// which then stalls at random: frames reach the screen unevenly while
+    /// the loop (and its fps count and `dt`) still looks smooth. With it,
+    /// a slow GPU slows the loop evenly, and `dt` tells the truth.
+    fn pace(&mut self, submitted: Option<wgpu::SubmissionIndex>) {
+        let Some(submitted) = submitted else { return };
+        if let Some(prev) = self.last_frame.replace(submitted) {
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(prev),
+                timeout: Some(std::time::Duration::from_millis(250)),
+            });
+        }
+    }
 }
 
 struct App {
@@ -169,7 +189,18 @@ impl App {
 
         let atlas = self.atlas.take().ok_or("atlas already used")?;
         let renderer = GpuRenderer::new(&device, format, atlas);
-        self.gfx = Some(Gfx { info, adapter: adapter_name, compute, window, surface, device, queue, config, renderer });
+        self.gfx = Some(Gfx {
+            info,
+            adapter: adapter_name,
+            compute,
+            window,
+            surface,
+            device,
+            queue,
+            config,
+            renderer,
+            last_frame: None,
+        });
         self.update_viewport();
         Ok(())
     }
@@ -368,8 +399,17 @@ impl GpuBackend {
 
 impl Backend for GpuBackend {
     fn present(&mut self, grid: &Grid) -> io::Result<()> {
-        if self.app.gfx.is_none() || !self.app.can_present {
-            return Ok(()); // no window yet, or the compositor hasn't asked for a frame (hidden)
+        if !self.app.can_present {
+            // The compositor hasn't asked for a frame (busy, or hidden):
+            // skip it, but still pace any 3D work drawn this tick.
+            if let Some(g) = &mut self.app.gfx {
+                let done = g.queue.submit([]);
+                g.pace(done);
+            }
+            return Ok(());
+        }
+        if self.app.gfx.is_none() {
+            return Ok(()); // no window yet
         }
         if self.app.grid_cells != (grid.width(), grid.height()) {
             self.app.grid_cells = (grid.width(), grid.height());
@@ -390,9 +430,10 @@ impl Backend for GpuBackend {
         let mut enc = g.device.create_command_encoder(&Default::default());
         let t = self.start.elapsed().as_secs_f32();
         g.renderer.render(&g.device, &g.queue, &mut enc, grid, &view, self.app.viewport, self.fx, t);
-        g.queue.submit([enc.finish()]);
+        let done = g.queue.submit([enc.finish()]);
         g.window.pre_present_notify();
         g.queue.present(frame);
+        g.pace(done);
         self.app.can_present = false;
         g.window.request_redraw();
         Ok(())

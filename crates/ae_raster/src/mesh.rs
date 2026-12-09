@@ -88,6 +88,30 @@ impl Mesh {
         if area <= 0.0 { Vec2::ZERO } else { Vec2::new(su, sv) / area }
     }
 
+    /// Which way the UV directions run in the mesh's own space: the mean
+    /// absolute world step per UV unit along u and along v (area-weighted,
+    /// per axis). A model transform that stretches the mesh stretches its
+    /// UV units by `|M · axis| / |axis|` (see [`Mesh::uv_world_scale`]),
+    /// so a cylinder made tall keeps its glyphs round.
+    pub fn uv_axes(&self) -> (Vec3, Vec3) {
+        let (mut au, mut av, mut area) = (Vec3::ZERO, Vec3::ZERO, 0.0f32);
+        for t in self.indices.as_chunks::<3>().0 {
+            let v = |k: usize| self.vertices.get(t[k] as usize);
+            let (Some(a), Some(b), Some(c)) = (v(0), v(1), v(2)) else { continue };
+            let (e1, e2) = (b.pos - a.pos, c.pos - a.pos);
+            let (d1, d2) = (b.uv - a.uv, c.uv - a.uv);
+            let det = d1.x * d2.y - d2.x * d1.y;
+            let w = e1.cross(e2).length() * 0.5;
+            if det.abs() < 1e-12 || w <= 0.0 {
+                continue;
+            }
+            au += ((e1 * d2.y - e2 * d1.y) / det).abs() * w;
+            av += ((e2 * d1.x - e1 * d2.x) / det).abs() * w;
+            area += w;
+        }
+        if area <= 0.0 { (Vec3::ZERO, Vec3::ZERO) } else { (au / area, av / area) }
+    }
+
     /// Axis-aligned bounds (min, max); zero for an empty mesh.
     pub fn bounds(&self) -> (Vec3, Vec3) {
         if self.vertices.is_empty() {
@@ -373,6 +397,15 @@ mod tests {
         let t = Mesh::torus(1.0, 0.25, 64, 32).uv_world_scale();
         assert!(t.x > TAU && t.x < TAU * 1.06 && (t.y - TAU * 0.25).abs() < 0.02, "{t}");
         assert_eq!(Mesh::default().uv_world_scale(), Vec2::ZERO);
+    }
+
+    #[test]
+    fn uv_axes_follow_the_surface() {
+        // A cylinder: u runs round (x and z), v runs up (y).
+        let (u, v) = Mesh::cylinder(0.5, 2.0, 32).uv_axes();
+        assert!(u.y.abs() < 1e-4 && u.x > 0.1 && u.z > 0.1, "{u}");
+        // (The end caps add a little sideways.)
+        assert!(v.y > 4.0 * (v.x + v.z), "{v}");
     }
 
     use super::*;

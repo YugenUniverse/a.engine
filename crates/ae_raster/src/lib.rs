@@ -14,12 +14,14 @@ pub mod lighting;
 pub mod mesh;
 pub mod picture;
 pub mod render;
+pub mod terrain;
 pub mod texture;
 
 pub use ascii::{Background, ColorStyle, Glow, GlyphSet, History, Mode, Stability, Style};
-pub use camera::{Camera3D, Orbit, Projection, Ray};
+pub use camera::{Camera3D, Follow, Orbit, Projection, Ray};
 pub use glam;
 pub use lighting::{Fog, Shadow, ShadowMap};
 pub use mesh::{Mesh, Vertex};
 pub use render::{FieldSurface, GlyphMapping, GlyphSetId, Light, Material, Raster, Renderer3D, Stats, SurfaceGlyphs};
+pub use terrain::Heightmap;
 pub use texture::{Texture, TextureId};

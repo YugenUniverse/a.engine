@@ -62,6 +62,47 @@ fn field_light_matches_per_pixel_light() {
     assert!(mean < 1.5 && worst < 40, "mean {mean:.2}, worst {worst}");
 }
 
+/// On hills, with the ground's heightmap the field takes its light on the
+/// slopes (facing their way) and still matches per-pixel light; without
+/// it, light taken on the flat is far off.
+#[test]
+fn field_light_follows_the_terrain() {
+    let Some((ctx, mut g)) = setup((240, 240)) else { return };
+    g.camera = Camera3D::looking_at(Vec3::new(0.0, 14.0, 0.01), Vec3::ZERO, 50.0);
+    g.ambient = Vec3::splat(0.05);
+    let hills = ae_raster::Heightmap::from_fn(Vec2::ZERO, 12.0, 97, |x, z| {
+        1.6 * (-(x * x + z * z) / 6.0).exp() + 0.4 * (x * 0.9).sin() * (z * 0.7).cos()
+    });
+    // Low lights hugging the ground: on the hill and on its flanks.
+    g.lights = (0..40)
+        .map(|i| {
+            let a = i as f32 * 2.4;
+            let r = 0.4 + (i as f32 * 0.37).fract() * 3.6;
+            let (x, z) = (a.cos() * r, a.sin() * r);
+            Light::Point { pos: hills.ground(x, z) + Vec3::Y * 0.3, color: Vec3::new(1.2, 0.9, 0.6), range: 1.4 }
+        })
+        .collect();
+    g.field = Some(GroundField { size: 12.0, resolution: 256, ..GroundField::default() });
+    let ground = g.upload(&hills.mesh(120));
+    let shot = |g: &mut Gpu3D, field_lit: bool| {
+        g.begin(Vec3::ZERO);
+        g.draw(ground, Mat4::IDENTITY, &Material { specular: 0.0, field_lit, ..Material::color(Vec3::splat(0.8)) });
+        g.render_layer();
+        read(&ctx, g)
+    };
+    let mean_diff = |a: &Image, b: &Image| {
+        a.rgba.iter().zip(&b.rgba).map(|(x, y)| (*x as i32 - *y as i32).abs()).sum::<i32>() as f64 / a.rgba.len() as f64
+    };
+    let exact = shot(&mut g, false);
+    let flat = shot(&mut g, true);
+    g.set_terrain(Some(&hills));
+    let on_hills = shot(&mut g, true);
+    let (off, on) = (mean_diff(&exact, &flat), mean_diff(&exact, &on_hills));
+    eprintln!("field light vs per pixel on hills: {off:.2}/255 taken flat, {on:.2}/255 on the terrain");
+    assert!(on < 1.5, "on the terrain it should match ({on:.2})");
+    assert!(off > on * 3.0, "taken flat it should be far off ({off:.2} vs {on:.2})");
+}
+
 /// Side view of one stroke blade standing at the origin on a field.
 fn blade_setup() -> Option<(GpuContext, Gpu3D, ae_gpu3d::SpriteBatch, SpriteStyle, SpriteStyle)> {
     let (ctx, mut g) = setup((200, 200))?;

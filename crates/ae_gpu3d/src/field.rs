@@ -20,13 +20,18 @@
 //!
 //! The field is a square of `size` world units at `height`, centred on
 //! `center` (snapped to whole cells). Move `center` with the camera or the
-//! player: the simulation scrolls along and keeps its state.
+//! player: the simulation scrolls along and keeps its state. On hills, give
+//! it the ground's [`Heightmap`] ([`Gpu3D::set_terrain`]): light is then
+//! taken on the slopes, facing the way they face.
 //!
 //! [`Gpu3D::push_field`]: crate::Gpu3D::push_field
+//! [`Gpu3D::set_terrain`]: crate::Gpu3D::set_terrain
+//! [`Heightmap`]: ae_raster::Heightmap
 //! [`SpriteStyle::field`]: crate::SpriteStyle::field
 //! [`FieldSurface::Water`]: ae_raster::FieldSurface::Water
 //! [`FieldSurface::Soft`]: ae_raster::FieldSurface::Soft
 
+use ae_raster::Heightmap;
 use ae_raster::glam::Vec2;
 use bytemuck::{Pod, Zeroable};
 
@@ -206,6 +211,7 @@ pub(crate) struct FieldParamsRaw {
     c: [f32; 4],
     d: [f32; 4],
     e: [f32; 4],
+    t: [f32; 4],
     pushes: [PushRaw; MAX_FIELD_PUSHES],
 }
 
@@ -264,10 +270,36 @@ pub(crate) struct FieldPass {
     pub pushes: Vec<FieldPush>,
     /// Set by `prepare` when a step runs this frame.
     pub step: bool,
+    /// Ground heights (R32Float; 1×1 when flat) and their placement:
+    /// origin x, z, sample step, samples per side (0 = flat).
+    terrain: wgpu::TextureView,
+    terrain_info: [f32; 4],
+}
+
+fn terrain_texture(device: &wgpu::Device, queue: &wgpu::Queue, n: u32, heights: &[f32]) -> wgpu::TextureView {
+    let size = wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ae field terrain"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    queue.write_texture(
+        tex.as_image_copy(),
+        bytemuck::cast_slice(heights),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n * 4), rows_per_image: Some(n) },
+        size,
+    );
+    tex.create_view(&Default::default())
 }
 
 impl FieldPass {
-    pub fn new(device: &wgpu::Device, light_globals: &wgpu::BindGroupLayout) -> Self {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, light_globals: &wgpu::BindGroupLayout) -> Self {
         let src =
             format!("{}\n{}\n{}", include_str!("scene.wgsl"), include_str!("sprites.wgsl"), include_str!("field.wgsl"));
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -311,7 +343,7 @@ impl FieldPass {
         });
         let light_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ae ground field light"),
-            entries: &[params, out(10), out(11)],
+            entries: &[params, out(10), out(11), tex(14)],
         });
         let layout = |io: &wgpu::BindGroupLayout| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -347,6 +379,46 @@ impl FieldPass {
             last_time: None,
             pushes: Vec::new(),
             step: false,
+            terrain: terrain_texture(device, queue, 1, &[0.0]),
+            terrain_info: [0.0; 4],
+        }
+    }
+
+    fn light_group(
+        &self,
+        device: &wgpu::Device,
+        grass: &wgpu::TextureView,
+        ground: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ae ground field light"),
+            layout: &self.light_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 5, resource: self.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(grass) },
+                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(ground) },
+                wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&self.terrain) },
+            ],
+        })
+    }
+
+    /// Take the ground's heights (`None` = flat at the field's `height`).
+    pub fn set_terrain(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, terrain: Option<&Heightmap>) {
+        match terrain {
+            Some(h) => {
+                let n = h.resolution.max(2);
+                assert_eq!(h.heights.len(), (n * n) as usize, "heightmap: resolution² heights");
+                self.terrain = terrain_texture(device, queue, n, &h.heights);
+                self.terrain_info = [h.origin.x, h.origin.y, h.step(), n as f32];
+            }
+            None => {
+                self.terrain = terrain_texture(device, queue, 1, &[0.0]);
+                self.terrain_info = [0.0; 4];
+            }
+        }
+        if let Some(t) = &self.textures {
+            let group = self.light_group(device, &t.light_grass, &t.light_ground);
+            self.textures.as_mut().unwrap().light_io = group;
         }
     }
 
@@ -378,15 +450,7 @@ impl FieldPass {
             })
         };
         let io = [io(0), io(1)];
-        let light_io = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ae ground field light"),
-            layout: &self.light_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 5, resource: self.params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&light_grass) },
-                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&light_ground) },
-            ],
-        });
+        let light_io = self.light_group(device, &light_grass, &light_ground);
         self.textures =
             Some(FieldTextures { resolution: n, state, trample, water, light_grass, light_ground, io, light_io });
         self.current = 0;
@@ -420,6 +484,7 @@ impl FieldPass {
             c: [gr.wind_gain, gr.max_lean, n as f32, field.grass_light_height],
             d: [c * c / (field.cell() * field.cell()), wa.damping, wa.splash, wa.chop],
             e: [so.press, so.fill, so.slump, wa.max_height.max(0.0)],
+            t: self.terrain_info,
             pushes,
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));

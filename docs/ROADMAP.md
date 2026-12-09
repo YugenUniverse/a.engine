@@ -320,6 +320,17 @@ Measured on the dev machine (Intel UHD 620, GL), 64 meshes, `cargo run --release
     - the tiny fonts cover printable ASCII with no two glyphs alike.
   - Cost: within noise (`bench3d`).
   - `ascii_shader`: `h` toggles hold; `donut3d` and the CPU path use `draw_stable`.
+- [x] **Style-test scene (step 12): `night_garden`.** A meadow of stroke grass climbs to a flat hilltop where a ring of mossy stone pillars (two carrying lintels, two broken, one fallen) stands round a fire; far hills, stars and a glyph moon behind. A stand-in figure (body, head and swinging limbs in fine cloth glyphs) carries a lantern up the trail and round the fire, trampling the grass; a follow camera opens on the whole valley and glides in.
+  - **`Heightmap`** (`ae_raster::terrain`): heights on a grid; the ground mesh, height and normal anywhere (to stand figures, grass and props on the ground, or keep a camera above it).
+  - **Field terrain:** `Gpu3D::set_terrain(Some(&heightmap))`: the ground field takes its light on the slopes, facing their way. On a hilly test ground, field light vs per-pixel light went from 7.5/255 (taken flat) to 0.02/255.
+  - **`Follow`** (`ae_raster::camera`): an `Orbit` whose target, distance and turn ease toward a moving subject. Zoom eases in log space, so wide → close moves at an even pace. It can swing behind the subject's heading, and the orbit stays free to turn by hand.
+  - **Sky:** `Material::fog` and `SpriteStyle::fog` (on by default). The moon and the stars switch it off, so fog doesn't swallow them.
+  - In the example: the camera rises to see over hills between it and the figure (quickly up, slowly down). Arrows/WASD walk relative to the camera, and the figure takes its trail again after a few idle seconds. `1 2 3`: wide / mid / close shot; `c`: cinematic.
+  - Cost: about 20–22 ms a frame at 1080p and 75% scale, measured headless with readback, on the dev machine's Intel UHD 620; comparable to the meadow. The grass costs about 3 ms.
+  - **Next to the fire it slowed down:** there every pixel on screen is a glyph surface (paving, pillars, ground) or close-up grass. It is limited by pixel count: headless at the fire, 44 / 32 / 19.5 ms at 100 / 75 / 50% scale. No single part is to blame; fewer lights, sparks, bloom or shadow taps changed nothing beyond noise.
+  - **`DynamicScale`** (`ae_gpu3d`): dynamic resolution. It steps `render_scale` down by 5% when frames average over 110% of the target time and back up after a few seconds with room, so render targets are remade only now and then. `night_garden` uses it by default (`r`: auto / 100 / 75 / 50%). After a step up that fails at once it waits twice as long before trying again: without that, a steady heavy view changed scale 30 times a minute, each a small hitch; now at most 6. Tests: a scene costing 40 ms at full scale settles at 60–65% with at most one step of bounce, rarely changes after that, climbs back to 100% when light, and stays within its limits.
+  - **Frame pacing (the real cause of the choppiness at the fire):** the loop runs on a 60 Hz CPU timer and never waited for the GPU. When the GPU fell behind, work piled up in the driver, which stalled at random. Frames reached the screen unevenly while the fps count and `dt` (CPU loop times) still read about 60, so `DynamicScale` never saw it either. The window backend now waits, after each frame, for the GPU to finish the frame before it (at most about one frame queued ahead, skipped presents included). A slow GPU then slows the loop evenly, and `dt`, fps and dynamic resolution see the true frame time.
+  - **Glyphs on stretched objects:** a mesh's glyph cells used one average of the object's scale, so a cylinder stretched tall got glyphs sized wrong. Now each UV direction is measured on its own (`Mesh::uv_axes`), so glyphs keep their world size. The ruin's glyphs are also finer: 0.05 on the pillars, 0.08 on the paving.
 
 Scene rendering plus readback is about 4 ms at 1920×540 px. Drawing cells straight from GPU memory (a device shared with the window backend) would remove the readback wait. That is postponed: the pipeline already fits the frame budget at the target sizes.
 
@@ -446,13 +457,13 @@ How the rasterizer works:
 ---
 
 ## Part 4: Next step
-M4 steps 1–4 are done (GPU renderer and ASCII pass, textures, shadows, fog, glow). Next in M4, re-ordered after the main inspiration video:
+M4 steps 1–4 are done (GPU renderer and ASCII pass, textures, shadows, fog, glow). Then, in M4, re-ordered after the main inspiration video (all done):
 1. ~~**Direct-to-window 3D**~~ (done). Later: the screen-grid ASCII path can also skip the readback by drawing cells from the GPU buffer.
 2. ~~**Surface glyphs**~~ (done, with per-glyph color through textures, `Surface` mapping for curved meshes, and bloom). Later: custom fonts for glyph sets.
 3. ~~**Stroke grass**~~ (done, as general glyph sprites: grass, flowers, embers, fireflies).
 4. ~~**Many point lights**~~ (done: clustered culling, fireflies in the meadow).
 5. ~~**Screen-grid stability:**~~ (done: hysteresis with motion-aware release, CPU and GPU; 4×6 and 6×8 fonts).
-6. **Style-test scene** (our own design): high ground, a stone structure with moss, stroke grass, a fire with glow, a glyph moon, a walking stand-in figure, and a follow camera that zooms from wide to close.
+6. ~~**Style-test scene**~~ (done: `night_garden`, with heightmaps, terrain-aware field light, a follow camera and fog-free sky).
 
 ## Verification
 - `cargo test --workspace`: grid ops, clipping, box-joining, FOV symmetry, converter outputs on known images (golden tests: small expected `.txt` snapshots)

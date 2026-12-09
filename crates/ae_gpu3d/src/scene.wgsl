@@ -38,7 +38,7 @@ struct Mat {
     glyph_uv: vec4<f32>,  // xy = glyph cells per UV unit
     ink: vec4<f32>,       // rgb glyph color multiplier
     paper: vec4<f32>,     // rgb background multiplier
-    surf: vec4<f32>,      // field surfaces: rgb = sky color reflected (water)
+    surf: vec4<f32>,      // field surfaces: rgb = sky color reflected (water); w = 1: no fog
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -446,7 +446,7 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
         let cov = textureSampleGrad(glyph_tex, glyph_samp, fract(gp), idx, gx, gy).r;
         color = mix(paper * m.paper.rgb, lit * m.ink.rgb, cov);
     }
-    if (g.fog2.y > 0.5) {
+    if (g.fog2.y > 0.5 && m.surf.w < 0.5) {
         let d = length(i.world - g.eye.xyz);
         let f = 1.0 - exp(-max(d - g.fog2.x, 0.0) * max(g.fog.w, 0.0));
         color = mix(color, g.fog.rgb, f);

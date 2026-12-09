@@ -170,3 +170,30 @@ fn point_lights_light_sprites_per_draw() {
     assert!(has(0, 100, &|p| p[0] > 200 && p[2] < 50), "left blade keeps its first (red) draw");
     assert!(has(100, 200, &|p| p[2] > 200 && p[0] < 50), "right blade is blue");
 }
+
+/// Thick fog hides a far wall and a far sprite, unless they are sky
+/// (`fog: false`).
+#[test]
+fn sky_ignores_fog() {
+    let Some((ctx, mut g)) = setup() else { return };
+    let set = g.add_glyph_set_ordered("#", 0.0).unwrap();
+    let wall = g.upload(&Mesh::plane(0.8, 1));
+    g.fog = Some(ae_raster::Fog { color: Vec3::ZERO, density: 5.0, start: 0.0 });
+    let mut red = |fog: bool| -> (usize, usize) {
+        g.begin(Vec3::ZERO);
+        let behind = Mat4::from_translation(Vec3::new(-0.5, 0.5, -1.0)) * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        g.draw(wall, behind, &Material { unlit: true, fog, ..Material::color(Vec3::new(1.0, 0.0, 0.0)) });
+        let star = GlyphSprite::new(Vec3::new(0.5, 0.0, -1.0), 1.0, Vec3::new(1.0, 0.0, 0.0));
+        g.draw_sprites(&[star], &SpriteStyle { fog, ..SpriteStyle::glow(set) });
+        g.render_layer();
+        let img = read(&ctx, &g);
+        let red_in = |xs: std::ops::Range<u32>| {
+            xs.flat_map(|x| (0..SIZE.1).map(move |y| (x, y))).filter(|&(x, y)| img.pixel(x, y).r > 200).count()
+        };
+        (red_in(0..SIZE.0 / 2), red_in(SIZE.0 / 2..SIZE.0))
+    };
+    let (wall_fog, star_fog) = red(true);
+    let (wall_sky, star_sky) = red(false);
+    assert_eq!((wall_fog, star_fog), (0, 0), "fog should swallow both");
+    assert!(wall_sky > 1000 && star_sky > 200, "sky stays clear: wall {wall_sky}, star {star_sky}");
+}

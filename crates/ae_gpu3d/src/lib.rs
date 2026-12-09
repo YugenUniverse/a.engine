@@ -23,6 +23,7 @@ use bytemuck::{Pod, Zeroable};
 
 mod ascii_pass;
 mod clusters;
+mod dynamic_scale;
 mod field;
 mod gbuffer;
 mod glyphs;
@@ -30,6 +31,7 @@ mod layer_pass;
 mod sprites;
 
 use ascii_pass::AsciiPass;
+pub use dynamic_scale::DynamicScale;
 pub use field::{FieldLayers, FieldPush, GrassLayer, GroundField, MAX_FIELD_PUSHES, SoftLayer, WaterLayer};
 use gbuffer::Targets;
 use glyphs::GlyphAtlas;
@@ -127,7 +129,8 @@ struct MaterialRaw {
     glyph_uv: [f32; 4],
     ink: [f32; 4],
     paper: [f32; 4],
-    /// Field surfaces: rgb = color reflected from the sky (water).
+    /// Field surfaces: rgb = color reflected from the sky (water); w = 1:
+    /// no fog.
     surf: [f32; 4],
 }
 
@@ -171,6 +174,7 @@ impl MaterialRaw {
             ink: [0.0; 4],
             paper: [0.0; 4],
         };
+        raw.surf[3] = if m.fog { 0.0 } else { 1.0 };
         let (Some(sg), Some(f)) = (m.glyphs, fit) else { return raw };
         let size = sg.size.max(1e-6);
         let cell = (size * f.aspect, size);
@@ -199,6 +203,8 @@ struct GpuMesh {
     index_count: u32,
     /// World length of one UV unit (u, v), for `GlyphMapping::Surface`.
     uv_scale: ae_raster::glam::Vec2,
+    /// Which way u and v run in the mesh's own space ([`Mesh::uv_axes`]).
+    uv_axes: (Vec3, Vec3),
 }
 
 struct DrawCmd {
@@ -226,8 +232,8 @@ pub struct Gpu3D {
     /// Share of the window's pixels the 3D renders at, for
     /// [`Gpu3D::render_layer`] (1 = full; 0.75 and 0.5 cost about 55% and
     /// 30% as much, smoothly upscaled). Applied by [`Gpu3D::fit_pixels`].
-    /// The biggest single lever on a weak GPU; drive it from frame time
-    /// for dynamic resolution.
+    /// The biggest single lever on a weak GPU; [`DynamicScale`] drives it
+    /// from frame times (dynamic resolution).
     pub render_scale: f32,
     /// The ground field grass and field-lit ground read (bend and point
     /// light per cell; see [`GroundField`]). `None` = off.
@@ -599,7 +605,7 @@ impl Gpu3D {
         let bind = Self::make_bind(&device, &bind_layout, &globals, &lights_buf, &materials_buf, &clusters_buf);
         let light_globals_bind =
             light_globals_bind(&device, &light_globals_layout, &globals, &lights_buf, &clusters_buf);
-        let field_pass = field::FieldPass::new(&device, &light_globals_layout);
+        let field_pass = field::FieldPass::new(&device, &queue, &light_globals_layout);
         let ascii = AsciiPass::new(&device);
         let layer_pass = LayerPass::new(&device);
         let white = make_texture(&device, &queue, &tex_layout, &sampler, &Texture::solid(ae_raster::glam::Vec4::ONE));
@@ -740,6 +746,7 @@ impl Gpu3D {
             indices: ibuf,
             index_count: indices.len() as u32,
             uv_scale: mesh.uv_world_scale(),
+            uv_axes: mesh.uv_axes(),
         });
         MeshId(self.meshes.len() as u32 - 1)
     }
@@ -876,10 +883,20 @@ impl Gpu3D {
         }
         let mat = self.materials.len() as u32;
         let fit = material.glyphs.and_then(|g| self.glyph_atlas.range(g.set)).map(|(first, count, aspect)| {
-            // Object scale from the first instance (glyph size stays in world units).
+            // Object scale from the first instance, along each UV direction
+            // (glyph size stays in world units, round on stretched objects).
             let m = Mat3::from_mat4(models[0]);
-            let scale = (m.x_axis.length() + m.y_axis.length() + m.z_axis.length()) / 3.0;
-            GlyphFit { first, count, aspect, uv_world: self.meshes[mesh.0 as usize].uv_scale * scale }
+            let gm = &self.meshes[mesh.0 as usize];
+            let stretch = |axis: Vec3| {
+                let len = axis.length();
+                if len > 1e-8 {
+                    (m * axis).length() / len
+                } else {
+                    (m.x_axis.length() + m.y_axis.length() + m.z_axis.length()) / 3.0
+                }
+            };
+            let uv_world = gm.uv_scale * ae_raster::glam::Vec2::new(stretch(gm.uv_axes.0), stretch(gm.uv_axes.1));
+            GlyphFit { first, count, aspect, uv_world }
         });
         self.materials.push(MaterialRaw::from(material, fit));
         let first = self.instances.len() as u32;
@@ -1192,6 +1209,13 @@ impl Gpu3D {
     /// particles, leaves or cloth with the same wind as the grass.
     pub fn wind_at(&self, p: Vec3, phase: f32) -> Vec3 {
         self.winds.iter().take(MAX_WINDS).map(|w| w.at(p, self.time, phase)).sum()
+    }
+
+    /// The ground's heights under the field (`None` = flat at its
+    /// `height`): the field's light is taken on the slopes. Set once, or
+    /// again when the ground changes; it stays across fields.
+    pub fn set_terrain(&mut self, terrain: Option<&ae_raster::Heightmap>) {
+        self.field_pass.set_terrain(&self.device, &self.queue, terrain);
     }
 
     /// Bend the ground field this frame (see [`FieldPush`]): call every

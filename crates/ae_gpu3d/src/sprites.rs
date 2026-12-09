@@ -81,6 +81,8 @@ pub struct SpriteStyle {
     pub unlit: bool,
     /// Style id written for the screen-grid ASCII pass (like a material's).
     pub style_id: f32,
+    /// Fades into the fog with distance (off for stars and other sky).
+    pub fog: bool,
 }
 
 impl SpriteStyle {
@@ -99,6 +101,7 @@ impl SpriteStyle {
             emissive: Vec3::ZERO,
             unlit: false,
             style_id: 0.0,
+            fog: true,
         }
     }
 
@@ -247,17 +250,22 @@ impl SpriteStyleRaw {
             Facing::Upright => 0.0,
             Facing::Camera => 1.0,
         };
-        Self {
+        let mut raw = Self {
             a: [range.0 as f32, range.1 as f32, range.2, s.lean_steps as f32],
             b: [facing, s.wind, s.cutoff, if s.unlit { 1.0 } else { 0.0 }],
             c: [s.emissive.x, s.emissive.y, s.emissive.z, s.style_id],
             d: [s.tint.x, s.tint.y, s.tint.z, s.lean_sensitivity],
+            // w: 1 = fade on, + 2 = no fog.
             e: match s.fade {
                 Some((near, far)) => [s.gradient, near, far.max(near + 1e-3), 1.0],
                 None => [s.gradient, 0.0, 0.0, 0.0],
             },
             f: [first as f32, count as f32, lit as f32, if s.field { 1.0 } else { 0.0 }],
+        };
+        if !s.fog {
+            raw.e[3] += 2.0;
         }
+        raw
     }
 }
 

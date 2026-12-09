@@ -135,13 +135,16 @@ pub struct Material {
     pub glyphs: Option<SurfaceGlyphs>,
     /// GPU (`ae_gpu3d`): take point lights from the ground field's light
     /// map instead of trying each light per pixel: one texture read however
-    /// many small lights there are. For ground at the field's height (it
-    /// assumes an upward normal). The CPU renderer lights it as usual.
+    /// many small lights there are. For ground at the field's height, or
+    /// on the terrain given to `Gpu3D::set_terrain`. The CPU renderer lights it as usual.
     pub field_lit: bool,
     /// GPU (`ae_gpu3d`): whether the surface moves with the ground field
     /// (water waves, dents in snow or sand). Use an upward-facing, finely
     /// divided mesh. The CPU renderer draws it flat.
     pub field_surface: FieldSurface,
+    /// Fades into the fog with distance. Off for the sky (a moon, stars,
+    /// far mountains painted on a dome), which the fog doesn't reach.
+    pub fog: bool,
 }
 
 /// A glyph set registered with a renderer (`Gpu3D::add_glyph_set`).
@@ -248,6 +251,7 @@ impl Default for Material {
             glyphs: None,
             field_lit: false,
             field_surface: FieldSurface::Solid,
+            fog: true,
         }
     }
 }
@@ -586,7 +590,7 @@ impl Renderer3D {
                     _ => None,
                 };
                 let mut color = if mat.unlit { base + mat.emissive } else { self.shade(world, n, base, eye, mat, lit) };
-                if let Some(fog) = &self.fog {
+                if let Some(fog) = self.fog.as_ref().filter(|_| mat.fog) {
                     color = fog.apply(color, (world - eye).length());
                 }
                 self.raster.zbuf[i] = z;
@@ -859,5 +863,19 @@ mod tests {
         let near = r.raster().color[r.raster().index(20, 29)];
         let far = r.raster().color[r.raster().index(20, 16)];
         assert!(near.x > far.x && far.z > near.z, "near {near} far {far}");
+    }
+
+    /// The sky (`fog: false`) stays clear however far it is.
+    #[test]
+    fn sky_ignores_fog() {
+        let mut r = Renderer3D::new(40, 30, 1.0);
+        r.camera = Camera3D::looking_at(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 1.0, -1.0), 60.0);
+        r.fog = Some(Fog { color: Vec3::new(0.0, 0.0, 1.0), density: 0.3, start: 0.0 });
+        r.begin(Vec3::ZERO);
+        let m = Material { unlit: true, fog: false, ..Material::color(Vec3::new(1.0, 0.0, 0.0)) };
+        r.draw(&Mesh::plane(200.0, 8), Mat4::IDENTITY, &m);
+        r.end();
+        let far = r.raster().color[r.raster().index(20, 16)];
+        assert!((far - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-4, "{far}");
     }
 }

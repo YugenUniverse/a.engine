@@ -22,6 +22,7 @@ struct FieldParams {
     c: vec4<f32>,   // x = wind gain, y = max lean, z = cells per side, w = grass light height
     d: vec4<f32>,   // water: x = (speed / cell)², y = damping, z = splash, w = chop
     e: vec4<f32>,   // soft ground: x = press, y = fill, z = slump; w = water max height
+    t: vec4<f32>,   // terrain: xy = origin (world xz), z = sample step, w = samples per side (0 = flat)
     pushes: array<FieldPush, 32>,
 };
 
@@ -34,6 +35,28 @@ struct FieldParams {
 @group(1) @binding(9) var field_out_b: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(10) var light_out_grass: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(11) var light_out_ground: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(14) var terrain: texture_2d<f32>;
+
+fn terrain_sample(i: vec2<i32>) -> f32 {
+    return textureLoad(terrain, clamp(i, vec2<i32>(0), vec2<i32>(i32(fp.t.w) - 1)), 0).r;
+}
+
+// Ground height at world xz (bilinear, as Heightmap::height_at).
+fn terrain_height(xz: vec2<f32>) -> f32 {
+    let gp = (xz - fp.t.xy) / fp.t.z;
+    let i = vec2<i32>(floor(gp));
+    let f = gp - floor(gp);
+    let a = mix(terrain_sample(i), terrain_sample(i + vec2<i32>(1, 0)), f.x);
+    let b = mix(terrain_sample(i + vec2<i32>(0, 1)), terrain_sample(i + vec2<i32>(1, 1)), f.x);
+    return mix(a, b, f.y);
+}
+
+fn terrain_normal(xz: vec2<f32>) -> vec3<f32> {
+    let e = fp.t.z;
+    let dx = terrain_height(xz + vec2<f32>(e, 0.0)) - terrain_height(xz - vec2<f32>(e, 0.0));
+    let dz = terrain_height(xz + vec2<f32>(0.0, e)) - terrain_height(xz - vec2<f32>(0.0, e));
+    return normalize(vec3<f32>(-dx, 2.0 * e, -dz));
+}
 
 fn field_cell_world(cell: vec2<u32>) -> vec2<f32> {
     let size = g.field.z / fp.c.z;
@@ -178,8 +201,8 @@ fn cs_field_sim(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(field_out_w, cell, vec4<f32>(wh, wv, 0.0, 0.0));
 }
 
-// Point light reaching `p` from straight up (`wrap` as in `shade`).
-fn field_point_light(p: vec3<f32>, wrap: f32) -> vec3<f32> {
+// Point light reaching `p` on a surface facing `n` (`wrap` as in `shade`).
+fn field_point_light(p: vec3<f32>, n: vec3<f32>, wrap: f32) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     let ci = cluster_index(p);
     let first = clusters[2u * ci];
@@ -193,7 +216,7 @@ fn field_point_light(p: vec3<f32>, wrap: f32) -> vec3<f32> {
             continue;
         }
         let inv = inverseSqrt(max(d2, 1e-12));
-        let ndl = (d.y * inv + wrap) / (1.0 + wrap);
+        let ndl = (dot(d, n) * inv + wrap) / (1.0 + wrap);
         if (ndl <= 0.0) {
             continue;
         }
@@ -210,8 +233,14 @@ fn cs_field_light(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let p = field_cell_world(id.xy);
-    let ground = vec3<f32>(p.x, g.field2.x, p.y);
+    var ground = vec3<f32>(p.x, g.field2.x, p.y);
+    var up = vec3<f32>(0.0, 1.0, 0.0);
+    if (fp.t.w > 0.5) {
+        ground.y = terrain_height(p);
+        up = terrain_normal(p);
+    }
+    // Blades stand upright on any slope; the ground faces its slope.
     let grass = ground + vec3<f32>(0.0, fp.c.w, 0.0);
-    textureStore(light_out_grass, vec2<i32>(id.xy), vec4<f32>(field_point_light(grass, 1.0), 1.0));
-    textureStore(light_out_ground, vec2<i32>(id.xy), vec4<f32>(field_point_light(ground, 0.0), 1.0));
+    textureStore(light_out_grass, vec2<i32>(id.xy), vec4<f32>(field_point_light(grass, vec3<f32>(0.0, 1.0, 0.0), 1.0), 1.0));
+    textureStore(light_out_ground, vec2<i32>(id.xy), vec4<f32>(field_point_light(ground, up, 0.0), 1.0));
 }
