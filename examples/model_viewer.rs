@@ -26,7 +26,7 @@
 
 use std::f32::consts::TAU;
 
-use aengine::asset::{Humanoid, Model, Pose};
+use aengine::asset::{Humanoid, Model, Play, Player, Pose};
 use aengine::gpu3d::{
     DynamicScale, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GpuModel, GrassLayer, GroundField, MeshId,
     ParticleEmitter, Particles, SpriteField, SpriteLod, SpriteStyle, Wind,
@@ -49,6 +49,8 @@ const MEADOW: f32 = 45.0;
 const RUN_PACE: f32 = 1.7;
 /// Pack sizes (n cycles): every fox is bent on the GPU.
 const PACKS: [usize; 3] = [1, 8, 32];
+/// Dust puffs alive at once (one per footstep, reused in turn).
+const DUST_POOL: usize = 24;
 /// Fixed render scales (r cycles: auto, then these).
 const SCALES: [f32; 3] = [1.0, 0.75, 0.5];
 const LOOKS: [&str; 3] = ["screen", "fur", "plain"];
@@ -69,6 +71,10 @@ struct Scene {
     fire: [Particles; 3],
     sparks: GlyphSetId,
     motes: GlyphSetId,
+    /// Dust kicked up by footsteps: a pool of one-shot systems, used in turn.
+    dust: Vec<Particles>,
+    next_dust: usize,
+    puffs: GlyphSetId,
 }
 
 struct Viewer {
@@ -84,10 +90,11 @@ struct Viewer {
     scene: Option<Scene>,
     error: Option<String>,
     clip: usize,
-    /// The clip fading out, its time, and the fade's progress (0..1).
-    previous: Option<(usize, f32)>,
-    fade: f32,
-    clip_t: f32,
+    /// One per character (the leader first), each a little out of step:
+    /// cross-fades and footstep events.
+    players: Vec<Player>,
+    /// Where feet landed since the last frame (in the world), for dust.
+    footfalls: Vec<Vec3>,
     speed: f32,
     angle: f32,
     rate: f32,
@@ -126,9 +133,8 @@ impl Viewer {
             scene: None,
             error: None,
             clip: 0,
-            previous: None,
-            fade: 1.0,
-            clip_t: 0.0,
+            players: Vec::new(),
+            footfalls: Vec::new(),
             speed: 0.0,
             angle: 0.0,
             rate: 1.0,
@@ -146,7 +152,11 @@ impl Viewer {
         };
         let loaded = if v.path == "figure" { Ok(Humanoid::default().build()) } else { Model::load(&v.path) };
         match loaded {
-            Ok(m) => {
+            Ok(mut m) => {
+                // Footstep events in every clip (from where the feet land).
+                for c in 0..m.animations.len() {
+                    m.mark_footsteps(c);
+                }
                 // Fit about a metre tall model whatever its units.
                 let (lo, hi) = m.bounds();
                 let size = (hi - lo).max_element().max(1e-6);
@@ -168,6 +178,14 @@ impl Viewer {
                     .collect();
                 // Start on the walk if there is one.
                 v.clip = m.animations.iter().position(|a| a.name.eq_ignore_ascii_case("walk")).unwrap_or(0);
+                v.players = (0..PACKS[PACKS.len() - 1])
+                    .map(|k| {
+                        let mut p = Player::new();
+                        p.play(&m, 0, v.clip, Play::default().speed(v.pace.get(v.clip).copied().unwrap_or(1.0)));
+                        p.update(&m, k as f32 * 0.37);
+                        p
+                    })
+                    .collect();
                 (v.speed, v.lift) = v.strides.get(v.clip).copied().unwrap_or((0.0, v.lift));
                 v.model = Some(m);
             }
@@ -181,30 +199,13 @@ impl Viewer {
         if clip >= m.animations.len() || clip == self.clip {
             return;
         }
-        self.previous = Some((self.clip, self.clip_t));
-        self.fade = 0.0;
-        // Start the new clip at the same point of its cycle (gaits begin
-        // on the same footfall), so the legs don't scramble in the fade.
-        let (old, new) = (m.animations[self.clip].duration, m.animations[clip].duration);
-        let phase = if old > 0.0 { (self.clip_t / old).fract() } else { 0.0 };
         self.clip = clip;
-        self.clip_t = phase * new;
-    }
-
-    /// The pose of fox `k` of the pack (each a little out of step).
-    fn pose(&self, m: &Model, k: usize) -> Pose {
-        if m.animations.is_empty() {
-            return Pose::rest(m);
+        // In step: gaits begin on the same footfall, so the legs don't
+        // scramble in the fade.
+        let play = Play::default().fade(FADE).speed(self.pace.get(clip).copied().unwrap_or(1.0)).synced();
+        for p in &mut self.players {
+            p.play(m, 0, clip, play);
         }
-        let lag = k as f32 * 0.37;
-        let mut pose = m.animations[self.clip].pose(m, self.clip_t + lag);
-        if let Some((prev, t)) = self.previous {
-            let from = m.animations[prev].pose(m, t + lag);
-            let mut mixed = from;
-            mixed.blend(&pose, smooth(self.fade));
-            pose = mixed;
-        }
-        pose
     }
 
     /// Where the model stands and which way it faces.
@@ -218,11 +219,6 @@ impl Viewer {
     }
 }
 
-fn smooth(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 impl Scene {
     fn new(mut r: Gpu3D, model: &Model) -> Result<Self, String> {
         let grass_set = r.add_glyph_set_ordered("\\|/(|)`!'", 0.4)?;
@@ -233,11 +229,13 @@ impl Scene {
         // In order over a particle's life: hot, cooling, ash.
         let sparks = r.add_glyph_set_ordered("*+.", 1.0)?;
         let motes = r.add_glyph_set_ordered(".", 1.0)?;
+        let puffs = r.add_glyph_set_ordered("o:.", 1.0)?;
         let fire = [
             r.add_particles(&ParticleEmitter::flame(Vec3::ZERO)),
             r.add_particles(&ParticleEmitter::embers(Vec3::Y * 0.3)),
             r.add_particles(&ParticleEmitter::fireflies(Vec3::Y * 0.8, Vec3::new(14.0, 0.6, 14.0))),
         ];
+        let dust = (0..DUST_POOL).map(|_| r.add_particles(&ParticleEmitter::dust(Vec3::ZERO))).collect();
         let mut rng = Rng::new(5);
         let grass: Vec<GlyphSprite> = (0..GRASS)
             .map(|_| {
@@ -267,6 +265,9 @@ impl Scene {
             fire,
             sparks,
             motes,
+            dust,
+            next_dust: 0,
+            puffs,
         })
     }
 }
@@ -331,6 +332,10 @@ impl Game for Viewer {
             if ctx.pressed(Key::Char('.')) {
                 *p = (*p * 1.1).min(4.0);
             }
+            if let Some(m) = &self.model {
+                let play = Play::default().speed(*p);
+                self.players.iter_mut().for_each(|pl| pl.play(m, 0, self.clip, play));
+            }
         }
         if ctx.pressed(Key::Char(' ')) {
             self.paused = !self.paused;
@@ -357,13 +362,31 @@ impl Game for Viewer {
         let dt = if self.paused { 0.0 } else { ctx.dt().min(0.1) * self.rate };
         self.t += dt;
         let pace = |c: usize| self.pace.get(c).copied().unwrap_or(1.0);
-        self.clip_t += dt * pace(self.clip);
-        if let Some((prev, t)) = &mut self.previous {
-            *t += dt * pace(*prev);
-        }
-        self.fade = (self.fade + dt / FADE).min(1.0);
-        if self.fade >= 1.0 {
-            self.previous = None;
+        // Play on; note where each running character's feet land.
+        if let Some(m) = &self.model {
+            let placed: Vec<Mat4> = (0..PACKS[self.pack])
+                .map(|k| {
+                    let (pos, ahead) = self.placement(k);
+                    Mat4::from_translation(pos + Vec3::Y * self.lift)
+                        * Mat4::from_rotation_y(ahead.x.atan2(ahead.z))
+                        * Mat4::from_scale(Vec3::splat(self.scale))
+                })
+                .collect();
+            let mut falls = Vec::new();
+            for (k, p) in self.players.iter_mut().take(PACKS[self.pack]).enumerate() {
+                let step = p.update(m, dt);
+                let feet: Vec<usize> = step
+                    .events
+                    .iter()
+                    .filter(|e| e.name == "footstep" && e.weight > 0.5)
+                    .filter_map(|e| e.node)
+                    .collect();
+                if !feet.is_empty() {
+                    let world = p.pose(m).world(m);
+                    falls.extend(feet.iter().map(|&f| placed[k].transform_point3(world[f].w_axis.truncate())));
+                }
+            }
+            self.footfalls.extend(falls);
         }
         // Ground speed eases toward the clip's, matching the cross-fade.
         let (goal, lift) = self.strides.get(self.clip).copied().unwrap_or((0.0, self.lift));
@@ -437,7 +460,8 @@ impl Viewer {
     fn render(&mut self, view: Rect, px: (u32, u32)) -> Option<aengine::gpu3d::Layer> {
         let model = self.model.as_ref()?;
         let foxes = PACKS[self.pack];
-        let poses: Vec<(Pose, (Vec3, Vec3))> = (0..foxes).map(|k| (self.pose(model, k), self.placement(k))).collect();
+        let poses: Vec<(Pose, (Vec3, Vec3))> =
+            (0..foxes).map(|k| (self.players[k].pose(model), self.placement(k))).collect();
         let (pos, _) = poses[0].1;
         let sc = self.scene.as_mut()?;
         while sc.pack.len() < foxes {
@@ -504,6 +528,16 @@ impl Viewer {
         }
         let lod = self.lod.then_some(SpriteLod::default());
         r.draw_sprite_field(&sc.grass, &SpriteStyle { lod, ..SpriteStyle::grass(sc.grass_set, 3) });
+        // A puff of dust where each foot landed.
+        for at in self.footfalls.drain(..) {
+            let d = sc.dust[sc.next_dust];
+            sc.next_dust = (sc.next_dust + 1) % sc.dust.len();
+            r.set_particles(d, &ParticleEmitter::dust(at));
+            r.burst_particles(d);
+        }
+        for &d in &sc.dust {
+            r.draw_particles(d, &SpriteStyle::glow(sc.puffs));
+        }
         let [flame, embers, flies] = sc.fire;
         r.draw_particles(flame, &SpriteStyle::glow(sc.sparks));
         r.draw_particles(embers, &SpriteStyle::glow(sc.sparks));

@@ -219,7 +219,7 @@ impl Model {
                 channels.push(channel(ChannelValues::Scale(poses.iter().map(|p| p.locals[node].scale).collect())));
             }
         }
-        Animation { name: name.to_string(), channels, duration }
+        Animation { name: name.to_string(), channels, duration, events: Vec::new() }
     }
 
     /// The node with this name.

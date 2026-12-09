@@ -114,6 +114,21 @@ pub struct Animation {
     pub channels: Vec<Channel>,
     /// Length in seconds (the last keyframe of any channel).
     pub duration: f32,
+    /// Named moments (footsteps, a sword's hit), in time order; glTF has
+    /// none: add them with [`Animation::add_event`] or
+    /// [`Model::mark_footsteps`]. A [`crate::Player`] reports them as it
+    /// plays past them.
+    pub events: Vec<AnimEvent>,
+}
+
+/// A named moment in a clip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimEvent {
+    /// Seconds from the clip's start.
+    pub time: f32,
+    pub name: String,
+    /// Where it happens, if somewhere (the foot of a footstep).
+    pub node: Option<usize>,
 }
 
 /// Keyframes for one property of one node.
@@ -394,7 +409,7 @@ fn animation(a: &gltf::Animation, buffers: &[gltf::buffer::Data]) -> Animation {
         duration = duration.max(times.last().copied().unwrap_or(0.0));
         channels.push(Channel { node: c.target().node().index(), interpolation, times, values });
     }
-    Animation { name: a.name().unwrap_or_default().to_string(), channels, duration }
+    Animation { name: a.name().unwrap_or_default().to_string(), channels, duration, events: Vec::new() }
 }
 
 #[cfg(test)]

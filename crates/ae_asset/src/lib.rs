@@ -9,13 +9,15 @@
 pub mod anim;
 pub mod humanoid;
 pub mod model;
+pub mod player;
 pub mod rig;
 
 pub use anim::{Pose, Stride, skin_mesh};
 pub use humanoid::Humanoid;
+pub use player::{FiredEvent, Mask, Play, Player};
 pub use rig::{Bone, Rig};
 
 pub use model::{
-    Animation, Channel, ChannelValues, Interpolation, Model, ModelMaterial, ModelMesh, Node, Primitive, Skin,
-    SkinWeights, Transform,
+    AnimEvent, Animation, Channel, ChannelValues, Interpolation, Model, ModelMaterial, ModelMesh, Node, Primitive,
+    Skin, SkinWeights, Transform,
 };

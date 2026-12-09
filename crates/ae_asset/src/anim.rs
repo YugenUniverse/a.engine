@@ -34,6 +34,21 @@ impl Pose {
         }
     }
 
+    /// Mix toward `other` by `t`, per node scaled by `mask` (missing
+    /// nodes count as 1).
+    pub fn blend_masked(&mut self, other: &Pose, t: f32, mask: Option<&[f32]>) {
+        let t = t.clamp(0.0, 1.0);
+        for (i, (a, b)) in self.locals.iter_mut().zip(&other.locals).enumerate() {
+            let t = t * mask.and_then(|m| m.get(i)).copied().unwrap_or(1.0);
+            if t <= 0.0 {
+                continue;
+            }
+            a.translation = a.translation.lerp(b.translation, t);
+            a.rotation = nlerp(a.rotation, b.rotation, t);
+            a.scale = a.scale.lerp(b.scale, t);
+        }
+    }
+
     /// Model-space transform of every node.
     pub fn world(&self, model: &Model) -> Vec<Mat4> {
         let local: Vec<Mat4> = self.locals.iter().map(Transform::matrix).collect();
@@ -63,6 +78,15 @@ impl Animation {
     /// the clip does not move keep their transform.
     pub fn sample_into(&self, t: f32, pose: &mut Pose) {
         let t = if self.duration > 0.0 { t.rem_euclid(self.duration) } else { 0.0 };
+        self.write_at(t, pose);
+    }
+
+    /// Write this clip at `t`, held at its ends (for clips played once).
+    pub fn sample_once_into(&self, t: f32, pose: &mut Pose) {
+        self.write_at(t.clamp(0.0, self.duration.max(0.0)), pose);
+    }
+
+    fn write_at(&self, t: f32, pose: &mut Pose) {
         for c in &self.channels {
             let Some(local) = pose.locals.get_mut(c.node) else { continue };
             match &c.values {
@@ -71,6 +95,16 @@ impl Animation {
                 ChannelValues::Scale(v) => local.scale = sample(c, v, t, Vec3::lerp),
             }
         }
+    }
+
+    /// Node `node`'s translation at `t` (held at the ends), or `None` if
+    /// the clip doesn't move it.
+    pub fn translation_at(&self, node: usize, t: f32) -> Option<Vec3> {
+        let t = t.clamp(0.0, self.duration.max(0.0));
+        self.channels.iter().find_map(|c| match &c.values {
+            ChannelValues::Translation(v) if c.node == node => Some(sample(c, v, t, Vec3::lerp)),
+            _ => None,
+        })
     }
 
     /// This clip at time `t` over the model's rest pose.

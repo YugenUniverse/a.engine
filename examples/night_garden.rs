@@ -20,7 +20,7 @@
 
 use std::f32::consts::{PI, TAU};
 
-use aengine::asset::{Humanoid, Model};
+use aengine::asset::{Humanoid, Model, Play, Player};
 use aengine::gpu3d::{Bloom, DynamicScale, GpuModel};
 use aengine::gpu3d::{
     FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId, SpriteBatch, SpriteStyle, Wind,
@@ -199,10 +199,10 @@ struct Garden {
     camera: Follow,
     figure: Figure,
     /// The figure's body (`ae_asset::Humanoid`, made in code), its walk
-    /// clip's ground speed, and where the walk clip is.
+    /// clip's ground speed, and the player fading between its clips.
     body: Model,
     walk_speed: f32,
-    walk_t: f32,
+    player: Player,
     drag: Option<Point>,
     /// Seconds since the last walk key (the trail resumes after IDLE).
     idle: f32,
@@ -319,13 +319,15 @@ impl Garden {
         }
         .build();
         let walk_speed = body.stride(WALK).speed.max(0.1);
+        let mut player = Player::new();
+        player.play(&body, 0, IDLE_CLIP, Play::default());
         Self {
             scene: None,
             error: None,
             body,
             walk_speed,
             figure: Figure { pos: start, facing: Vec3::new(0.3, 0.0, -1.0).normalize(), speed: 0.0, next: 1 },
-            walk_t: 0.0,
+            player,
             land,
             camera,
             drag: None,
@@ -358,8 +360,19 @@ impl Garden {
             dir = self.figure.autopilot();
         }
         self.figure.walk(dir, dt, &self.land);
-        // The walk clip runs with the ground: feet planted at any speed.
-        self.walk_t += dt * self.figure.speed / self.walk_speed;
+        // Walking past a slow amble, standing below a slower one (apart, so
+        // it doesn't flicker at the edge); the walk runs with the ground,
+        // feet planted at any speed.
+        let speed = self.figure.speed;
+        let walking = self.player.current(0).map(|(c, _)| c) == Some(WALK);
+        let rate = (speed / self.walk_speed).max(0.35);
+        if walking && speed < 0.12 * WALK_SPEED {
+            self.player.play(&self.body, 0, IDLE_CLIP, Play::default().fade(0.4));
+        } else if walking || speed > 0.25 * WALK_SPEED {
+            // (Only the rate changes while it walks on.)
+            self.player.play(&self.body, 0, WALK, Play::default().fade(0.3).speed(rate));
+        }
+        self.player.update(&self.body, dt);
 
         if self.cinematic && self.t - self.shot_t > 9.0 {
             self.set_shot((self.shot + 1) % SHOTS.len());
@@ -575,10 +588,7 @@ impl Garden {
             grass: GrassLayer { recovery: 0.2, ..GrassLayer::default() },
             ..GroundField::default()
         });
-        // Standing blends into walking as it speeds up.
-        let mut pose = self.body.animations[IDLE_CLIP].pose(&self.body, t);
-        let walking = self.body.animations[WALK].pose(&self.body, self.walk_t);
-        pose.blend(&walking, (self.figure.speed / WALK_SPEED * 1.5).clamp(0.0, 1.0));
+        let pose = self.player.pose(&self.body);
         let place =
             Mat4::from_translation(me) * Mat4::from_rotation_y(self.figure.facing.x.atan2(self.figure.facing.z));
         // The lantern hangs below the right hand.

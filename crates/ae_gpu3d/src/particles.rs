@@ -154,6 +154,27 @@ impl ParticleEmitter {
         }
     }
 
+    /// A small puff of dust where a foot lands (one-off: fire it with
+    /// [`Gpu3D::burst_particles`]); low, spreading, settling.
+    pub fn dust(pos: Vec3) -> Self {
+        Self {
+            count: 20,
+            pos: pos + Vec3::Y * 0.02,
+            shape: EmitShape::Disc(0.06),
+            spread: 1.3,
+            speed: (0.2, 0.6),
+            life: (0.35, 0.8),
+            gravity: Vec3::Y * -0.6,
+            drag: 4.0,
+            wind: 0.5,
+            size: (0.05, 0.09),
+            colors: [Vec3::new(0.42, 0.38, 0.3), Vec3::new(0.3, 0.27, 0.22), Vec3::new(0.0, 0.0, 0.0)],
+            glyphs: 3,
+            looping: false,
+            ..Self::default()
+        }
+    }
+
     /// A one-off spray of sparks (fire it with [`Gpu3D::burst_particles`]).
     pub fn sparks(pos: Vec3) -> Self {
         Self {
