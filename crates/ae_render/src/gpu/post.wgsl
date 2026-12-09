@@ -9,6 +9,7 @@ struct Post {
 @group(0) @binding(0) var<uniform> p: Post;
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
+@group(0) @binding(3) var backdrop: texture_2d<f32>;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -44,7 +45,9 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
             return vec4<f32>(0.0, 0.0, 0.0, 1.0);
         }
     }
-    var color = textureSampleLevel(src, samp, uv, 0.0).rgb;
+    let cells = textureSampleLevel(src, samp, uv, 0.0);
+    let back = textureSampleLevel(backdrop, samp, uv, 0.0).rgb;
+    var color = cells.rgb + back * (1.0 - cells.a);
 
     let scan = p.fx.x;
     if (scan > 0.0) {

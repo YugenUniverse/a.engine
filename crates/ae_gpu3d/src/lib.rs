@@ -1,6 +1,13 @@
 //! a.engine GPU 3D: draws meshes with wgpu into a G-buffer (lit color,
 //! normal + material style, depth) sized for a rectangle of grid cells.
 //!
+//! Output, three ways:
+//! - [`Gpu3D::render_ascii`]: glyphs picked on the GPU, cells into a grid;
+//! - [`Gpu3D::render_layer`]: the shaded picture as a window [`Layer`],
+//!   never leaving the GPU (made with [`Gpu3D::with_context`] on the
+//!   window's device, sized with [`Gpu3D::fit_pixels`]);
+//! - [`Gpu3D::render_raster`]: read back to the CPU (tests, screenshots).
+//!
 //! It mirrors [`ae_raster::Renderer3D`] (same meshes, materials, lights and
 //! camera), which stays the reference: tests check the GPU output against it.
 
@@ -8,6 +15,7 @@ use ae_core::{Grid, Point, Rect};
 use ae_raster::ascii::Style;
 use ae_raster::glam::{Mat3, Mat4, Vec3};
 use ae_raster::{Camera3D, Fog, Light, Material, Mesh, Raster, Ray, Shadow, Texture, TextureId};
+pub use ae_render::{GpuContext, Layer};
 use bytemuck::{Pod, Zeroable};
 
 mod ascii_pass;
@@ -148,6 +156,14 @@ pub struct Gpu3D {
     shadow_layout: wgpu::BindGroupLayout,
     /// The shadow map (size, depth view, bind group for the scene pass).
     shadow_target: (u32, wgpu::TextureView, wgpu::BindGroup),
+    pipe_layer: wgpu::RenderPipeline,
+    layer_layout: wgpu::BindGroupLayout,
+    /// The output layer and its bind group reading the G-buffer color.
+    layer: Option<(wgpu::Texture, Layer, wgpu::BindGroup)>,
+    /// Bumped whenever the G-buffer is rebuilt; the layer's bind group
+    /// was made for `layer_gen` and must follow it.
+    targets_gen: u64,
+    layer_gen: u64,
 }
 
 impl Gpu3D {
@@ -171,6 +187,16 @@ impl Gpu3D {
         .map_err(|e| format!("no GPU device: {e}"))?;
         let info = adapter.get_info();
         Ok(Self::with_device(device, queue, format!("{} ({:?})", info.name, info.backend)))
+    }
+
+    /// Create a renderer on a shared device, usually the window's
+    /// (`Ctx::gpu`), so [`Gpu3D::render_layer`] can go straight to the
+    /// screen. Fails if that device has no compute shaders.
+    pub fn with_context(gpu: &GpuContext) -> Result<Self, String> {
+        if !gpu.compute {
+            return Err("the shared GPU device has no compute shaders".into());
+        }
+        Ok(Self::with_device(gpu.device.clone(), gpu.queue.clone(), gpu.adapter.clone()))
     }
 
     fn with_device(device: wgpu::Device, queue: wgpu::Queue, adapter_name: String) -> Self {
@@ -378,6 +404,7 @@ impl Gpu3D {
         );
         let bind = Self::make_bind(&device, &bind_layout, &globals, &lights_buf, &materials_buf);
         let ascii = AsciiPass::new(&device);
+        let (pipe_layer, layer_layout) = layer_pipeline(&device);
         let white = make_texture(&device, &queue, &tex_layout, &sampler, &Texture::solid(ae_raster::glam::Vec4::ONE));
         Self {
             device,
@@ -417,6 +444,11 @@ impl Gpu3D {
             pipe_shadow,
             shadow_layout,
             shadow_target,
+            pipe_layer,
+            layer_layout,
+            layer: None,
+            targets_gen: 0,
+            layer_gen: 0,
         }
     }
 
@@ -496,6 +528,26 @@ impl Gpu3D {
         if size != self.size || self.targets.is_none() {
             self.size = size;
             self.targets = Some(Targets::new(&self.device, size));
+            self.targets_gen += 1;
+        }
+    }
+
+    /// Size the G-buffer to `size` screen pixels (square), covering grid
+    /// rectangle `view` (used by picking: [`Gpu3D::cell_ray`],
+    /// [`Gpu3D::world_to_cell`]). For [`Gpu3D::render_layer`]: pass
+    /// `Ctx::layer_px` and the whole screen rectangle.
+    pub fn fit_pixels(&mut self, view: Rect, size: (u32, u32)) {
+        let size = (size.0.max(1), size.1.max(1));
+        self.view = view;
+        self.sub = (
+            (size.0 / view.w.max(1) as u32).max(1),
+            (size.1 / view.h.max(1) as u32).max(1),
+        );
+        self.pixel_aspect = 1.0;
+        if size != self.size || self.targets.is_none() {
+            self.size = size;
+            self.targets = Some(Targets::new(&self.device, size));
+            self.targets_gen += 1;
         }
     }
 
@@ -739,6 +791,68 @@ impl Gpu3D {
         readback.read(&self.device, self.pixel_aspect)
     }
 
+    /// Render the queued scene into a [`Layer`] the size of the G-buffer,
+    /// entirely on the GPU. Show it with `Ctx::set_backdrop`; the texture
+    /// is reused while the size stays the same (the returned id too).
+    pub fn render_layer(&mut self) -> Layer {
+        self.upload_frame();
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.encode_scene(&mut encoder);
+        // A new texture only when the size changes (so the window keeps
+        // its bind group); a new bind group whenever the G-buffer was rebuilt.
+        let stale = self.layer.is_none() || self.layer_gen != self.targets_gen;
+        if stale {
+            let t = self.targets.as_ref().expect("fit before rendering");
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ae layer"),
+                layout: &self.layer_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&t.color_view),
+                }],
+            });
+            let (tex, layer) = match self.layer.take() {
+                Some((tex, layer, _)) if layer.size == self.size => (tex, layer),
+                _ => Layer::create(&self.device, self.size),
+            };
+            self.layer = Some((tex, layer, bind));
+            self.layer_gen = self.targets_gen;
+        }
+        let (_, layer, bind) = self.layer.as_ref().unwrap();
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ae layer"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &layer.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipe_layer);
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([encoder.finish()]);
+        layer.clone()
+    }
+
+    /// Block until the GPU has finished all submitted work (benchmarks,
+    /// timing). A game never needs this: the window waits on its own.
+    pub fn wait(&self) {
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
+    /// The texture behind the last [`Gpu3D::render_layer`] (to read it back
+    /// with `ae_render::gpu::read_texture`, or copy it).
+    pub fn layer_texture(&self) -> Option<&wgpu::Texture> {
+        self.layer.as_ref().map(|l| &l.0)
+    }
+
     /// Render the queued scene and convert it to glyphs on the GPU, written
     /// into `grid` at the fitted view. Empty pixels leave the grid as it is.
     pub fn render_ascii(&mut self, grid: &mut Grid, style: &Style) -> Result<(), String> {
@@ -889,4 +1003,51 @@ fn make_shadow_target(
         ],
     });
     (size, view, bind)
+}
+
+fn layer_pipeline(device: &wgpu::Device) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("ae layer"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("layer.wgsl").into()),
+    });
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("ae layer"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("ae layer"),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("ae layer"),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(Layer::FORMAT.into())],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    (pipe, layout)
 }

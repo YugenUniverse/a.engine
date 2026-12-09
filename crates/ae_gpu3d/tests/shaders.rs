@@ -17,3 +17,8 @@ fn scene_shader_is_valid() {
 fn ascii_shader_is_valid() {
     check("ascii.wgsl", include_str!("../src/ascii.wgsl"));
 }
+
+#[test]
+fn layer_shader_is_valid() {
+    check("layer.wgsl", include_str!("../src/layer.wgsl"));
+}

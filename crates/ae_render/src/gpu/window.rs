@@ -16,7 +16,7 @@ use winit::keyboard::{Key as WKey, NamedKey};
 use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
 use winit::window::{Window, WindowId};
 
-use super::{GpuRenderer, PostFx, Viewport, request_device};
+use super::{GpuContext, GpuRenderer, Layer, PostFx, Viewport, request_device};
 use crate::Backend;
 
 /// Options for the GPU window.
@@ -41,6 +41,8 @@ pub const MAX_ZOOM: u32 = 8;
 
 struct Gfx {
     info: String,
+    adapter: String,
+    compute: bool,
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -80,9 +82,9 @@ impl App {
         }
     }
 
-    fn grid_px(&self) -> (u32, u32) {
+    fn cells_px(&self, cells: (i32, i32)) -> (u32, u32) {
         let (cw, ch) = self.cell_px();
-        (self.grid_cells.0.max(1) as u32 * cw, self.grid_cells.1.max(1) as u32 * ch)
+        (cells.0.max(1) as u32 * cw, cells.1.max(1) as u32 * ch)
     }
 
     fn window_px(&self) -> (u32, u32) {
@@ -93,15 +95,20 @@ impl App {
         if self.gfx.is_none() {
             return;
         }
-        let (gw, gh) = self.grid_px();
+        self.viewport = self.viewport_for(self.grid_cells);
+    }
+
+    /// Where a grid of `cells` lands in the window.
+    fn viewport_for(&self, cells: (i32, i32)) -> Viewport {
+        let (gw, gh) = self.cells_px(cells);
         let (ww, wh) = self.window_px();
-        self.viewport = if self.opts.fit_window {
+        if self.opts.fit_window {
             // Exact zoom; the grid was sized to fit, so only a sliver remains.
             let (w, h) = ((gw * self.zoom) as f32, (gh * self.zoom) as f32);
             Viewport { x: ((ww as f32 - w) / 2.0).floor().max(0.0), y: ((wh as f32 - h) / 2.0).floor().max(0.0), w, h }
         } else {
             Viewport::fit((gw, gh), (ww, wh))
-        };
+        }
     }
 
     /// Cells that fit the window at the current zoom.
@@ -137,9 +144,10 @@ impl App {
             ..Default::default()
         }))
         .map_err(|e| format!("no GPU adapter: {e}"))?;
-        let (device, queue) = request_device(&adapter)?;
+        let (device, queue, compute) = request_device(&adapter)?;
         let ai = adapter.get_info();
         let info = format!("gpu · {} · {:?}", ai.name, ai.backend);
+        let adapter_name = format!("{} ({:?})", ai.name, ai.backend);
 
         let caps = surface.get_capabilities(&adapter);
         // Prefer a non-sRGB format: grid colors are already sRGB bytes.
@@ -161,7 +169,7 @@ impl App {
 
         let atlas = self.atlas.take().ok_or("atlas already used")?;
         let renderer = GpuRenderer::new(&device, format, atlas);
-        self.gfx = Some(Gfx { info, window, surface, device, queue, config, renderer });
+        self.gfx = Some(Gfx { info, adapter: adapter_name, compute, window, surface, device, queue, config, renderer });
         self.update_viewport();
         Ok(())
     }
@@ -440,6 +448,26 @@ impl Backend for GpuBackend {
 
     fn name(&self) -> &'static str {
         "gpu"
+    }
+
+    fn gpu(&self) -> Option<GpuContext> {
+        self.app.gfx.as_ref().map(|g| GpuContext {
+            device: g.device.clone(),
+            queue: g.queue.clone(),
+            adapter: g.adapter.clone(),
+            compute: g.compute,
+        })
+    }
+
+    fn layer_px(&self, cells: ae_core::Point) -> Option<(u32, u32)> {
+        let v = self.app.viewport_for((cells.x, cells.y));
+        Some((v.w.round().max(1.0) as u32, v.h.round().max(1.0) as u32))
+    }
+
+    fn set_backdrop(&mut self, layer: Option<Layer>) {
+        if let Some(g) = &mut self.app.gfx {
+            g.renderer.set_backdrop(layer);
+        }
     }
 
     fn info(&self) -> String {

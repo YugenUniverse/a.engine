@@ -279,3 +279,76 @@ fn alpha_cutout_matches() {
     let gpu_cut = results[1].1 as f64;
     assert!((gpu_cut - cut).abs() / cut < 0.02, "GPU {gpu_cut} vs CPU {cut}");
 }
+
+#[test]
+fn layer_on_shared_device_matches_raster() {
+    let ctx = match ae_render::gpu::headless_context() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipping GPU layer test: {e}");
+            return;
+        }
+    };
+    let Ok(mut g) = Gpu3D::with_context(&ctx) else { return };
+    let (objs, cam, lights) = scene();
+    g.camera = cam;
+    g.lights = lights;
+    (g.shadow, g.fog) = (Some(env().0), Some(env().1));
+    for t in textures() {
+        g.add_texture(&t);
+    }
+    let ids: Vec<_> = objs.iter().map(|o| g.upload(&o.mesh)).collect();
+    let frame = |g: &mut Gpu3D| {
+        g.begin(Vec3::new(0.05, 0.05, 0.1));
+        for (o, id) in objs.iter().zip(&ids) {
+            g.draw(*id, o.model, &o.mat);
+        }
+    };
+    let size = (300, 170);
+    g.fit_pixels(VIEW, size);
+    frame(&mut g);
+    let layer = g.render_layer();
+    assert_eq!(layer.size, size);
+    let img = ae_render::gpu::read_texture(&ctx.device, &ctx.queue, g.layer_texture().unwrap()).unwrap();
+    frame(&mut g);
+    let r = g.render_raster().unwrap();
+    assert_eq!((img.w as usize, img.h as usize), (r.width(), r.height()));
+    let mut worst = 0;
+    for (i, c) in r.color.iter().enumerate() {
+        let c = (c.clamp(Vec3::ZERO, Vec3::ONE) * 255.0).round();
+        let p = &img.rgba[i * 4..i * 4 + 3];
+        for (a, b) in [c.x, c.y, c.z].iter().zip(p) {
+            worst = worst.max((*a as i32 - *b as i32).abs());
+        }
+    }
+    assert!(worst <= 1, "layer differs from raster by {worst}/255");
+
+    // Same size again: the texture (and so the layer id) is reused, and
+    // its contents follow the scene (a moved camera gives a new picture).
+    g.camera.yaw += 0.4;
+    frame(&mut g);
+    assert_eq!(g.render_layer().id, layer.id);
+    let moved = ae_render::gpu::read_texture(&ctx.device, &ctx.queue, g.layer_texture().unwrap()).unwrap();
+    let changed = moved.rgba.chunks(4).zip(img.rgba.chunks(4)).filter(|(a, b)| a != b).count();
+    assert!(changed > moved.rgba.len() / 4 / 10, "layer did not follow the scene: {changed} px changed");
+    g.fit_pixels(VIEW, (200, 100));
+    frame(&mut g);
+    assert_ne!(g.render_layer().id, layer.id);
+
+    // Switching to the ASCII path (another G-buffer size) and back must not
+    // leave the layer reading the old G-buffer (a frozen picture).
+    let read = |g: &Gpu3D| ae_render::gpu::read_texture(&ctx.device, &ctx.queue, g.layer_texture().unwrap()).unwrap();
+    frame(&mut g);
+    g.render_layer();
+    let before = read(&g);
+    g.fit(VIEW, SUB, 0.5);
+    frame(&mut g);
+    g.render_ascii(&mut Grid::new(VIEW.w, VIEW.h), &Style::default()).unwrap();
+    g.fit_pixels(VIEW, (200, 100));
+    g.camera.yaw += 0.4;
+    frame(&mut g);
+    g.render_layer();
+    let after = read(&g);
+    let changed = after.rgba.chunks(4).zip(before.rgba.chunks(4)).filter(|(a, b)| a != b).count();
+    assert!(changed > after.rgba.len() / 4 / 10, "layer froze after an ASCII frame: {changed} px changed");
+}

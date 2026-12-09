@@ -232,6 +232,13 @@ Measured on the dev machine (Intel UHD 620, GL), 64 meshes, `cargo run --release
 - [x] GPU: three small per-cell passes (extract, blur across, blur down) before the cell pass; the tint comes back with each cell. Downlevel GPUs allow only 4 storage buffers per stage, so the ASCII pass now packs its data into one read-only table (ramp, glow weights, glyph shapes) and one scratch buffer (edge data, glow), plus the cells.
 - [x] Tests: CPU halo test (spreads, is round on screen, warm light tints warm, far cells untouched). GPU matches CPU in every mode with glow on (glyphs ≥ 99.95%, colors and tints within 2/255).
 - [x] `ascii_shader`: a glowing orb marks the purple light (`l` toggles glow). Cost: about 0.3 ms on the GPU, 1 ms on the CPU.
+- [x] **Direct-to-window 3D (step 5):**
+  - The window shares its device as a `GpuContext` (`Ctx::gpu`). With compute shaders available, it now asks for `downlevel_defaults` limits.
+  - `Gpu3D::with_context` builds the 3D renderer on that device. `fit_pixels(view, Ctx::layer_px())` sizes it in screen pixels, and `render_layer()` returns a `Layer` texture that never leaves the GPU.
+  - `Ctx::set_backdrop(layer)` draws it under the grid. Cells blend over it with their alpha: transparent cells show the picture, while glyphs and opaque backgrounds stay on top. Without a backdrop, the output is unchanged.
+  - `Layer::create` also accepts textures painted on the CPU.
+  - Tests: the backdrop composites correctly (clear, opaque, half-transparent and glyph cells). The layer on the shared device matches the read-back raster within 1/255, and its texture is reused while the size holds.
+  - `ascii_shader`: `p` switches between ASCII and pixels. Cost: a 1920×1080 layer in 4.6 ms, 960×540 in 2.6 ms (`bench3d`, waiting on the GPU each frame).
 
 Scene rendering plus readback is about 4 ms at 1920×540 px. Drawing cells straight from GPU memory (a device shared with the window backend) would remove the readback wait. That is postponed: the pipeline already fits the frame budget at the target sizes.
 
@@ -359,7 +366,7 @@ How the rasterizer works:
 
 ## Part 4: Next step
 M4 steps 1–4 are done (GPU renderer and ASCII pass, textures, shadows, fog, glow). Next in M4, re-ordered after the main inspiration video:
-1. **Direct-to-window 3D:** share the window's GPU device and draw the 3D layer under the cell grid, with no readback.
+1. ~~**Direct-to-window 3D**~~ (done). Later: the screen-grid ASCII path can also skip the readback by drawing cells from the GPU buffer.
 2. **Surface glyphs:** a glyph atlas with mipmaps, per-material glyph modes and sizes, and glyphs anchored to surfaces at any zoom.
 3. **Stroke grass:** instanced curved blades, wind, flowers.
 4. **Many point lights** (light culling once scenes have dozens).

@@ -6,6 +6,9 @@
 //! 1–6: mode (ramp, edges, half blocks, quadrants, braille, shapes)
 //! c: color style · b: background · d: dither · [ ]: edge sensitivity
 //! e / E: exposure · o: orthographic · space: pause · F2: CRT · q: quit.
+//! g: CPU / GPU · p: ASCII / pixels (the 3D picture straight to the window,
+//! drawn on the window's own GPU device under the grid) · t s f l: textures,
+//! shadows, fog, glow.
 //!
 //! A 2D panel shares the screen with the 3D view: each draws into its own
 //! rectangle of the same grid.
@@ -38,7 +41,14 @@ struct Gpu {
 struct Shader {
     r3d: Renderer3D,
     gpu: Option<Gpu>,
+    /// Textures, kept until the GPU renderer is made on the first frame.
+    textures: Vec<Texture>,
+    gpu_ready: bool,
+    /// The GPU renderer runs on the window's device: `pixels` is possible.
+    shared: bool,
     use_gpu: bool,
+    /// Show the 3D picture as pixels under the grid instead of glyphs.
+    pixels: bool,
     textured: bool,
     shadows: bool,
     fog: bool,
@@ -167,33 +177,19 @@ impl Shader {
         };
         let floor = Mesh::plane(12.0, 12);
         let orb = Mesh::sphere(0.2, 12, 8);
-        let gpu = match Gpu3D::new() {
-            Ok(mut r) => {
-                for t in &textures {
-                    r.add_texture(t);
-                }
-                // Floor, the objects, then the orb.
-                let meshes = std::iter::once(&floor)
-                    .chain(objects.iter().map(|o| &o.mesh))
-                    .chain([&orb])
-                    .map(|m| r.upload(m))
-                    .collect();
-                Some(Gpu { r, meshes })
-            }
-            Err(e) => {
-                eprintln!("ascii_shader: GPU 3D off ({e}), using the CPU renderer");
-                None
-            }
-        };
         Self {
             r3d,
-            use_gpu: gpu.is_some(),
+            gpu: None,
+            textures: textures.to_vec(),
+            gpu_ready: false,
+            shared: false,
+            use_gpu: false,
+            pixels: false,
             textured: true,
             shadows: true,
             fog: false,
             glow: true,
             orb,
-            gpu,
             orbit: Orbit {
                 distance: 6.8,
                 pitch: -0.42,
@@ -214,15 +210,51 @@ impl Shader {
         }
     }
 
+    /// The GPU renderer: on the window's device when there is one (so the
+    /// picture can go straight to the screen), else on its own.
+    fn init_gpu(&mut self, ctx: &Ctx) {
+        self.gpu_ready = true;
+        let shared = ctx.gpu().map(Gpu3D::with_context);
+        self.shared = matches!(shared, Some(Ok(_)));
+        let made = match shared {
+            Some(Ok(r)) => Ok(r),
+            _ => Gpu3D::new(),
+        };
+        let mut r = match made {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("ascii_shader: GPU 3D off ({e}), using the CPU renderer");
+                return;
+            }
+        };
+        for t in &self.textures {
+            r.add_texture(t);
+        }
+        // Floor, the objects, then the orb.
+        let meshes = std::iter::once(&self.floor)
+            .chain(self.objects.iter().map(|o| &o.mesh))
+            .chain([&self.orb])
+            .map(|m| r.upload(m))
+            .collect();
+        self.gpu = Some(Gpu { r, meshes });
+        self.use_gpu = true;
+    }
+
     fn model(&self, o: &Object) -> Mat4 {
-        Mat4::from_translation(o.pos)
-            * Mat4::from_rotation_y(self.angle * o.spin)
-            * Mat4::from_rotation_x(self.angle * o.spin * 0.6)
+        let rot = Mat4::from_rotation_y(self.angle * o.spin) * Mat4::from_rotation_x(self.angle * o.spin * 0.6);
+        // Keep the tumbling object above the floor (y = 0): lift it by
+        // however far its lowest rotated vertex would sink.
+        let low = o.mesh.vertices.iter().map(|v| rot.transform_point3(v.pos).y).fold(f32::INFINITY, f32::min);
+        let lift = (-(o.pos.y + low)).max(0.0);
+        Mat4::from_translation(o.pos + Vec3::Y * lift) * rot
     }
 }
 
 impl Game for Shader {
     fn update(&mut self, ctx: &mut Ctx) {
+        if !self.gpu_ready {
+            self.init_gpu(ctx);
+        }
         if ctx.pressed_any(&[Key::Char('q'), Key::Escape]) {
             ctx.quit();
         }
@@ -273,6 +305,9 @@ impl Game for Shader {
         }
         if ctx.pressed(Key::Char('g')) && self.gpu.is_some() {
             self.use_gpu = !self.use_gpu;
+        }
+        if ctx.pressed(Key::Char('p')) && self.shared {
+            self.pixels = !self.pixels;
         }
         if ctx.pressed(Key::Char('o')) {
             self.r3d.camera.projection = match self.r3d.camera.projection {
@@ -329,7 +364,13 @@ impl Game for Shader {
         let t = ctx.time() as f32;
         let size = s.size();
         let panel = Rect::new(0, 0, PANEL_W.min(size.x / 3), size.y);
-        let view = Rect::new(panel.w, 0, size.x - panel.w, size.y);
+        let mut view = Rect::new(panel.w, 0, size.x - panel.w, size.y);
+        // Pixels: the picture covers the whole window under the grid; the
+        // panel's opaque cells sit on top of it.
+        let pixels = self.pixels && self.use_gpu && self.shared && ctx.layer_px().is_some();
+        if pixels {
+            view = s.rect();
+        }
 
         let start = std::time::Instant::now();
         self.r3d.fit(view, self.style.mode.sub(), ctx.cell_aspect());
@@ -378,14 +419,20 @@ impl Game for Shader {
                 g.r.ambient = self.r3d.ambient;
                 g.r.shadow = self.r3d.shadow;
                 g.r.fog = self.r3d.fog;
-                g.r.fit(view, self.style.mode.sub(), ctx.cell_aspect());
+                match ctx.layer_px().filter(|_| pixels) {
+                    Some(px) => g.r.fit_pixels(view, px),
+                    None => g.r.fit(view, self.style.mode.sub(), ctx.cell_aspect()),
+                }
                 g.r.begin(Vec3::ZERO);
                 g.r.draw(g.meshes[0], Mat4::IDENTITY, &floor_mat);
                 for ((model, mat), id) in mats.iter().zip(&g.meshes[1..]) {
                     g.r.draw(*id, *model, mat);
                 }
                 g.r.draw(*g.meshes.last().unwrap(), orb_model, &orb_mat);
-                if let Err(e) = g.r.render_ascii(s, &self.style) {
+                if pixels {
+                    ctx.set_backdrop(Some(g.r.render_layer()));
+                    s.fill(view, Cell::TRANSPARENT);
+                } else if let Err(e) = g.r.render_ascii(s, &self.style) {
                     eprintln!("ascii_shader: GPU error ({e}), using the CPU renderer");
                     self.use_gpu = false;
                 }
@@ -400,6 +447,9 @@ impl Game for Shader {
                 self.r3d.end();
                 ascii::draw(self.r3d.raster(), s, view, &self.style);
             }
+        }
+        if !pixels {
+            ctx.set_backdrop(None);
         }
         self.frame_ms = self.frame_ms * 0.9 + start.elapsed().as_secs_f32() * 1000.0 * 0.1;
 
@@ -439,6 +489,16 @@ impl Game for Shader {
             format!("[#fff]e E[/] expo   [#8cf]{:.2}[/]", self.style.exposure),
             format!("[#fff]o[/] proj    [#8cf]{proj}[/]"),
             format!("[#fff]g[/] render  [#8cf]{}[/]", if self.use_gpu { "gpu" } else { "cpu" }),
+            format!(
+                "[#fff]p[/] output  [#8cf]{}[/]",
+                if pixels {
+                    "pixels"
+                } else if self.shared {
+                    "ascii"
+                } else {
+                    "ascii only"
+                }
+            ),
             format!("[#fff]t[/] texture [#8cf]{}[/]", if self.textured { "on" } else { "off" }),
             format!("[#fff]s[/] shadows [#8cf]{}[/]", if self.shadows { "on" } else { "off" }),
             format!("[#fff]f[/] fog     [#8cf]{}[/]", if self.fog { "on" } else { "off" }),

@@ -5,10 +5,16 @@
 //!    (glyph coverage from the [`Atlas`], mixed between bg and fg);
 //! 2. that texture is scaled into the window (integer scale when it fits,
 //!    letterboxed), with optional CRT effects ([`PostFx`]).
+//!
+//! A [`Layer`] can be set as the backdrop: a picture at window resolution
+//! (usually a 3D render from `ae_gpu3d` on the shared [`GpuContext`]) that
+//! shows through cells with a transparent background. Cells blend over it
+//! with their background alpha, and glyphs stay on top.
 
 mod window;
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ae_core::Grid;
 use ae_font::{Atlas, FontSpec, Image};
@@ -16,6 +22,60 @@ use bytemuck::Zeroable;
 use wgpu::util::DeviceExt;
 
 pub use window::{GpuBackend, MAX_ZOOM, WindowOptions};
+
+/// The window's GPU device, shared with other renderers (3D) so their
+/// output can be drawn into the window without leaving the GPU.
+#[derive(Clone, Debug)]
+pub struct GpuContext {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    /// Adapter name and graphics API, for logs.
+    pub adapter: String,
+    /// The device was created with compute shaders and storage buffers
+    /// (`Limits::downlevel_defaults`); the 3D renderer needs them.
+    pub compute: bool,
+}
+
+/// A picture drawn under the cell grid, stretched over the grid's area in
+/// the window. Make one with [`Layer::create`] at the size
+/// `Backend::layer_px` reports for pixel-exact output.
+#[derive(Clone, Debug)]
+pub struct Layer {
+    pub view: wgpu::TextureView,
+    pub size: (u32, u32),
+    /// Unique per texture: lets the window notice a new texture cheaply.
+    pub id: u64,
+}
+
+impl Layer {
+    /// Texture format of layers: 8-bit RGBA, colors stored like cell
+    /// colors (no sRGB conversion), so a layer and the grid match.
+    pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+    /// A new texture usable as a layer: a render target, or written from the
+    /// CPU with `Queue::write_texture`; also sampled and copyable.
+    pub fn create(device: &wgpu::Device, size: (u32, u32)) -> (wgpu::Texture, Layer) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let size = (size.0.max(1), size.1.max(1));
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ae layer"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: Self::FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = tex.create_view(&Default::default());
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        (tex, Layer { view, size, id })
+    }
+}
 
 /// Screen effects applied when the grid is scaled into the window.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -103,6 +163,8 @@ pub struct GpuRenderer {
     post_uniform: wgpu::Buffer,
     post_bgl: wgpu::BindGroupLayout,
     post_bind: Option<wgpu::BindGroup>,
+    /// What `post_bind` was built for: offscreen size and backdrop id.
+    post_key: ((u32, u32), u64),
     post_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     offscreen: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
@@ -110,6 +172,9 @@ pub struct GpuRenderer {
     instance_cap: usize,
     scratch: Vec<CellInstance>,
     target_srgb: bool,
+    backdrop: Option<Layer>,
+    /// 1×1 black, bound when there is no backdrop.
+    no_backdrop: wgpu::TextureView,
 }
 
 fn uniform_entry(binding: u32, vis: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
@@ -246,6 +311,7 @@ impl GpuRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                texture_entry(3),
             ],
         });
         let post_pipeline = pipeline(device, "ae post", include_str!("post.wgsl"), &post_bgl, &[], target_format);
@@ -261,6 +327,8 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
 
+        let (_, black) = Layer::create(device, (1, 1));
+        // A fresh texture's contents are zero (transparent black) in wgpu.
         Self {
             atlas,
             atlas_tex,
@@ -270,6 +338,7 @@ impl GpuRenderer {
             post_uniform,
             post_bgl,
             post_bind: None,
+            post_key: ((0, 0), 0),
             post_pipeline,
             sampler,
             offscreen: None,
@@ -277,7 +346,14 @@ impl GpuRenderer {
             instance_cap: 1,
             scratch: Vec::new(),
             target_srgb: target_format.has_srgb_suffix(),
+            backdrop: None,
+            no_backdrop: black.view,
         }
+    }
+
+    /// Draw `layer` under the grid (`None`: plain black behind the cells).
+    pub fn set_backdrop(&mut self, layer: Option<Layer>) {
+        self.backdrop = layer;
     }
 
     /// Cell size in pixels.
@@ -327,16 +403,27 @@ impl GpuRenderer {
             texture_binding_view_dimension: None,
         });
         let view = tex.create_view(&Default::default());
+        self.offscreen = Some((tex, view, size));
+    }
+
+    fn ensure_post_bind(&mut self, device: &wgpu::Device) {
+        let (_, off_view, size) = self.offscreen.as_ref().expect("offscreen before post bind");
+        let key = (*size, self.backdrop.as_ref().map_or(0, |l| l.id));
+        if self.post_bind.is_some() && self.post_key == key {
+            return;
+        }
+        let back = self.backdrop.as_ref().map_or(&self.no_backdrop, |l| &l.view);
         self.post_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ae post"),
             layout: &self.post_bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: self.post_uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(off_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(back) },
             ],
         }));
-        self.offscreen = Some((tex, view, size));
+        self.post_key = key;
     }
 
     /// Record the draw of `grid` into `target`, placed at `viewport`.
@@ -363,11 +450,12 @@ impl GpuRenderer {
         for y in 0..grid.height() {
             for (x, cell) in grid.row(y).iter().enumerate() {
                 let (fg, bg) = cell.display_colors();
+                let (fa, ba) = cell_alpha(cell);
                 self.scratch.push(CellInstance {
                     pos: [x as u16, y as u16],
                     slot: self.atlas.slot(cell.glyph),
-                    fg: [fg.r, fg.g, fg.b, 255],
-                    bg: [bg.r, bg.g, bg.b, 255],
+                    fg: [fg.r, fg.g, fg.b, fa],
+                    bg: [bg.r, bg.g, bg.b, ba],
                     flags: cell.flags.bits() as u32,
                 });
             }
@@ -394,6 +482,7 @@ impl GpuRenderer {
         };
         queue.write_buffer(&self.post_uniform, 0, bytemuck::bytes_of(&post));
         self.ensure_offscreen(device, size);
+        self.ensure_post_bind(device);
         let (_, off_view, _) = self.offscreen.as_ref().unwrap();
 
         {
@@ -443,27 +532,70 @@ impl GpuRenderer {
     }
 }
 
-/// Request a device suited to the renderer.
-pub(crate) fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), String> {
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("a.engine"),
-        required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
-        ..Default::default()
-    }))
-    .map_err(|e| format!("no GPU device: {e}"))
+/// Opacity of a cell over a backdrop, as (glyph pixels, background
+/// pixels). `display_colors` already mixed the colors over black, so they
+/// are premultiplied by these: the post pass adds the backdrop times
+/// (1 - alpha). Over no backdrop (black) the output is unchanged.
+fn cell_alpha(cell: &ae_core::Cell) -> (u8, u8) {
+    let bg = cell.bg.a as f32 / 255.0;
+    let fg = cell.fg.a as f32 / 255.0;
+    let fg = fg + bg * (1.0 - fg);
+    let (fg, bg) = if cell.flags.contains(ae_core::CellFlags::REVERSE) { (bg, fg) } else { (fg, bg) };
+    let q = |a: f32| (a * 255.0).round() as u8;
+    (q(fg), q(bg))
+}
+
+/// Request a device suited to the renderer. With compute shaders available
+/// it asks for `downlevel_defaults` limits, so the device can be shared with
+/// the 3D renderer ([`GpuContext`]); otherwise WebGL2-level limits.
+pub(crate) fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue, bool), String> {
+    let compute = adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS);
+    let ask = |limits: wgpu::Limits| {
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("a.engine"),
+            required_limits: limits.using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+    };
+    if compute && let Ok((d, q)) = ask(wgpu::Limits::downlevel_defaults()) {
+        return Ok((d, q, true));
+    }
+    let (d, q) = ask(wgpu::Limits::downlevel_webgl2_defaults()).map_err(|e| format!("no GPU device: {e}"))?;
+    Ok((d, q, false))
 }
 
 /// Render `grid` on the GPU without a window, at `scale`× and with `fx`.
 /// Useful for screenshots, and to check the GPU path against the software one.
 pub fn render_offscreen(grid: &Grid, font: &FontSpec, scale: u32, fx: PostFx) -> Result<Image, String> {
-    let atlas = Atlas::new(font.load().map_err(|e| e.to_string())?);
+    let gpu = headless_context()?;
+    render_offscreen_on(&gpu, grid, font, scale, fx, None)
+}
+
+/// A GPU device without a window (tests, tools, offline renders).
+pub fn headless_context() -> Result<GpuContext, String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         .map_err(|e| format!("no GPU adapter: {e}"))?;
-    let (device, queue) = request_device(&adapter)?;
+    let (device, queue, compute) = request_device(&adapter)?;
+    let ai = adapter.get_info();
+    Ok(GpuContext { device, queue, adapter: format!("{} ({:?})", ai.name, ai.backend), compute })
+}
 
+/// [`render_offscreen`] on a given device, optionally over a backdrop
+/// [`Layer`] (stretched over the whole image, as in the window).
+pub fn render_offscreen_on(
+    gpu: &GpuContext,
+    grid: &Grid,
+    font: &FontSpec,
+    scale: u32,
+    fx: PostFx,
+    backdrop: Option<Layer>,
+) -> Result<Image, String> {
+    let atlas = Atlas::new(font.load().map_err(|e| e.to_string())?);
+    let (device, queue) = (&gpu.device, &gpu.queue);
     let format = wgpu::TextureFormat::Rgba8Unorm;
-    let mut r = GpuRenderer::new(&device, format, atlas);
+    let mut r = GpuRenderer::new(device, format, atlas);
+    r.set_backdrop(backdrop);
     let (gw, gh) = r.grid_px(grid);
     let (w, h) = (gw * scale.max(1), gh * scale.max(1));
     let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -480,8 +612,15 @@ pub fn render_offscreen(grid: &Grid, font: &FontSpec, scale: u32, fx: PostFx) ->
     let view = target.create_view(&Default::default());
     let mut enc = device.create_command_encoder(&Default::default());
     let vp = Viewport { x: 0.0, y: 0.0, w: w as f32, h: h as f32 };
-    r.render(&device, &queue, &mut enc, grid, &view, vp, fx, 0.0);
+    r.render(device, queue, &mut enc, grid, &view, vp, fx, 0.0);
+    queue.submit([enc.finish()]);
+    read_texture(device, queue, &target)
+}
 
+/// Read an RGBA8 texture (made with `COPY_SRC`) back to the CPU. Waits
+/// for the GPU: for tests and screenshots, not for every frame.
+pub fn read_texture(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Result<Image, String> {
+    let (w, h) = (texture.width(), texture.height());
     let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("ae readback"),
@@ -489,13 +628,9 @@ pub fn render_offscreen(grid: &Grid, font: &FontSpec, scale: u32, fx: PostFx) ->
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
+    let mut enc = device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: &target,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
+        wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
         wgpu::TexelCopyBufferInfo {
             buffer: &buf,
             layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },

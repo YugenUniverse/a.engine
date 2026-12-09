@@ -89,3 +89,48 @@ fn crt_post_fx_darkens_edges() {
     assert!(center > 150, "center {center}");
     assert!(corner < center / 2, "corner {corner} vs center {center}");
 }
+
+#[test]
+fn backdrop_shows_through_transparent_cells() {
+    use ae_render::gpu::{Layer, headless_context, render_offscreen_on};
+    let gpu = match headless_context() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skipping GPU backdrop test: {e}");
+            return;
+        }
+    };
+    // A 4×2 layer: left half red, right half blue.
+    let (tex, layer) = Layer::create(&gpu.device, (4, 2));
+    let mut px = Vec::new();
+    for _ in 0..2 {
+        for x in 0..4 {
+            px.extend_from_slice(if x < 2 { &[200, 0, 0, 255] } else { &[0, 0, 200, 255] });
+        }
+    }
+    gpu.queue.write_texture(
+        tex.as_image_copy(),
+        &px,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(2) },
+        wgpu::Extent3d { width: 4, height: 2, depth_or_array_layers: 1 },
+    );
+    let mut grid = Grid::filled(4, 1, ae_core::Cell::TRANSPARENT);
+    // cell 0: clear (backdrop shows); 1: opaque green bg; 2: half-transparent
+    // white bg over blue; 3: a full-block glyph with clear bg (glyph wins).
+    grid.put(pt(1, 0), ' ', Rgba::WHITE, Rgba::new(0, 200, 0, 255));
+    grid.put(pt(2, 0), ' ', Rgba::WHITE, Rgba::new(255, 255, 255, 128));
+    grid.put(pt(3, 0), '█', Rgba::YELLOW, Rgba::TRANSPARENT);
+    let font = FontSpec::builtin_8x8();
+    let img = render_offscreen_on(&gpu, &grid, &font, 1, PostFx::NONE, Some(layer)).unwrap();
+    let at = |cx: u32| img.pixel(cx * 8 + 4, 4);
+    let near = |p: ae_core::Rgba, q: [u8; 3]| [p.r, p.g, p.b].iter().zip(q).all(|(a, b)| (*a as i32 - b as i32).abs() <= 2);
+    assert!(near(at(0), [200, 0, 0]), "clear cell shows backdrop: {:?}", at(0));
+    assert!(near(at(1), [0, 200, 0]), "opaque bg hides it: {:?}", at(1));
+    assert!(near(at(2), [128, 128, 228]), "half bg blends: {:?}", at(2));
+    let y = Rgba::YELLOW;
+    assert!(near(at(3), [y.r, y.g, y.b]), "glyph on top: {:?}", at(3));
+
+    // Without a backdrop the output is what it always was.
+    let plain = render_offscreen_on(&gpu, &grid, &font, 1, PostFx::NONE, None).unwrap();
+    assert!(near(plain.pixel(4, 4), [0, 0, 0]));
+}

@@ -14,6 +14,7 @@
 //! run(Config::default(), Hi).unwrap();
 //! ```
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io;
 use std::time::{Duration, Instant};
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant};
 use ae_core::{Cell, Event, Grid, Key, KeyState, Mods, MouseKind, Point, pt};
 pub use ae_font::FontSpec;
 use ae_render::Backend;
+pub use ae_render::{GpuContext, Layer};
 pub use ae_render::PostFx;
 use ae_render::gpu::{GpuBackend, WindowOptions};
 use ae_render::headless::Headless;
@@ -121,6 +123,10 @@ pub struct Ctx {
     post_fx: PostFx,
     zoom: u32,
     cell_aspect: f32,
+    gpu: Option<GpuContext>,
+    layer_px: Option<(u32, u32)>,
+    /// Interior mutability so `Game::draw(&Ctx, …)` can set it.
+    backdrop: RefCell<Option<Layer>>,
 }
 
 impl Ctx {
@@ -141,6 +147,9 @@ impl Ctx {
             post_fx,
             zoom: 1,
             cell_aspect: 0.5,
+            gpu: None,
+            layer_px: None,
+            backdrop: RefCell::new(None),
         }
     }
 
@@ -265,6 +274,26 @@ impl Ctx {
     /// Use it to make motion and 3D projection look round.
     pub fn cell_aspect(&self) -> f32 {
         self.cell_aspect
+    }
+
+    /// The window's GPU device, to create a 3D renderer on (for example
+    /// `Gpu3D::with_context`) whose output stays on the GPU. `None` in a
+    /// terminal or headless run: fall back to drawing glyphs into the grid.
+    pub fn gpu(&self) -> Option<&GpuContext> {
+        self.gpu.as_ref()
+    }
+
+    /// Pixel size the whole screen grid covers in the window this frame:
+    /// render a backdrop [`Layer`] at this size for 1:1 pixels.
+    pub fn layer_px(&self) -> Option<(u32, u32)> {
+        self.layer_px
+    }
+
+    /// Show `layer` under the grid from now on (`None` removes it). Cells
+    /// with a transparent background (`Rgba::TRANSPARENT`) let it through;
+    /// glyphs and opaque backgrounds draw over it. Callable from `draw`.
+    pub fn set_backdrop(&self, layer: Option<Layer>) {
+        *self.backdrop.borrow_mut() = layer;
     }
 
     /// Current screen effects.
@@ -432,6 +461,7 @@ pub fn run_with<G: Game>(config: &Config, mut game: G, backend: &mut dyn Backend
     ctx.backend_info = backend.info();
     ctx.zoom = backend.zoom();
     ctx.cell_aspect = backend.cell_aspect();
+    ctx.gpu = backend.gpu();
     let start_zoom = ctx.zoom;
     let mut applied_fx = config.post_fx;
     backend.set_post_fx(applied_fx);
@@ -470,6 +500,7 @@ pub fn run_with<G: Game>(config: &Config, mut game: G, backend: &mut dyn Backend
             events.push(Event::Resize { cols: size.x, rows: size.y });
         }
 
+        ctx.layer_px = backend.layer_px(ctx.size);
         ctx.begin_frame(dt, &mut events);
         if !ctx.quit {
             game.update(&mut ctx);
@@ -483,6 +514,7 @@ pub fn run_with<G: Game>(config: &Config, mut game: G, backend: &mut dyn Backend
         }
         screen.clear(config.clear);
         game.draw(&ctx, &mut screen);
+        backend.set_backdrop(ctx.backdrop.borrow().clone());
         backend.present(&screen)?;
         if backend.finished() || config.max_frames.is_some_and(|n| ctx.frame >= n) {
             break;

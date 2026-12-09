@@ -13,7 +13,7 @@ pub mod gpu;
 pub mod headless;
 pub mod terminal;
 
-pub use gpu::PostFx;
+pub use gpu::{GpuContext, Layer, PostFx};
 
 /// Anything that can show a grid and report input.
 pub trait Backend {
@@ -58,6 +58,22 @@ pub trait Backend {
     fn cell_aspect(&self) -> f32 {
         0.5
     }
+
+    /// The GPU device behind the output, to share with other renderers
+    /// (3D). `None` for terminals and headless runs.
+    fn gpu(&self) -> Option<GpuContext> {
+        None
+    }
+
+    /// Size in output pixels that a grid of `cells` covers: the size to
+    /// render a [`Layer`] at so it maps 1:1 onto screen pixels.
+    fn layer_px(&self, _cells: ae_core::Point) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// Draw `layer` under the grid; cells with a transparent background
+    /// show it. Backends without a GPU ignore it.
+    fn set_backdrop(&mut self, _layer: Option<Layer>) {}
 
     /// Short name, for logs and the debug overlay.
     fn name(&self) -> &'static str;

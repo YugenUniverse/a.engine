@@ -61,5 +61,6 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     if ((in.flags & UNDERLINE) != 0u && lp.y >= ch - g.params.y) {
         a = 1.0;
     }
-    return vec4<f32>(mix(in.bg.rgb, in.fg.rgb, a), 1.0);
+    // Premultiplied: alpha says how much of a backdrop the cell hides.
+    return mix(in.bg, in.fg, a);
 }

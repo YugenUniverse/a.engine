@@ -100,4 +100,27 @@ fn main() {
             );
         }
     }
+
+    // Pixels straight to a window layer: no glyphs, no readback.
+    let sc = scene(0.0);
+    let ids: Vec<_> = sc.iter().map(|(m, _, _)| gpu.upload(m)).collect();
+    for (w, h) in [(960, 540), (1920, 1080)] {
+        gpu.fit_pixels(Rect::new(0, 0, 240, 135), (w, h));
+        let run = |f: usize, gpu: &mut Gpu3D| {
+            let sc2 = scene(f as f32 * 0.05);
+            gpu.begin(Vec3::ZERO);
+            for ((_, model, mat), id) in sc2.iter().zip(&ids) {
+                gpu.draw(*id, *model, mat);
+            }
+            gpu.render_layer();
+            gpu.wait();
+        };
+        run(0, &mut gpu);
+        let start = Instant::now();
+        for f in 0..frames {
+            run(f, &mut gpu);
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        println!("layer {w}×{h} px: GPU {ms:6.2} ms");
+    }
 }
