@@ -70,7 +70,18 @@ In any game, Ctrl + wheel or Ctrl + `=` / `-` / `0` changes the font zoom in the
 - [x] M1: GPU backend (wgpu, font atlas, TTF / CP437 / 8×8 fonts, procedural glyphs, CRT post FX), `colors`
 - [x] M2: roguelike toolkit (FOV, lighting, pathfinding, particles, camera + zoom) + `rogue_demo`
 - [x] M3: raster → ASCII (3D rasterizer, camera, ramps, edge glyphs, shape matching, blocks, braille) + `ascii_shader`, `donut3d`, `ae convert`
-- [ ] M4: formats (.xp, ANSI, GIF) + `ae_paint` editor
+- [ ] M4: GPU 3D pipeline + ASCII art direction (textures, lights, shadows, glow, per-material glyphs, no shimmer) + `night_garden`
+- [ ] M5: assets & animation (glTF, skeletal animation, instanced grass/foliage, hot reload)
+- [ ] M6: world & scene architecture (ECS, prefabs, terrain, streaming, culling)
+- [ ] M7: physics & gameplay (rapier, character controller, navmesh, AI, input actions, camera rigs)
+- [ ] M8: audio (kira, spatial 3D sound, music layers)
+- [ ] M9: UI, dialogue, save/load, game state, localization
+- [ ] M10: art & animation tools (.aeg, .xp, `ae_paint`)
+- [ ] M11: world editor + scripting (Rhai)
+- [ ] M12: profiling, multithreading, platform builds, web, docs
+- [ ] M13: beyond (SSAO, volumetrics in glyphs, GPU particles, procedural worlds, networking)
+
+The flagship sample **Lanterns** (a third-person ASCII action-RPG slice) grows with each milestone.
 
 ## Licenses
 

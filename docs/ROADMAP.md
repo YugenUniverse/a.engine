@@ -10,6 +10,13 @@ The user loves ASCII-styled games and art, the kind seen in roguelikes like Brog
 - **Scope, in milestone order:** (1) grid/roguelike games, (2) 3D/raster→ASCII, (3) art & animation editor.
 - **Workflow:** code-first library. Games are Rust programs that use the engine; tools are built on top of it.
 
+**Goal update (after M3, 2026-12-09):** the engine must be able to ship a deep, full 3D game in the ASCII style and go beyond it. The reference is a third-person night scene rendered entirely in tiny colored glyphs:
+- dense grass whose blades become stroke glyphs, textured roofs and stone
+- lanterns casting warm light with glow, fireflies
+- an animated character walking through a village
+
+That needs a GPU 3D pipeline, real assets and animation, a world and gameplay layer, audio, UI and an editor. Milestones M4–M13 below get there. The art & animation editor (old M4) is now M10.
+
 ---
 
 ## Part 1: Deep dive (what ASCII rendering really is)
@@ -143,13 +150,89 @@ No ECS imposed: games bring their own structure (hecs or bevy_ecs if wanted). Ke
 - Converters: luminance ramp, edge glyphs (Sobel/DoG), shape-matching, half-block, quadrant, braille; color + dithering options
 - **`examples/donut3d`**, **`examples/ascii_shader`** (a rotating lit mesh with edge glyphs), and `ae_cli convert` for images
 
-**M4: Art & animation (third focus)**
-- `ae_io` native `.aeg` format (layers + frames), REXPaint `.xp` import/export, txt/ANSI/PNG/GIF export
-- Animation player API (`Animation::play`, loop/ping-pong, events)
-- **`tools/ae_paint`**: canvas, glyph picker, palette, pencil/line/rect/fill/text, layers, frame timeline, onion skin, undo/redo
+### The road to a full 3D ASCII game
 
-**M5: Polish & reach (later)**
-- Post-FX shader pass, WASM/web build, optional scripting (Rhai/Lua), docs + a book-style tutorial, audio hook
+Every milestone moves one flagship project forward: **"Lanterns"**, a small third-person ASCII action-RPG vertical slice modeled on the reference. It has a walkable night village with grass, lanterns, NPCs to talk to, simple combat, one quest, saving and sound. Each milestone ends with the slice visibly better, plus small focused examples.
+
+**M4: GPU 3D pipeline + ASCII art direction** (the big step)
+- `ae_gpu3d`: a wgpu scene renderer drawing into an offscreen G-buffer (color, depth, normal, emissive, material id, motion).
+- The ASCII pass runs on the GPU: a compute shader picks one glyph per cell and writes the cell instances directly. Every M3 mode is ported, and the CPU `ae_raster` stays as the reference that tests compare against, and as the fallback for terminals and machines without a GPU.
+- Textures (UVs, mipmaps, sampling) and materials: albedo, emissive, roughness, alpha cutout for leaves and grass.
+- Many lights (forward+ / clustered), a shadow map for the sun or moon, and point lights with falloff.
+- Atmosphere: distance fog, bloom/glow around emissive and bright cells, ambient darkness, color grading.
+- ASCII art direction, which is what makes the reference look like itself:
+  - per-material glyph sets and ramps (grass uses strokes, roofs use tile patterns, stone uses dense blocks), chosen through the material-id buffer
+  - stroke direction taken from geometry (blade or tangent direction), not only from edges
+  - temporal stability, so glyphs don't shimmer while the camera moves (hysteresis and motion-aware selection)
+  - tiny-font presets (4×6, 6×8, 8×8) for 250+ column scenes
+- Example: `night_garden`, the style test with ground, stones, lanterns, fireflies and a stand-in character.
+
+**M5: Assets and animation**
+- `ae_asset`: an asset manager with handles, async loading, hot reload of textures, models and shaders, and baked caches.
+- glTF 2.0 import: meshes, PBR materials, textures, scene hierarchy, cameras and lights.
+- Skeletal animation: skinning on the GPU, clips, blending and cross-fades, events (footsteps), root motion.
+- GPU instancing for grass, foliage and rocks (hundreds of thousands of instances), wind sway, LOD and distance fade.
+- 2D ASCII sprites and animations placed in 3D as billboards (bridges to the M10 editor).
+- Example: an animated character walking through an instanced grass field at 60 fps.
+
+**M6: World and scene architecture**
+- An ECS (`bevy_ecs` used standalone, recommended) with transform hierarchies, prefabs, scenes saved as RON, and events.
+- Terrain: heightmaps, texture splatting, holes; painting comes in M11.
+- Large worlds: chunk streaming, frustum and occlusion culling, a BVH / spatial index for queries.
+- Time: fixed-step simulation with interpolated rendering, pause and time scale.
+- The 2D toolkit (M2) runs inside the ECS too, so grid games and 3D games share one architecture.
+
+**M7: Physics and gameplay systems**
+- Physics through `rapier3d` (and `rapier2d` for 2D): rigid bodies, colliders, triggers, raycasts and shape casts.
+- A kinematic character controller: slopes, steps, ground snapping.
+- Navigation: navmesh generation and pathfinding for 3D, crowd avoidance, and reuse of `ae_rogue` for grids.
+- AI building blocks: state machines, behavior trees, utility scoring, perception (sight cones use the FOV ideas from M2).
+- Input actions: rebindable bindings for keyboard, mouse and gamepad (`gilrs`), with contexts (menu, gameplay).
+- Camera rigs: third-person follow with collision, isometric, first-person, cinematic splines, shake (`ae_fx`).
+- Example: Lanterns becomes playable, with walking, talking to an NPC and fighting a creature.
+
+**M8: Audio**
+- `ae_audio` on `kira`: sound effects, music with layers and cross-fades, mixer buses, volume settings.
+- Spatial 3D audio with attenuation, simple occlusion and reverb zones. Footstep and impact sounds driven by animation events.
+
+**M9: UI, dialogue and game frameworks**
+- `ae_ui`: an ASCII-native UI toolkit with windows, lists, grids, inventories, tooltips, text input and focus/navigation by keyboard and gamepad. It is themeable, and the same widgets work in-game, in tools and in the terminal.
+- Dialogue: branching conversations with conditions and variables (Yarn-like scripts), plus quests and journal data.
+- Save/load (versioned, through the ECS), settings, a game state stack (title → play → pause), localization.
+
+**M10: Art and animation tools** (the old M4)
+- `ae_io`: the native `.aeg` format (layers + frames), REXPaint `.xp` import/export, txt/ANSI/PNG/GIF export.
+- An animation player API: play, loop, ping-pong, events.
+- `tools/ae_paint`: canvas, glyph picker, palette, pencil/line/rect/fill/text, layers, frame timeline, onion skin, undo/redo. It is built with `ae_ui`.
+
+**M11: Editor and scripting**
+- `tools/ae_editor`: a world editor built on the engine with a live ASCII viewport.
+  - place and transform entities, paint terrain and foliage
+  - set up lights, glyph styles and materials, with an inspector, a hierarchy and gizmos
+  - play in the editor, undo/redo, hot reload
+- Scripting for gameplay and mods, with Rhai recommended (pure Rust) or Lua through `mlua`. It gets bindings to the ECS, input, audio and UI, and reloads while the game runs.
+
+**M12: Performance, platforms and shipping**
+- Profiling: a frame timeline overlay, `tracy` integration, GPU timings, a memory view.
+- Multithreading: job system / `rayon` for simulation, culling and the CPU raster fallback.
+- Builds: Linux, Windows and macOS packaging; a WASM/WebGPU web build; game templates.
+- Docs: an API reference, a book-style tutorial that builds a small game, and the Lanterns source as a sample.
+
+**M13: Beyond** (pick by need after the slice ships)
+- Rendering: screen-space ambient occlusion, volumetric light and god rays expressed in glyphs, water with reflections, GPU particles (fireflies, rain, embers by the thousand), glyph transitions (dissolve, scramble, typewriter).
+- World: procedural 3D generation (terrain, villages, dungeons), day/night and weather.
+- Networking: client-server multiplayer with prediction (`renet` or `quinn`), and possibly rollback for action games.
+- A gameplay-ready terminal mode: a full 3D game playable over SSH through the CPU path at reduced detail.
+
+**Performance targets on the dev machine** (Intel UHD 620, Mesa GL; see the dev-machine notes):
+- M4: the `night_garden` scene at about 240×135 cells (1080p, 8×8 font) at 60 fps, with the ASCII pass on the GPU in under 2 ms.
+- M5: an instanced grass field of 200k+ blades and an animated character at 60 fps at that resolution.
+- Every milestone checks this with a headless benchmark scene, so regressions show up in tests, not by feel.
+
+**Main risks and how they are handled**
+- **The GL backend on Intel.** No Vulkan on the dev machine; compute shaders need GL 4.3, which Mesa provides. Keep shaders within the WebGL2/GL limits wgpu accepts, and test early in M4.
+- **Glyph shimmer** in motion breaks the look. It is solved in M4 before content is built on top.
+- **Scope.** Each milestone is shippable on its own, and Lanterns keeps the work pointed at a real game rather than features for their own sake.
 
 Each milestone ends with a runnable example; that example drives the API design.
 
@@ -205,14 +288,12 @@ How the rasterizer works:
 
 ---
 
-## Part 4: First implementation step (after approval)
-1. `git init`, create the workspace, `ae_core`, `ae_render` (terminal only at first), `aengine` facade
-2. Implement Cell/Grid/Color/drawing + tests
-3. Terminal backend + `examples/hello` (a colored box, text, an `@` you can move with the arrow keys)
-4. Then M1 (GPU window)
+## Part 4: Next step
+Start M4 with a GPU 3D spike: render the M3 `ascii_shader` scene with wgpu into a G-buffer and convert it on the GPU. Compare against the CPU path in a test (same glyphs within a tolerance), and measure it on the dev machine. Then build out textures, lights, art direction and `night_garden`.
 
 ## Verification
 - `cargo test --workspace`: grid ops, clipping, box-joining, FOV symmetry, converter outputs on known images (golden tests: small expected `.txt` snapshots)
 - `cargo run --example hello` in a terminal and `cargo run --example hello -- --gpu` in a window: same output
 - From M2 on, each milestone's example must run at ≥60 FPS at 160×90 cells in the GPU backend (an FPS overlay built into `Ctx`)
 - `cargo clippy --workspace -- -D warnings` stays clean
+- From M4 on, GPU features are tested against the CPU reference path (glyph-for-glyph within a tolerance), and benchmark scenes guard the performance targets
