@@ -23,7 +23,8 @@ use std::f32::consts::{PI, TAU};
 use aengine::asset::{Humanoid, Model, Play, Player};
 use aengine::gpu3d::{Bloom, DynamicScale, GpuModel};
 use aengine::gpu3d::{
-    FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId, SpriteBatch, SpriteStyle, Wind,
+    FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId, ParticleEmitter, Particles,
+    SpriteBatch, SpriteStyle, Wind,
 };
 use aengine::prelude::*;
 use aengine::raster::glam::{Mat4, Vec2, Vec3, Vec4};
@@ -185,6 +186,14 @@ struct Scene {
     grass_set: GlyphSetId,
     flower_set: GlyphSetId,
     spark_set: GlyphSetId,
+    /// The fire (GPU particles): flames and embers on the wind, their
+    /// glyphs cooling `*` `+` `.`.
+    fire: [Particles; 2],
+    cooling: GlyphSetId,
+    /// Dust where the figure's feet land: one-shot puffs used in turn.
+    dust: Vec<Particles>,
+    next_dust: usize,
+    puffs: GlyphSetId,
     ramp: GlyphSetId,
     stone: GlyphSetId,
     soil: GlyphSetId,
@@ -203,6 +212,8 @@ struct Garden {
     body: Model,
     walk_speed: f32,
     player: Player,
+    /// Where the feet landed since the last frame, for dust.
+    footfalls: Vec<Vec3>,
     drag: Option<Point>,
     /// Seconds since the last walk key (the trail resumes after IDLE).
     idle: f32,
@@ -227,6 +238,14 @@ impl Scene {
         let grass_set = r.add_glyph_set_ordered("\\|/(|)`!'", 0.4)?;
         let flower_set = r.add_glyph_set_ordered("*.o+", 1.0)?;
         let spark_set = r.add_glyph_set_ordered("*'.^,", 1.2)?;
+        let cooling = r.add_glyph_set_ordered("*+.", 1.0)?;
+        let puffs = r.add_glyph_set_ordered("o:.", 1.0)?;
+        let hearth = land.ground(RUIN.x, RUIN.y) + Vec3::Y * 0.08;
+        let fire = [
+            r.add_particles(&ParticleEmitter::flame(hearth)),
+            r.add_particles(&ParticleEmitter { count: 220, ..ParticleEmitter::embers(hearth + Vec3::Y * 0.3) }),
+        ];
+        let dust = (0..8).map(|_| r.add_particles(&ParticleEmitter::dust(Vec3::ZERO))).collect();
         let ramp = r.add_glyph_set_weighted(" .:-=+*#%@", 1.5)?;
         let stone = r.add_glyph_set_weighted(" .,:;-=+*%#&$@WMQB8bdpqNDO0", 1.5)?;
         let soil = r.add_glyph_set_weighted(" .,'`:;", 1.0)?;
@@ -284,6 +303,11 @@ impl Scene {
             grass_set,
             flower_set,
             spark_set,
+            fire,
+            cooling,
+            dust,
+            next_dust: 0,
+            puffs,
             ramp,
             stone,
             soil,
@@ -319,6 +343,8 @@ impl Garden {
         }
         .build();
         let walk_speed = body.stride(WALK).speed.max(0.1);
+        let mut body = body;
+        body.mark_footsteps(WALK);
         let mut player = Player::new();
         player.play(&body, 0, IDLE_CLIP, Play::default());
         Self {
@@ -328,6 +354,7 @@ impl Garden {
             walk_speed,
             figure: Figure { pos: start, facing: Vec3::new(0.3, 0.0, -1.0).normalize(), speed: 0.0, next: 1 },
             player,
+            footfalls: Vec::new(),
             land,
             camera,
             drag: None,
@@ -372,7 +399,15 @@ impl Garden {
             // (Only the rate changes while it walks on.)
             self.player.play(&self.body, 0, WALK, Play::default().fade(0.3).speed(rate));
         }
-        self.player.update(&self.body, dt);
+        let step = self.player.update(&self.body, dt);
+        let feet: Vec<usize> =
+            step.events.iter().filter(|e| e.name == "footstep" && e.weight > 0.5).filter_map(|e| e.node).collect();
+        if !feet.is_empty() {
+            let world = self.player.pose(&self.body).world(&self.body);
+            let place = Mat4::from_translation(self.figure.pos)
+                * Mat4::from_rotation_y(self.figure.facing.x.atan2(self.figure.facing.z));
+            self.footfalls.extend(feet.iter().map(|&f| place.transform_point3(world[f].w_axis.truncate())));
+        }
 
         if self.cinematic && self.t - self.shot_t > 9.0 {
             self.set_shot((self.shot + 1) % SHOTS.len());
@@ -729,39 +764,18 @@ impl Garden {
             r.draw_sprite_batch(sc.flowers, &flowers);
         }
 
-        // The fire: dense flame glyphs at the base, embers rising and
-        // drifting, cooling from yellow to red.
         let mut sparks = Vec::new();
-        for i in 0..110 {
-            let seed = (i as f32 * 0.6180339).fract();
-            let life = (t * (0.35 + seed * 0.4) + seed * 7.0).fract();
-            let drift = r.wind_at(fire, seed) * life * 2.0;
-            let swirl = Vec3::new((t * 3.0 + seed * 40.0).sin(), 0.0, (t * 2.3 + seed * 31.0).cos()) * 0.14 * life;
-            let pos = fire
-                + Vec3::new((seed - 0.5) * 0.4, 0.1 + life * 2.2, ((seed * 7.0).fract() - 0.5) * 0.4)
-                + drift
-                + swirl;
-            let heat = 1.0 - life;
-            let color = Vec3::new(2.6, 1.0 + 1.2 * heat, 0.25 * heat) * (0.4 + heat);
-            sparks.push(GlyphSprite { pos, size: 0.07 + 0.05 * heat, color, phase: seed, glyph: i as u32 });
-        }
-        for i in 0..40 {
-            let seed = (i as f32 * 0.7548776).fract();
-            let life = (t * 1.6 + seed * 5.0).fract();
-            let a = seed * TAU;
-            let pos = fire + Vec3::new(a.cos() * 0.22 * (1.0 - life), life * 0.65, a.sin() * 0.22 * (1.0 - life));
-            let color = Vec3::new(3.0, 1.4 + (1.0 - life), 0.3) * (1.0 - life * 0.6);
-            sparks.push(GlyphSprite { pos, size: 0.22 * (1.0 - life * 0.6), color, phase: seed, glyph: 3 });
-        }
         // The lantern's flame.
         sparks.push(GlyphSprite {
             glyph: 0,
             ..GlyphSprite::new(lantern - Vec3::Y * 0.02, 0.08, Vec3::new(2.5, 1.6, 0.6))
         });
-        // The hottest embers light the stones around them a little.
-        for e in sparks.iter().take(110).step_by(8) {
-            let heat = (e.color.y - 1.0).max(0.0) / 1.2;
-            r.lights.push(Light::Point { pos: e.pos, color: Vec3::new(1.0, 0.45, 0.12) * heat, range: 1.3 });
+        // The flames light the stones around them, flickering on their own.
+        for k in 0..3 {
+            let a = k as f32 * TAU / 3.0 + t * 0.7;
+            let lick = (0.5 + 0.5 * (t * (9.0 + k as f32 * 2.7) + k as f32).sin()).powi(2);
+            let pos = fire + Vec3::new(a.cos() * 0.15, 0.25 + 0.2 * lick, a.sin() * 0.15);
+            r.lights.push(Light::Point { pos, color: Vec3::new(1.0, 0.45, 0.12) * (0.4 + 0.6 * lick), range: 1.4 });
         }
 
         // Fireflies over the meadow below, each with a small light.
@@ -786,6 +800,19 @@ impl Garden {
         }
         sparks.extend(flies);
         r.draw_sprites(&sparks, &SpriteStyle::glow(sc.spark_set));
+        let [flame, embers] = sc.fire;
+        r.draw_particles(flame, &SpriteStyle::glow(sc.cooling));
+        r.draw_particles(embers, &SpriteStyle::glow(sc.cooling));
+        // A puff of dust where each foot landed.
+        for at in self.footfalls.drain(..) {
+            let d = sc.dust[sc.next_dust];
+            sc.next_dust = (sc.next_dust + 1) % sc.dust.len();
+            r.set_particles(d, &ParticleEmitter::dust(at));
+            r.burst_particles(d);
+        }
+        for &d in &sc.dust {
+            r.draw_particles(d, &SpriteStyle::glow(sc.puffs));
+        }
 
         // Stars on a dome round the camera, twinkling, beyond the fog.
         let eye = r.camera.position;
