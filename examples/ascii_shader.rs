@@ -16,8 +16,8 @@ use aengine::gpu3d::{Gpu3D, MeshId};
 use aengine::prelude::*;
 use aengine::raster::glam::{Mat4, Vec2, Vec3, Vec4};
 use aengine::raster::{
-    Background, Camera3D, ColorStyle, GlyphSet, Light, Material, Mesh, Mode, Orbit, Projection, Renderer3D, Style,
-    Texture, TextureId, ascii,
+    Background, Camera3D, ColorStyle, Fog, GlyphSet, Light, Material, Mesh, Mode, Orbit, Projection, Renderer3D,
+    Shadow, Style, Texture, TextureId, ascii,
 };
 
 struct Object {
@@ -40,6 +40,8 @@ struct Shader {
     gpu: Option<Gpu>,
     use_gpu: bool,
     textured: bool,
+    shadows: bool,
+    fog: bool,
     orbit: Orbit,
     objects: Vec<Object>,
     floor: Mesh,
@@ -179,6 +181,8 @@ impl Shader {
             r3d,
             use_gpu: gpu.is_some(),
             textured: true,
+            shadows: true,
+            fog: false,
             gpu,
             orbit: Orbit {
                 distance: 6.8,
@@ -245,6 +249,12 @@ impl Game for Shader {
         if ctx.pressed(Key::Char('E')) {
             self.style.exposure = (self.style.exposure / 1.2).max(0.1);
         }
+        if ctx.pressed(Key::Char('s')) {
+            self.shadows = !self.shadows;
+        }
+        if ctx.pressed(Key::Char('f')) {
+            self.fog = !self.fog;
+        }
         if ctx.pressed(Key::Char('t')) {
             self.textured = !self.textured;
         }
@@ -310,6 +320,13 @@ impl Game for Shader {
 
         let start = std::time::Instant::now();
         self.r3d.fit(view, self.style.mode.sub(), ctx.cell_aspect());
+        self.r3d.shadow = self.shadows.then(|| Shadow {
+            center: self.orbit.target,
+            radius: 7.0,
+            resolution: 512,
+            ..Shadow::default()
+        });
+        self.r3d.fog = self.fog.then_some(Fog { color: Vec3::new(0.04, 0.05, 0.1), density: 0.15, start: 5.0 });
         self.r3d.lights = vec![
             Light::Directional { dir: Vec3::new(-0.4, -1.0, -0.5).normalize(), color: Vec3::splat(0.85) },
             Light::Point {
@@ -345,6 +362,8 @@ impl Game for Shader {
                 g.r.camera = self.r3d.camera;
                 g.r.lights = self.r3d.lights.clone();
                 g.r.ambient = self.r3d.ambient;
+                g.r.shadow = self.r3d.shadow;
+                g.r.fog = self.r3d.fog;
                 g.r.fit(view, self.style.mode.sub(), ctx.cell_aspect());
                 g.r.begin(Vec3::ZERO);
                 g.r.draw(g.meshes[0], Mat4::IDENTITY, &floor_mat);
@@ -362,7 +381,8 @@ impl Game for Shader {
                 for (o, (model, mat)) in self.objects.iter().zip(&mats) {
                     self.r3d.draw(&o.mesh, *model, mat);
                 }
-                ascii::draw(&self.r3d.raster, s, view, &self.style);
+                self.r3d.end();
+                ascii::draw(self.r3d.raster(), s, view, &self.style);
             }
         }
         self.frame_ms = self.frame_ms * 0.9 + start.elapsed().as_secs_f32() * 1000.0 * 0.1;
@@ -393,7 +413,7 @@ impl Game for Shader {
             Projection::Perspective { .. } => "persp",
             Projection::Orthographic { .. } => "ortho",
         };
-        let (w, h) = (self.r3d.raster.width(), self.r3d.raster.height());
+        let (w, h) = (self.r3d.raster().width(), self.r3d.raster().height());
         lines.extend([
             String::new(),
             format!("[#fff]c[/] color   [#8cf]{color}[/]"),
@@ -404,6 +424,8 @@ impl Game for Shader {
             format!("[#fff]o[/] proj    [#8cf]{proj}[/]"),
             format!("[#fff]g[/] render  [#8cf]{}[/]", if self.use_gpu { "gpu" } else { "cpu" }),
             format!("[#fff]t[/] texture [#8cf]{}[/]", if self.textured { "on" } else { "off" }),
+            format!("[#fff]s[/] shadows [#8cf]{}[/]", if self.shadows { "on" } else { "off" }),
+            format!("[#fff]f[/] fog     [#8cf]{}[/]", if self.fog { "on" } else { "off" }),
             String::new(),
             "[#fff]drag[/] orbit".into(),
             "[#fff]wheel[/] zoom".into(),

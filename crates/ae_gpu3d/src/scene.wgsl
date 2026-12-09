@@ -7,6 +7,11 @@ struct Globals {
     ambient: vec4<f32>,   // rgb, w = light count
     params: vec4<f32>,
     forward: vec4<f32>,   // camera forward (for view depth)
+    light_vp: mat4x4<f32>,
+    shadow: vec4<f32>,    // x = on, y = depth bias, z = normal offset (world), w = strength
+    shadow2: vec4<f32>,   // x = shadowed light index, y = map size
+    fog: vec4<f32>,       // rgb, w = density
+    fog2: vec4<f32>,      // x = start, y = on
 };
 
 struct LightG {
@@ -26,6 +31,54 @@ struct Mat {
 @group(0) @binding(2) var<storage, read> mats: array<Mat>;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
+@group(2) @binding(0) var shadow_tex: texture_depth_2d;
+// Nearest + compare: one texel per tap, 1 when ref <= stored (GL can't textureLoad depth).
+@group(2) @binding(1) var shadow_cmp: sampler_comparison;
+
+// Same as ae_raster::ShadowMap::visibility: 3×3 percentage-closer filter.
+fn shadow_visibility(world: vec3<f32>, n: vec3<f32>) -> f32 {
+    let p = world + n * g.shadow.z;
+    let c = g.light_vp * vec4<f32>(p, 1.0);
+    if (abs(c.x) > 1.0 || abs(c.y) > 1.0 || c.z < 0.0 || c.z > 1.0) {
+        return 1.0;
+    }
+    let size = i32(g.shadow2.y);
+    let tx = i32(floor((c.x + 1.0) * 0.5 * f32(size)));
+    let ty = i32(floor((1.0 - c.y) * 0.5 * f32(size)));
+    var lit = 0.0;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let q = vec2<i32>(clamp(tx + dx, 0, size - 1), clamp(ty + dy, 0, size - 1));
+            let uv = (vec2<f32>(q) + 0.5) / f32(size);
+            lit = lit + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv, c.z - g.shadow.y);
+        }
+    }
+    return 1.0 - clamp(g.shadow.w, 0.0, 1.0) * (1.0 - lit / 9.0);
+}
+
+struct ShadowOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) mat: u32,
+};
+
+@vertex
+fn vs_shadow(v: VsIn) -> ShadowOut {
+    let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+    var o: ShadowOut;
+    o.clip = g.light_vp * (model * vec4<f32>(v.pos, 1.0));
+    o.uv = v.uv * mats[v.mat].uv.xy;
+    o.mat = v.mat;
+    return o;
+}
+
+@fragment
+fn fs_shadow(i: ShadowOut) {
+    let t = textureSample(tex, samp, i.uv);
+    if (t.a < mats[i.mat].uv.z) {
+        discard;
+    }
+}
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -87,6 +140,10 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     if (m.extra.x > 0.5) {
         color = base + m.emissive.rgb;
     } else {
+        var vis = 1.0;
+        if (g.shadow.x > 0.5) {
+            vis = shadow_visibility(i.world, n);
+        }
         var diffuse = g.ambient.rgb;
         var spec = vec3<f32>(0.0);
         let view_dir = normalize(g.eye.xyz - i.world);
@@ -97,6 +154,9 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
             var lc = l.b.rgb;
             if (l.a.w < 0.5) {
                 to_light = -normalize(l.a.xyz);
+                if (k == u32(g.shadow2.x)) {
+                    lc = lc * vis;
+                }
             } else {
                 let d = l.a.xyz - i.world;
                 let dist = length(d);
@@ -115,6 +175,11 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
             }
         }
         color = base * diffuse + spec + m.emissive.rgb;
+    }
+    if (g.fog2.y > 0.5) {
+        let d = length(i.world - g.eye.xyz);
+        let f = 1.0 - exp(-max(d - g.fog2.x, 0.0) * max(g.fog.w, 0.0));
+        color = mix(color, g.fog.rgb, f);
     }
     var o: FsOut;
     // Alpha carries the view depth (0 = nothing drawn); GL can't copy depth buffers.

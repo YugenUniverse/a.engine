@@ -7,7 +7,7 @@
 use ae_core::{Grid, Point, Rect};
 use ae_raster::ascii::Style;
 use ae_raster::glam::{Mat3, Mat4, Vec3};
-use ae_raster::{Camera3D, Light, Material, Mesh, Raster, Ray, Texture, TextureId};
+use ae_raster::{Camera3D, Fog, Light, Material, Mesh, Raster, Ray, Shadow, Texture, TextureId};
 use bytemuck::{Pod, Zeroable};
 
 mod ascii_pass;
@@ -57,6 +57,11 @@ struct Globals {
     ambient: [f32; 4],
     params: [f32; 4],
     forward: [f32; 4],
+    light_vp: [[f32; 4]; 4],
+    shadow: [f32; 4],
+    shadow2: [f32; 4],
+    fog: [f32; 4],
+    fog2: [f32; 4],
 }
 
 #[repr(C)]
@@ -109,6 +114,9 @@ pub struct Gpu3D {
     pub camera: Camera3D,
     pub lights: Vec<Light>,
     pub ambient: Vec3,
+    /// Shadow map for the first directional light (`None` = no shadows).
+    pub shadow: Option<Shadow>,
+    pub fog: Option<Fog>,
     pub stats: Stats,
     view: Rect,
     sub: (u32, u32),
@@ -136,6 +144,10 @@ pub struct Gpu3D {
     /// Bind groups for registered textures; `white` stands in for none.
     textures: Vec<wgpu::BindGroup>,
     white: wgpu::BindGroup,
+    pipe_shadow: wgpu::RenderPipeline,
+    shadow_layout: wgpu::BindGroupLayout,
+    /// The shadow map (size, depth view, bind group for the scene pass).
+    shadow_target: (u32, wgpu::TextureView, wgpu::BindGroup),
 }
 
 impl Gpu3D {
@@ -223,8 +235,34 @@ impl Gpu3D {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ae shadow map"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ae scene"),
+            bind_group_layouts: &[Some(&bind_layout), Some(&tex_layout), Some(&shadow_layout)],
+            immediate_size: 0,
+        });
+        let shadow_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ae shadow"),
             bind_group_layouts: &[Some(&bind_layout), Some(&tex_layout)],
             immediate_size: 0,
         });
@@ -279,6 +317,46 @@ impl Gpu3D {
         };
         let pipe_cull = make(Some(wgpu::Face::Back));
         let pipe_double = make(None);
+        // Depth only, from the light; both faces cast shadows.
+        let pipe_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ae shadow"),
+            layout: Some(&shadow_pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_shadow"),
+                compilation_options: Default::default(),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<VertexRaw>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &vertex_attrs,
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<InstanceRaw>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &instance_attrs,
+                    }),
+                ],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_shadow"),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: gbuffer::DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let shadow_target = make_shadow_target(&device, &shadow_layout, 1);
         let buf = |label, size, usage| {
             device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
         };
@@ -308,6 +386,8 @@ impl Gpu3D {
             camera: Camera3D::default(),
             lights: vec![Light::Directional { dir: Vec3::new(-0.5, -1.0, -0.6).normalize(), color: Vec3::ONE }],
             ambient: Vec3::splat(0.15),
+            shadow: None,
+            fog: None,
             stats: Stats::default(),
             view: Rect::new(0, 0, 1, 1),
             sub: (1, 1),
@@ -334,6 +414,9 @@ impl Gpu3D {
             sampler,
             textures: Vec::new(),
             white,
+            pipe_shadow,
+            shadow_layout,
+            shadow_target,
         }
     }
 
@@ -490,12 +573,37 @@ impl Gpu3D {
             })
             .collect();
         let eye = self.camera.position;
+        // The shadowed light: the first directional one (same as the CPU).
+        let sun = self.lights.iter().take(MAX_LIGHTS).enumerate().find_map(|(i, l)| match *l {
+            Light::Directional { dir, .. } => Some((i, dir)),
+            _ => None,
+        });
+        let (light_vp, shadow, shadow2) = match (self.shadow, sun) {
+            (Some(s), Some((i, dir))) => {
+                let size = s.resolution();
+                if self.shadow_target.0 != size {
+                    self.shadow_target = make_shadow_target(&self.device, &self.shadow_layout, size);
+                }
+                let off = s.normal_offset * s.texel_world();
+                (s.view_proj(dir), [1.0, s.depth_bias(), off, s.strength], [i as f32, size as f32, 0.0, 0.0])
+            }
+            _ => (Mat4::IDENTITY, [0.0; 4], [0.0; 4]),
+        };
+        let (fog, fog2) = match self.fog {
+            Some(f) => ([f.color.x, f.color.y, f.color.z, f.density], [f.start, 1.0, 0.0, 0.0]),
+            None => ([0.0; 4], [0.0; 4]),
+        };
         let globals = Globals {
             view_proj: self.camera.view_proj(self.aspect()).to_cols_array_2d(),
             eye: [eye.x, eye.y, eye.z, 1.0],
             ambient: [self.ambient.x, self.ambient.y, self.ambient.z, lights.len() as f32],
             params: [near, far, 0.0, 0.0],
             forward: self.camera.forward().extend(0.0).to_array(),
+            light_vp: light_vp.to_cols_array_2d(),
+            shadow,
+            shadow2,
+            fog,
+            fog2,
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         if !lights.is_empty() {
@@ -533,8 +641,54 @@ impl Gpu3D {
         }
     }
 
-    /// Record the scene pass into `encoder`.
+    /// Record the shadow pass (when shadows are on) and the scene pass.
     fn encode_scene(&self, encoder: &mut wgpu::CommandEncoder) {
+        if self.shadow.is_some() && self.shadow_target.0 > 1 {
+            self.encode_shadow(encoder);
+        }
+        self.encode_main(encoder);
+    }
+
+    fn encode_shadow(&self, encoder: &mut wgpu::CommandEncoder) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ae shadow"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.shadow_target.1,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipe_shadow);
+        pass.set_bind_group(0, &self.bind, &[]);
+        self.draw_all(&mut pass, false);
+    }
+
+    /// Issue every queued draw (`main`: pick the cull pipeline per draw).
+    fn draw_all(&self, pass: &mut wgpu::RenderPass<'_>, main: bool) {
+        let stride = std::mem::size_of::<InstanceRaw>() as u64;
+        for d in &self.draws {
+            let mesh = &self.meshes[d.mesh.0 as usize];
+            if mesh.index_count == 0 {
+                continue;
+            }
+            if main {
+                pass.set_pipeline(if d.double_sided { &self.pipe_double } else { &self.pipe_cull });
+            }
+            let tex = d.texture.and_then(|t| self.textures.get(t.0 as usize)).unwrap_or(&self.white);
+            pass.set_bind_group(1, tex, &[]);
+            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            let start = d.first_instance as u64 * stride;
+            pass.set_vertex_buffer(1, self.instances_buf.slice(start..start + d.count as u64 * stride));
+            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..d.count);
+        }
+    }
+
+    fn encode_main(&self, encoder: &mut wgpu::CommandEncoder) {
         let t = self.targets.as_ref().expect("fit() before rendering");
         let c = self.clear;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -569,21 +723,8 @@ impl Gpu3D {
             multiview_mask: None,
         });
         pass.set_bind_group(0, &self.bind, &[]);
-        let stride = std::mem::size_of::<InstanceRaw>() as u64;
-        for d in &self.draws {
-            let mesh = &self.meshes[d.mesh.0 as usize];
-            if mesh.index_count == 0 {
-                continue;
-            }
-            pass.set_pipeline(if d.double_sided { &self.pipe_double } else { &self.pipe_cull });
-            let tex = d.texture.and_then(|t| self.textures.get(t.0 as usize)).unwrap_or(&self.white);
-            pass.set_bind_group(1, tex, &[]);
-            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-            let start = d.first_instance as u64 * stride;
-            pass.set_vertex_buffer(1, self.instances_buf.slice(start..start + d.count as u64 * stride));
-            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..d.count);
-        }
+        pass.set_bind_group(2, &self.shadow_target.2, &[]);
+        self.draw_all(&mut pass, true);
     }
 
     /// Render the queued scene and read the G-buffer back as a [`Raster`]
@@ -714,4 +855,38 @@ fn make_texture(
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
         ],
     })
+}
+
+/// A square depth texture for the shadow map and its bind group.
+fn make_shadow_target(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    size: u32,
+) -> (u32, wgpu::TextureView, wgpu::BindGroup) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ae shadow map"),
+        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: gbuffer::DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = tex.create_view(&Default::default());
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("ae shadow compare"),
+        compare: Some(wgpu::CompareFunction::LessEqual),
+        ..Default::default() // nearest, clamp to edge
+    });
+    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("ae shadow map"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+        ],
+    });
+    (size, view, bind)
 }

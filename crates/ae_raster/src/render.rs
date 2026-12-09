@@ -7,6 +7,7 @@
 use ae_core::{Point, Rect};
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4, Vec4Swizzles};
 
+use crate::lighting::{Fog, Shadow, ShadowMap};
 use crate::texture::{Texture, TextureId};
 
 use crate::camera::{Camera3D, Ray};
@@ -165,7 +166,7 @@ pub struct Stats {
     pub pixels_shaded: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct ClipVert {
     clip: Vec4,
     world: Vec3,
@@ -191,9 +192,13 @@ impl ClipVert {
 /// To show 3D in part of the screen, call [`Renderer3D::fit`] each frame with
 /// the grid rectangle, the sub-cell resolution and `Ctx::cell_aspect()`, then
 /// convert with [`crate::ascii::draw`] into the same rectangle.
+///
+/// A frame is `begin`, any number of `draw`s (queued), then `end`, which
+/// renders the shadow map (if any) and the scene. Read the result with
+/// [`Renderer3D::raster`].
 #[derive(Clone, Debug)]
 pub struct Renderer3D {
-    pub raster: Raster,
+    raster: Raster,
     pub camera: Camera3D,
     pub lights: Vec<Light>,
     pub ambient: Vec3,
@@ -202,6 +207,18 @@ pub struct Renderer3D {
     sub: (u32, u32),
     view_proj: Mat4,
     textures: Vec<Texture>,
+    /// Shadow map for the first directional light (`None` = no shadows).
+    pub shadow: Option<Shadow>,
+    pub fog: Option<Fog>,
+    queue: Vec<Queued>,
+    shadow_map: Option<ShadowMap>,
+}
+
+#[derive(Clone, Debug)]
+struct Queued {
+    verts: Vec<ClipVert>,
+    tris: Vec<[u32; 3]>,
+    mat: Material,
 }
 
 impl Renderer3D {
@@ -217,6 +234,10 @@ impl Renderer3D {
             sub: (1, 1),
             view_proj: Mat4::IDENTITY,
             textures: Vec::new(),
+            shadow: None,
+            fog: None,
+            queue: Vec::new(),
+            shadow_map: None,
         }
     }
 
@@ -251,6 +272,83 @@ impl Renderer3D {
         self.raster.clear(background);
         self.stats = Stats::default();
         self.view_proj = self.camera.view_proj(self.raster.aspect());
+        self.queue.clear();
+    }
+
+    /// The rendered frame (after [`Renderer3D::end`]).
+    pub fn raster(&self) -> &Raster {
+        debug_assert!(self.queue.is_empty(), "Renderer3D: call end() before reading the raster");
+        &self.raster
+    }
+
+    /// The last shadow map rendered (for debugging views).
+    pub fn shadow_map(&self) -> Option<&ShadowMap> {
+        self.shadow_map.as_ref()
+    }
+
+    /// Render everything queued since `begin`: the shadow map, then the scene.
+    pub fn end(&mut self) {
+        let queue = std::mem::take(&mut self.queue);
+        self.shadow_map = self.render_shadow(&queue);
+        for q in &queue {
+            for t in &q.tris {
+                self.stats.triangles_in += 1;
+                let tri = t.map(|i| q.verts[i as usize]);
+                self.clip_and_raster(tri, &q.mat);
+            }
+        }
+    }
+
+    /// The shadowed light: the first directional one.
+    fn shadow_light(&self) -> Option<(usize, Vec3)> {
+        self.lights.iter().enumerate().find_map(|(i, l)| match *l {
+            Light::Directional { dir, .. } => Some((i, dir)),
+            _ => None,
+        })
+    }
+
+    fn render_shadow(&self, queue: &[Queued]) -> Option<ShadowMap> {
+        let settings = self.shadow?;
+        let (_, dir) = self.shadow_light()?;
+        let size = settings.resolution() as usize;
+        let view_proj = settings.view_proj(dir);
+        let mut depth = vec![1.0f32; size * size];
+        let n = size as f32;
+        for q in queue {
+            let lc: Vec<Vec3> = q.verts.iter().map(|v| (view_proj * v.world.extend(1.0)).truncate()).collect();
+            // Cutout surfaces cast shadows per pixel: test the texture there too.
+            let tex = q.mat.texture.and_then(|t| self.textures.get(t.0 as usize)).filter(|_| q.mat.alpha_cutoff > 0.0);
+            for t in &q.tris {
+                let p = t.map(|i| lc[i as usize]);
+                let sp = p.map(|c| Vec2::new((c.x + 1.0) * 0.5 * n, (1.0 - c.y) * 0.5 * n));
+                cover(
+                    sp,
+                    size,
+                    size,
+                    |_| true,
+                    |x, y, b, _| {
+                        let z = b[0] * p[0].z + b[1] * p[1].z + b[2] * p[2].z;
+                        if !(0.0..=1.0).contains(&z) {
+                            return false;
+                        }
+                        if let Some(tex) = tex {
+                            let uv = q.verts[t[0] as usize].uv * b[0]
+                                + q.verts[t[1] as usize].uv * b[1]
+                                + q.verts[t[2] as usize].uv * b[2];
+                            if tex.sample(uv).w < q.mat.alpha_cutoff {
+                                return false;
+                            }
+                        }
+                        let d = &mut depth[y * size + x];
+                        if z < *d {
+                            *d = z;
+                        }
+                        true
+                    },
+                );
+            }
+        }
+        Some(ShadowMap { size, depth, view_proj, settings })
     }
 
     /// The ray through the center of a grid cell (mouse picking).
@@ -280,7 +378,7 @@ impl Renderer3D {
         self.textures.get(id.0 as usize)
     }
 
-    /// Draw a mesh with a model transform.
+    /// Queue a mesh with a model transform (rendered by `end`).
     pub fn draw(&mut self, mesh: &Mesh, model: Mat4, mat: &Material) {
         let normal_m = Mat3::from_mat4(model).inverse().transpose();
         let vp = self.view_proj;
@@ -298,13 +396,10 @@ impl Renderer3D {
                 }
             })
             .collect();
-        for t in mesh.indices.as_chunks::<3>().0 {
-            let Some(tri) = t.iter().map(|&i| verts.get(i as usize).copied()).collect::<Option<Vec<_>>>() else {
-                continue; // bad index: skip, don't panic
-            };
-            self.stats.triangles_in += 1;
-            self.clip_and_raster([tri[0], tri[1], tri[2]], mat);
-        }
+        let n = verts.len() as u32;
+        // Bad indices: skip the triangle, don't panic.
+        let tris = mesh.indices.as_chunks::<3>().0.iter().filter(|t| t.iter().all(|&i| i < n)).copied().collect();
+        self.queue.push(Queued { verts, tris, mat: *mat });
     }
 
     /// Clip against the near plane (z ≥ 0) so geometry crossing the camera
@@ -341,66 +436,26 @@ impl Renderer3D {
     }
 
     fn raster_tri(&mut self, v: [ClipVert; 3], mat: &Material) {
-        let (w, h) = (self.raster.w as f32, self.raster.h as f32);
+        let (w, h) = (self.raster.w, self.raster.h);
         let inv_w = v.map(|v| 1.0 / v.clip.w);
         let ndc = [0, 1, 2].map(|i| v[i].clip.xyz() * inv_w[i]);
-        let sp = ndc.map(|n| Vec2::new((n.x + 1.0) * 0.5 * w, (1.0 - n.y) * 0.5 * h));
-        // Snap to a 1/256-pixel grid and test edges in exact integer math, so
-        // pixels on an edge shared by two triangles are drawn exactly once.
-        const SUB: f32 = 256.0;
-        if sp.iter().any(|p| !p.is_finite() || p.abs().max_element() > 1e9) {
-            return;
-        }
-        let q = sp.map(|p| ((p.x * SUB).round() as i64, (p.y * SUB).round() as i64));
-        let iedge = |a: (i64, i64), b: (i64, i64), p: (i64, i64)| -> i128 {
-            (b.0 - a.0) as i128 * (p.1 - a.1) as i128 - (b.1 - a.1) as i128 * (p.0 - a.0) as i128
-        };
-        let area = iedge(q[0], q[1], q[2]);
-        // Screen y points down, so front faces (CCW in world) have area < 0.
-        let front = area < 0;
-        if area == 0 || (!front && !mat.double_sided) {
-            return;
-        }
-        // Bounding box, clipped to the buffer (x/y clipping happens here).
-        let min = sp[0].min(sp[1]).min(sp[2]);
-        let max = sp[0].max(sp[1]).max(sp[2]);
-        let x0 = min.x.floor().max(0.0) as i32;
-        let y0 = min.y.floor().max(0.0) as i32;
-        let x1 = (max.x.ceil().min(w) as i32) - 1;
-        let y1 = (max.y.ceil().min(h) as i32) - 1;
-        if x0 > x1 || y0 > y1 {
-            return;
-        }
-        self.stats.triangles_drawn += 1;
-        // Orient edges so "inside" is ≥ 0 regardless of winding.
-        let s: i128 = if area < 0 { -1 } else { 1 };
-        let ia = 1.0 / (area * s) as f64;
-        // Top-left rule: a pixel exactly on an edge is inside only for top or
-        // left edges (so exactly one of two neighbors owns it).
-        let bias = |a: (i64, i64), b: (i64, i64)| -> i128 {
-            let (dx, dy) = ((b.0 - a.0) as i128 * s, (b.1 - a.1) as i128 * s);
-            if (dy == 0 && dx < 0) || dy > 0 { 0 } else { -1 }
-        };
-        let edges = [(q[1], q[2]), (q[2], q[0]), (q[0], q[1])];
-        let biases = edges.map(|(a, b)| bias(a, b));
+        let sp = ndc.map(|n| Vec2::new((n.x + 1.0) * 0.5 * w as f32, (1.0 - n.y) * 0.5 * h as f32));
         let eye = self.camera.position;
-        let half = (SUB / 2.0) as i64;
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                let p = (x as i64 * SUB as i64 + half, y as i64 * SUB as i64 + half);
-                let e = edges.map(|(a, b)| iedge(a, b, p) * s);
-                if e[0] + biases[0] < 0 || e[1] + biases[1] < 0 || e[2] + biases[2] < 0 {
-                    continue;
-                }
-                let e = e.map(|v| v as f64);
-                let b = [(e[0] * ia) as f32, (e[1] * ia) as f32, (e[2] * ia) as f32];
+        let shadow = self.shadow_map.take();
+        let shadow_light = self.shadow_light().map(|(i, _)| i);
+        let drawn = cover(
+            sp,
+            w,
+            h,
+            |front| front || mat.double_sided,
+            |x, y, b, front| {
                 let z = b[0] * ndc[0].z + b[1] * ndc[1].z + b[2] * ndc[2].z;
                 if !(0.0..=1.0).contains(&z) {
-                    continue; // beyond the far plane
+                    return false; // beyond the far plane
                 }
-                let i = y as usize * self.raster.w + x as usize;
+                let i = y * w + x;
                 if z >= self.raster.zbuf[i] {
-                    continue;
+                    return false;
                 }
                 // Perspective-correct weights.
                 let pw = [b[0] * inv_w[0], b[1] * inv_w[1], b[2] * inv_w[2]];
@@ -417,26 +472,39 @@ impl Renderer3D {
                     let uv = v[0].uv * pw[0] + v[1].uv * pw[1] + v[2].uv * pw[2];
                     let t = tex.sample(uv);
                     if t.w < mat.alpha_cutoff {
-                        continue;
+                        return false;
                     }
                     base *= t.truncate();
                 }
-                let color = if mat.unlit { base + mat.emissive } else { self.shade(world, n, base, eye, mat) };
+                let lit = match (&shadow, shadow_light) {
+                    (Some(sm), Some(li)) if !mat.unlit => Some((li, sm.visibility(world, n))),
+                    _ => None,
+                };
+                let mut color = if mat.unlit { base + mat.emissive } else { self.shade(world, n, base, eye, mat, lit) };
+                if let Some(fog) = &self.fog {
+                    color = fog.apply(color, (world - eye).length());
+                }
                 self.raster.zbuf[i] = z;
                 self.raster.depth[i] = self.camera.linear_depth(z);
                 self.raster.color[i] = color;
                 self.raster.normal[i] = n;
                 self.stats.pixels_shaded += 1;
-            }
+                true
+            },
+        );
+        self.shadow_map = shadow;
+        if drawn {
+            self.stats.triangles_drawn += 1;
         }
     }
 
-    fn shade(&self, pos: Vec3, n: Vec3, base: Vec3, eye: Vec3, mat: &Material) -> Vec3 {
+    /// `shadow` = (light index, visibility) for the shadowed light.
+    fn shade(&self, pos: Vec3, n: Vec3, base: Vec3, eye: Vec3, mat: &Material, shadow: Option<(usize, f32)>) -> Vec3 {
         let mut diffuse = self.ambient;
         let mut spec = Vec3::ZERO;
         let view_dir = (eye - pos).normalize_or_zero();
-        for l in &self.lights {
-            let (to_light, color) = match *l {
+        for (li, l) in self.lights.iter().enumerate() {
+            let (to_light, mut color) = match *l {
                 Light::Directional { dir, color } => (-dir.normalize_or_zero(), color),
                 Light::Point { pos: lp, color, range } => {
                     let d = lp - pos;
@@ -449,6 +517,11 @@ impl Renderer3D {
             if ndl <= 0.0 {
                 continue;
             }
+            if let Some((si, vis)) = shadow
+                && si == li
+            {
+                color *= vis;
+            }
             diffuse += color * ndl;
             if mat.specular > 0.0 {
                 let half = (to_light + view_dir).normalize_or_zero();
@@ -457,6 +530,74 @@ impl Renderer3D {
         }
         base * diffuse + spec + mat.emissive
     }
+}
+
+/// Exact triangle coverage on a `w`×`h` pixel grid (pixel centers, top-left
+/// fill rule, 1/256-pixel integer edge functions), so pixels on an edge
+/// shared by two triangles are covered exactly once. `accept(front)` decides
+/// whether to draw a facing (front = clockwise on screen, y down); `f(x, y,
+/// barycentrics, front)` is called per covered pixel and returns whether it
+/// drew. Returns whether any pixel was drawn.
+fn cover(
+    sp: [Vec2; 3],
+    w: usize,
+    h: usize,
+    accept: impl Fn(bool) -> bool,
+    mut f: impl FnMut(usize, usize, [f32; 3], bool) -> bool,
+) -> bool {
+    const SUB: f32 = 256.0;
+    if sp.iter().any(|p| !p.is_finite() || p.abs().max_element() > 1e9) {
+        return false;
+    }
+    let q = sp.map(|p| ((p.x * SUB).round() as i64, (p.y * SUB).round() as i64));
+    let iedge = |a: (i64, i64), b: (i64, i64), p: (i64, i64)| -> i128 {
+        (b.0 - a.0) as i128 * (p.1 - a.1) as i128 - (b.1 - a.1) as i128 * (p.0 - a.0) as i128
+    };
+    let area = iedge(q[0], q[1], q[2]);
+    // Screen y points down, so front faces (CCW in world) have area < 0.
+    let front = area < 0;
+    if area == 0 || !accept(front) {
+        return false;
+    }
+    let min = sp[0].min(sp[1]).min(sp[2]);
+    let max = sp[0].max(sp[1]).max(sp[2]);
+    let x0 = min.x.floor().max(0.0) as i64;
+    let y0 = min.y.floor().max(0.0) as i64;
+    let x1 = (max.x.ceil().min(w as f32) as i64) - 1;
+    let y1 = (max.y.ceil().min(h as f32) as i64) - 1;
+    if x0 > x1 || y0 > y1 {
+        return false;
+    }
+    // Orient edges so "inside" is ≥ 0 regardless of winding.
+    let s: i128 = if area < 0 { -1 } else { 1 };
+    let ia = 1.0 / (area * s) as f64;
+    // Top-left rule: a pixel exactly on an edge is inside only for top or
+    // left edges (so exactly one of two neighbors owns it).
+    let bias = |a: (i64, i64), b: (i64, i64)| -> i128 {
+        let (dx, dy) = ((b.0 - a.0) as i128 * s, (b.1 - a.1) as i128 * s);
+        if (dy == 0 && dx < 0) || dy > 0 { 0 } else { -1 }
+    };
+    let edges = [(q[1], q[2]), (q[2], q[0]), (q[0], q[1])];
+    let biases = edges.map(|(a, b)| bias(a, b));
+    let half = (SUB / 2.0) as i64;
+    // Edge values change by a constant per pixel step: evaluate each row's
+    // start exactly, then step with additions (no per-pixel multiplies).
+    let step_x = edges.map(|(a, b)| -((b.1 - a.1) as i128) * SUB as i128 * s);
+    let mut drawn = false;
+    for y in y0..=y1 {
+        let p = (x0 * SUB as i64 + half, y * SUB as i64 + half);
+        let mut e = [0, 1, 2].map(|k| iedge(edges[k].0, edges[k].1, p) * s + biases[k]);
+        for x in x0..=x1 {
+            if e[0] >= 0 && e[1] >= 0 && e[2] >= 0 {
+                let b = [0, 1, 2].map(|k| ((e[k] - biases[k]) as f64 * ia) as f32);
+                drawn |= f(x as usize, y as usize, b, front);
+            }
+            for k in 0..3 {
+                e[k] += step_x[k];
+            }
+        }
+    }
+    drawn
 }
 
 #[cfg(test)]
@@ -479,6 +620,7 @@ mod tests {
         let mut r = renderer();
         r.begin(Vec3::ZERO);
         r.draw(&Mesh::cube(1.5), Mat4::from_rotation_y(0.5), &Material::default());
+        r.end();
         let c = covered(&r.raster);
         assert!(c > 200 && c < 64 * 48 / 2, "covered {c}");
         let mid = r.raster.index(32, 24);
@@ -501,6 +643,7 @@ mod tests {
                 * Mat4::from_scale(Vec3::new(1.0, 1.0, 23.0 / 37.0 * 37.0 / 23.0)),
         );
         r.draw(&m, Mat4::IDENTITY, &Material { double_sided: true, ..Material::default() });
+        r.end();
         assert_eq!(covered(&r.raster), 37 * 23);
         assert_eq!(r.stats.pixels_shaded, 37 * 23, "no pixel drawn twice");
     }
@@ -512,7 +655,9 @@ mod tests {
         let red = Material { unlit: true, ..Material::color(Vec3::X) };
         let green = Material { unlit: true, ..Material::color(Vec3::Y) };
         r.draw(&Mesh::cube(1.0), Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0)), &red);
+        r.end();
         r.draw(&Mesh::cube(2.0), Mat4::IDENTITY, &green); // farther, drawn later
+        r.end();
         assert!((r.raster.color[r.raster.index(32, 24)] - Vec3::X).length() < 1e-4);
     }
 
@@ -522,6 +667,7 @@ mod tests {
         r.camera.position = Vec3::ZERO; // inside the cube
         r.begin(Vec3::ZERO);
         r.draw(&Mesh::cube(4.0), Mat4::IDENTITY, &Material { double_sided: true, ..Material::default() });
+        r.end();
         let holes: Vec<(usize, usize)> =
             (0..64 * 48).filter(|&i| !r.raster.is_covered(i)).map(|i| (i % 64, i / 64)).collect();
         assert!(holes.is_empty(), "inside faces fill the view; holes {:?}", &holes[..holes.len().min(12)]);
@@ -530,6 +676,7 @@ mod tests {
         r.camera = Camera3D::looking_at(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, -10.0), 70.0);
         r.begin(Vec3::ZERO);
         r.draw(&Mesh::plane(1000.0, 1), Mat4::IDENTITY, &Material::default());
+        r.end();
         let bottom = r.raster.index(32, 47);
         assert!(r.raster.is_covered(bottom) && !r.raster.is_covered(r.raster.index(32, 0)));
         assert!(r.raster.depth.iter().all(|d| !d.is_nan()));
@@ -542,6 +689,7 @@ mod tests {
         r.ambient = Vec3::ZERO;
         r.begin(Vec3::ZERO);
         r.draw(&Mesh::sphere(1.5, 24, 16), Mat4::IDENTITY, &Material { specular: 0.0, ..Material::default() });
+        r.end();
         let center = r.raster.color[r.raster.index(32, 24)].x;
         let rim = (0..64).map(|x| r.raster.index(x, 24)).find(|&i| r.raster.is_covered(i)).unwrap();
         assert!(center > 0.95 && r.raster.color[rim].x < center * 0.6, "center {center} rim {}", r.raster.color[rim].x);
@@ -559,5 +707,52 @@ mod tests {
         assert!(ray.hit_sphere(Vec3::ZERO, 0.2).is_some());
         let ray = r.cell_ray(Point::new(12, 6));
         assert!(ray.hit_sphere(Vec3::ZERO, 0.5).is_none());
+    }
+
+    #[test]
+    fn shadows_darken_ground_under_a_cube() {
+        let mut r = Renderer3D::new(80, 60, 1.0);
+        r.camera = Camera3D::looking_at(Vec3::new(0.0, 8.0, 0.01), Vec3::ZERO, 60.0); // look down
+        r.lights = vec![Light::Directional { dir: Vec3::NEG_Y, color: Vec3::ONE }];
+        r.ambient = Vec3::splat(0.1);
+        let floor = Material { specular: 0.0, ..Material::default() };
+        let draw = |r: &mut Renderer3D| {
+            r.begin(Vec3::ZERO);
+            r.draw(&Mesh::plane(20.0, 1), Mat4::IDENTITY, &floor);
+            r.draw(&Mesh::cube(1.0), Mat4::from_translation(Vec3::new(2.0, 2.0, 0.0)), &floor);
+            r.end();
+        };
+        draw(&mut r);
+        assert!(r.shadow_map().is_none(), "no shadows unless asked");
+        r.shadow = Some(Shadow { radius: 6.0, resolution: 256, ..Shadow::default() });
+        draw(&mut r);
+        let sm = r.shadow_map().expect("shadow map");
+        assert!(sm.visibility(Vec3::new(2.0, 0.0, 0.0), Vec3::Y) < 0.01, "under the cube is dark");
+        assert!(sm.visibility(Vec3::new(-2.0, 0.0, 0.0), Vec3::Y) > 0.99, "open ground is lit");
+        assert!(sm.visibility(Vec3::new(2.0, 2.5, 0.0), Vec3::Y) > 0.99, "the cube top is lit");
+        // Light comes straight down, so the camera above sees the cube, not
+        // its shadow; check that open ground still shades as lit.
+        let pick = |w: Vec3| {
+            let ndc = r.camera.project(w, r.raster().aspect()).unwrap();
+            let x = ((ndc.x + 1.0) / 2.0 * 80.0) as usize;
+            let y = ((1.0 - ndc.y) / 2.0 * 60.0) as usize;
+            r.raster().color[r.raster().index(x, y)].x
+        };
+        let lit = pick(Vec3::new(-2.0, 0.0, 0.0));
+        assert!(lit > 0.9, "lit ground {lit}");
+    }
+
+    #[test]
+    fn fog_fades_far_pixels() {
+        let mut r = Renderer3D::new(40, 30, 1.0);
+        r.camera = Camera3D::looking_at(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 1.0, -1.0), 60.0);
+        r.fog = Some(Fog { color: Vec3::new(0.0, 0.0, 1.0), density: 0.3, start: 0.0 });
+        r.begin(Vec3::ZERO);
+        let m = Material { unlit: true, ..Material::color(Vec3::new(1.0, 0.0, 0.0)) };
+        r.draw(&Mesh::plane(200.0, 8), Mat4::IDENTITY, &m);
+        r.end();
+        let near = r.raster().color[r.raster().index(20, 29)];
+        let far = r.raster().color[r.raster().index(20, 16)];
+        assert!(near.x > far.x && far.z > near.z, "near {near} far {far}");
     }
 }

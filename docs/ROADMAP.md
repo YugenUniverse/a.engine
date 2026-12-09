@@ -192,6 +192,13 @@ Measured on the dev machine (Intel UHD 620, GL), 64 meshes, `cargo run --release
 - [x] Tests: the textured scene (checker floor, gradient cube, cutout panel) matches CPU and GPU (color error 0.0004, glyphs > 99.9% in every mode). Alpha cutout removes exactly the same pixels on both.
 - [x] `ascii_shader` has a tiled floor and a wooden crate (`t` toggles them).
 
+*Step 3, shadows and fog:*
+- [x] `Shadow` (center, radius, resolution, bias, normal offset, strength) gives a shadow map for the first directional light: an orthographic depth pass from the light, then a 3×3 percentage-closer filter. Alpha-cutout surfaces cast cut-out shadows. On the GPU it is a depth-only pass. GL can't `textureLoad` depth, so each tap is a nearest-filtered compare sample, which gives the same math as the CPU's `ShadowMap::visibility`.
+- [x] `Fog` (color, density, start) uses exponential distance fog.
+- [x] The CPU `Renderer3D` now queues draws and renders in `end()` (the shadow map needs the whole scene first), so its frame is begin / draw / end, like the GPU path. The raster is read with `raster()`, which asserts in debug builds that `end()` ran. The exact coverage code is shared (`cover`) by the scene and shadow passes.
+- [x] Tests: the shadowed and fogged scene matches CPU and GPU (color error 0.0003, the same glyph in 100% of cells), and checks that shadows actually darken the floor. CPU unit tests cover shadow visibility and fog.
+- [x] `ascii_shader`: shadows on by default (`s`), fog (`f`). The shadow pass costs about 0.6 ms.
+
 Scene rendering plus readback is about 4 ms at 1920×540 px. Drawing cells straight from GPU memory (a device shared with the window backend) would remove the readback wait. That is postponed: the pipeline already fits the frame budget at the target sizes.
 
 **M5: Assets and animation**
@@ -319,7 +326,7 @@ How the rasterizer works:
 The M4 GPU spike is done (see "M4 progress" above). Next in M4:
 1. ~~Speed: a separate edge pass~~ (done). Later: no readback stall.
 2. ~~Textures~~ (done).
-3. Light: many point lights, a shadow map, fog, bloom and glow.
+3. Light: ~~a shadow map, fog~~ (done). Next: glow/bloom around emissive things (lanterns), and many point lights (light culling once scenes have dozens).
 4. Art direction: per-material glyph sets through the material-id buffer, stroke glyphs for grass, temporal hysteresis, and tiny-font presets.
 5. `night_garden`.
 

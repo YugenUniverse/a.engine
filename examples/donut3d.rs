@@ -41,7 +41,8 @@ impl Game for Donut {
         let spin = Mat4::from_rotation_x(t * 1.0) * Mat4::from_rotation_z(t * 0.5);
         let color = if self.colored { Vec3::new(1.0, 0.55, 0.2) } else { Vec3::ONE };
         self.r3d.draw(&self.mesh, spin, &Material::color(color));
-        ascii::draw(&self.r3d.raster, screen, view, &self.style);
+        self.r3d.end();
+        ascii::draw(self.r3d.raster(), screen, view, &self.style);
         let label = format!(" {} · space: mode · c: color ", self.style.mode.name());
         screen.print(pt(1, 0), &label, Rgba::GRAY, Rgba::TRANSPARENT);
     }

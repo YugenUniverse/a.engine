@@ -38,6 +38,7 @@ In any game, Ctrl + wheel or Ctrl + `=` / `-` / `0` changes the font zoom in the
 - `c` color, `b` background, `d` dither, `[` `]` edge sensitivity, `e` / `E` exposure, `o` orthographic.
 - `g` switches between the GPU renderer (default) and the CPU reference.
 - `t` switches textures on and off (tiled floor, wooden crate).
+- `s` toggles shadows (on by default), `f` toggles distance fog.
 
 `ae convert` (see `ae help`): writes `.txt`, `.ans` (ANSI colors) or `.png`, or prints to the terminal.
 

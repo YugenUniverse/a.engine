@@ -67,7 +67,8 @@ fn main() {
                 for (m, model, mat) in &sc {
                     cpu.draw(m, *model, mat);
                 }
-                ascii::draw(&cpu.raster, &mut grid, view, &style);
+                cpu.end();
+                ascii::draw(cpu.raster(), &mut grid, view, &style);
             }
             let cpu_ms = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
             // GPU (meshes uploaded once, like a real game)

@@ -776,13 +776,15 @@ mod tests {
         r3d.draw(&Mesh::plane(100.0, 4), Mat4::IDENTITY, &Material { specular: 0.0, ..Material::default() });
         let style = Style { ramp: vec!['.'], ..Style::new(Mode::Edges) };
         let mut g = Grid::new(40, 20);
-        draw(&r3d.raster, &mut g, Rect::new(0, 0, 40, 20), &style);
+        r3d.end();
+        draw(r3d.raster(), &mut g, Rect::new(0, 0, 40, 20), &style);
         let t = g.to_text();
         let below_horizon: String = t.lines().skip(12).collect();
         assert!(below_horizon.chars().all(|c| c == '.'), "floor must be plain:\n{t}");
         r3d.draw(&Mesh::cube(1.0), Mat4::from_translation(V::new(0.0, 0.5, 0.0)), &Material::default());
         let mut g = Grid::new(40, 20);
-        draw(&r3d.raster, &mut g, Rect::new(0, 0, 40, 20), &style);
+        r3d.end();
+        draw(r3d.raster(), &mut g, Rect::new(0, 0, 40, 20), &style);
         let t = g.to_text();
         assert!(t.contains('|') && t.contains('-'), "cube outlined:\n{t}");
     }

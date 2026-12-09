@@ -10,6 +10,7 @@
 
 pub mod ascii;
 pub mod camera;
+pub mod lighting;
 pub mod mesh;
 pub mod picture;
 pub mod render;
@@ -18,6 +19,7 @@ pub mod texture;
 pub use ascii::{Background, ColorStyle, GlyphSet, Mode, Style};
 pub use camera::{Camera3D, Orbit, Projection, Ray};
 pub use glam;
+pub use lighting::{Fog, Shadow, ShadowMap};
 pub use mesh::{Mesh, Vertex};
 pub use render::{Light, Material, Raster, Renderer3D, Stats};
 pub use texture::{Texture, TextureId};

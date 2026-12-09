@@ -3,7 +3,9 @@
 use ae_core::{Grid, Rect};
 use ae_gpu3d::Gpu3D;
 use ae_raster::glam::{Mat4, Vec2, Vec3, Vec4};
-use ae_raster::{Camera3D, Light, Material, Mesh, Mode, Raster, Renderer3D, Style, Texture, TextureId, ascii};
+use ae_raster::{
+    Camera3D, Fog, Light, Material, Mesh, Mode, Raster, Renderer3D, Shadow, Style, Texture, TextureId, ascii,
+};
 
 struct Obj {
     mesh: Mesh,
@@ -71,12 +73,27 @@ fn scene() -> (Vec<Obj>, Camera3D, Vec<Light>) {
 const VIEW: Rect = Rect { x: 0, y: 0, w: 100, h: 40 };
 const SUB: (u32, u32) = (4, 4);
 
+/// Shadows and fog, for the `lit` variants.
+fn env() -> (Shadow, Fog) {
+    (
+        Shadow { center: Vec3::new(0.0, 0.0, 0.0), radius: 7.0, resolution: 512, ..Shadow::default() },
+        Fog { color: Vec3::new(0.05, 0.05, 0.12), density: 0.12, start: 4.0 },
+    )
+}
+
 fn cpu() -> Raster {
+    cpu_with(false)
+}
+
+fn cpu_with(lit: bool) -> Raster {
     let (objs, cam, lights) = scene();
     let mut r = Renderer3D::for_view(VIEW, SUB, 0.5);
     r.camera = cam;
     r.lights = lights;
     r.ambient = Vec3::splat(0.12);
+    if lit {
+        (r.shadow, r.fog) = (Some(env().0), Some(env().1));
+    }
     for t in textures() {
         r.add_texture(t);
     }
@@ -84,10 +101,15 @@ fn cpu() -> Raster {
     for o in &objs {
         r.draw(&o.mesh, o.model, &o.mat);
     }
-    r.raster
+    r.end();
+    r.raster().clone()
 }
 
 fn gpu() -> Option<Raster> {
+    gpu_with(false)
+}
+
+fn gpu_with(lit: bool) -> Option<Raster> {
     let mut g = match Gpu3D::new() {
         Ok(g) => g,
         Err(e) => {
@@ -99,6 +121,9 @@ fn gpu() -> Option<Raster> {
     g.camera = cam;
     g.lights = lights;
     g.ambient = Vec3::splat(0.12);
+    if lit {
+        (g.shadow, g.fog) = (Some(env().0), Some(env().1));
+    }
     g.fit(VIEW, SUB, 0.5);
     for t in textures() {
         g.add_texture(&t);
@@ -114,7 +139,22 @@ fn gpu() -> Option<Raster> {
 #[test]
 fn gpu_raster_matches_cpu_reference() {
     let Some(g) = gpu() else { return };
-    let c = cpu();
+    compare(&cpu(), &g, 0.01);
+}
+
+#[test]
+fn shadows_and_fog_match_cpu() {
+    let Some(g) = gpu_with(true) else { return };
+    let c = cpu_with(true);
+    // Shadows really fall: the lit render is darker somewhere on the floor.
+    let plain = cpu();
+    let darker = (0..c.color.len()).filter(|&i| c.is_covered(i) && c.color[i].x < plain.color[i].x - 0.15).count();
+    assert!(darker > 200, "shadowed pixels {darker}");
+    // Shadow edges may land one texel apart (rasterization), so allow a bit more.
+    compare(&c, &g, 0.02);
+}
+
+fn compare(c: &Raster, g: &Raster, max_color: f64) {
     assert_eq!((g.width(), g.height()), (c.width(), c.height()));
     let n = c.width() * c.height();
     let (mut cover_diff, mut both, mut color_err, mut depth_err, mut normal_dot) = (0, 0, 0.0f64, 0.0f64, 0.0f64);
@@ -139,15 +179,15 @@ fn gpu_raster_matches_cpu_reference() {
         depth * 100.0
     );
     assert!(cover < 0.01, "coverage differs on {:.2}% of pixels", cover * 100.0);
-    assert!(color < 0.01, "mean color error {color}");
+    assert!(color < max_color, "mean color error {color}");
     assert!(depth < 0.002, "mean depth error {depth}");
     assert!(normal > 0.999, "normals {normal}");
 
     // And the ASCII built from both agrees.
     let style = Style::new(Mode::Edges);
     let (mut gc, mut gg) = (Grid::new(VIEW.w, VIEW.h), Grid::new(VIEW.w, VIEW.h));
-    ascii::draw(&c, &mut gc, VIEW, &style);
-    ascii::draw(&g, &mut gg, VIEW, &style);
+    ascii::draw(c, &mut gc, VIEW, &style);
+    ascii::draw(g, &mut gg, VIEW, &style);
     let same = gc.cells().iter().zip(gg.cells()).filter(|(a, b)| a.glyph == b.glyph).count();
     let share = same as f64 / gc.cells().len() as f64;
     eprintln!("same glyph in {:.1}% of cells", share * 100.0);
@@ -223,7 +263,8 @@ fn alpha_cutout_matches() {
         g.begin(Vec3::ZERO);
         g.draw(id, model, &mat);
         let gr = g.render_raster().unwrap();
-        results.push((count(&c.raster), count(&gr)));
+        c.end();
+        results.push((count(c.raster()), count(&gr)));
     }
     eprintln!("covered (cpu, gpu): full {:?}, cutout {:?}", results[0], results[1]);
     let (full, cut) = (results[0].0 as f64, results[1].0 as f64);
