@@ -8,9 +8,15 @@ struct SpriteStyle {
     c: vec4<f32>,   // rgb = emissive, w = style id (normal alpha, for the ASCII pass)
     d: vec4<f32>,   // rgb = tint, w = lean sensitivity
     e: vec4<f32>,   // x = root brightness (gradient; 1 = flat), y/z = fade near/far, w = fade on
+    f: vec4<f32>,   // x = first input sprite, y = count, z = first light slot (the lighting pass)
 };
 
 @group(1) @binding(2) var<uniform> st: SpriteStyle;
+// The lighting pass (compute) reads the sprites as raw words (SpriteRaw:
+// pos 3, size, color 3, phase, glyph) and writes one light per sprite.
+@group(1) @binding(3) var<storage, read> sprite_in: array<u32>;
+@group(1) @binding(4) var<storage, read_write> sprite_lit: array<vec4<f32>>;
+const SPRITE_WORDS: u32 = 9u;
 
 struct SpriteIn {
     @location(0) pos: vec3<f32>,
@@ -18,6 +24,8 @@ struct SpriteIn {
     @location(2) color: vec3<f32>,
     @location(3) phase: f32,
     @location(4) glyph: u32,
+    // Lit color from the lighting pass (before fog).
+    @location(5) lit: vec4<f32>,
 };
 
 struct SpriteOut {
@@ -52,6 +60,77 @@ fn wind_at(p: vec3<f32>, phase: f32) -> vec3<f32> {
     return vec3<f32>(dir.x, 0.0, dir.y) * push;
 }
 
+// Distance thinning: a stable per-sprite random number against the share
+// kept at this distance.
+fn sprite_dropped(pos: vec3<f32>) -> bool {
+    if (st.e.w < 0.5) {
+        return false;
+    }
+    let keep = clamp((st.e.z - distance(pos, g.eye.xyz)) / (st.e.z - st.e.y), 0.0, 1.0);
+    return hash2(pos.xz * 17.0 + vec2<f32>(3.1, 7.7)) >= keep;
+}
+
+struct SpriteFrame {
+    right: vec3<f32>,
+    up: vec3<f32>,
+    normal: vec3<f32>,
+    top: vec3<f32>,
+};
+
+// Orientation of a sprite and its (wind-bent) top.
+fn sprite_frame(pos: vec3<f32>, size: f32, phase: f32) -> SpriteFrame {
+    var f: SpriteFrame;
+    if (st.b.x < 0.5) {
+        // Upright: turn around Y to face the camera; lit from above.
+        let to_eye = g.eye.xyz - pos;
+        var h = vec3<f32>(to_eye.x, 0.0, to_eye.z);
+        if (dot(h, h) < 1e-8) {
+            h = -vec3<f32>(g.forward.x, 0.0, g.forward.z + 1e-4);
+        }
+        f.right = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), normalize(h)));
+        f.up = vec3<f32>(0.0, 1.0, 0.0);
+        f.normal = f.up;
+    } else {
+        f.right = normalize(cross(g.forward.xyz, vec3<f32>(0.0, 1.0, 0.0)));
+        f.up = cross(f.right, g.forward.xyz);
+        f.normal = -g.forward.xyz;
+    }
+    // The wind bends the top; the blade shortens a little as it leans.
+    let bend = wind_at(pos, phase) * st.b.y * size;
+    let lean = min(length(bend) / size, 0.9);
+    f.top = pos + f.up * size * sqrt(1.0 - lean * lean) + bend;
+    return f;
+}
+
+// Lighting pass: one light evaluation per sprite (at its middle), instead
+// of one per vertex. Sprites are one color plus their gradient.
+@compute @workgroup_size(64)
+fn cs_sprite_light(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= u32(st.f.y)) {
+        return;
+    }
+    let w = (u32(st.f.x) + id.x) * SPRITE_WORDS;
+    let pos = vec3<f32>(bitcast<f32>(sprite_in[w]), bitcast<f32>(sprite_in[w + 1u]), bitcast<f32>(sprite_in[w + 2u]));
+    let size = bitcast<f32>(sprite_in[w + 3u]);
+    let color = vec3<f32>(bitcast<f32>(sprite_in[w + 4u]), bitcast<f32>(sprite_in[w + 5u]), bitcast<f32>(sprite_in[w + 6u]));
+    let phase = bitcast<f32>(sprite_in[w + 7u]);
+    let out = u32(st.f.z) + id.x;
+    let tint = color * st.d.rgb;
+    if (st.b.w > 0.5) {
+        sprite_lit[out] = vec4<f32>(tint + st.c.rgb, 1.0);
+        return;
+    }
+    if (sprite_dropped(pos)) {
+        return;
+    }
+    let f = sprite_frame(pos, size, phase);
+    var m: Mat;
+    m.color = vec4<f32>(1.0, 1.0, 1.0, 0.0);
+    m.emissive = vec4<f32>(st.c.rgb, 1.0);
+    // Glyph sprites are thin: light wraps around them.
+    sprite_lit[out] = vec4<f32>(shade(mix(pos, f.top, 0.5), f.normal, tint, m, 1.0), 1.0);
+}
+
 @vertex
 fn vs_sprite(@builtin(vertex_index) vi: u32, s: SpriteIn) -> SpriteOut {
     var corners = array<vec2<f32>, 6>(
@@ -60,40 +139,15 @@ fn vs_sprite(@builtin(vertex_index) vi: u32, s: SpriteIn) -> SpriteOut {
     );
     let c = corners[vi];
     var o: SpriteOut;
-    // Distance thinning: a stable per-sprite random number against the
-    // share kept at this distance. Dropped sprites collapse off screen.
-    if (st.e.w > 0.5) {
-        let keep = clamp((st.e.z - distance(s.pos, g.eye.xyz)) / (st.e.z - st.e.y), 0.0, 1.0);
-        if (hash2(s.pos.xz * 17.0 + vec2<f32>(3.1, 7.7)) >= keep) {
-            o.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
-            return o;
-        }
+    // Dropped sprites collapse off screen.
+    if (sprite_dropped(s.pos)) {
+        o.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return o;
     }
-    var right: vec3<f32>;
-    var up: vec3<f32>;
-    var normal: vec3<f32>;
-    if (st.b.x < 0.5) {
-        // Upright: turn around Y to face the camera; lit from above.
-        let to_eye = g.eye.xyz - s.pos;
-        var h = vec3<f32>(to_eye.x, 0.0, to_eye.z);
-        if (dot(h, h) < 1e-8) {
-            h = -vec3<f32>(g.forward.x, 0.0, g.forward.z + 1e-4);
-        }
-        right = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), normalize(h)));
-        up = vec3<f32>(0.0, 1.0, 0.0);
-        normal = up;
-    } else {
-        right = normalize(cross(g.forward.xyz, vec3<f32>(0.0, 1.0, 0.0)));
-        up = cross(right, g.forward.xyz);
-        normal = -g.forward.xyz;
-    }
-    let h = s.size;
+    let f = sprite_frame(s.pos, s.size, s.phase);
+    let top = f.top;
     let w = s.size * st.a.z;
-    // The wind bends the top; the blade shortens a little as it leans.
-    let bend = wind_at(s.pos, s.phase) * st.b.y * h;
-    let lean = min(length(bend) / h, 0.9);
-    let top = s.pos + up * h * sqrt(1.0 - lean * lean) + bend;
-    let p = s.pos + right * (c.x * w) + (top - s.pos) * c.y;
+    let p = s.pos + f.right * (c.x * w) + (top - s.pos) * c.y;
 
     // Pick the glyph by how the blade leans on screen: \ | / …
     var layer = st.a.x + f32(s.glyph % max(u32(st.a.y), 1u));
@@ -111,27 +165,15 @@ fn vs_sprite(@builtin(vertex_index) vi: u32, s: SpriteIn) -> SpriteOut {
     o.clip = g.view_proj * vec4<f32>(p, 1.0);
     o.world = p;
     o.uv = vec2<f32>(c.x + 0.5, 1.0 - c.y);
-    // Light once per vertex (a sprite is one color plus its gradient):
-    // shadows and lights are sampled at the sprite's middle.
-    let tint = s.color * st.d.rgb;
-    var lit: vec3<f32>;
-    if (st.b.w > 0.5) {
-        lit = tint + st.c.rgb;
-    } else {
-        var m: Mat;
-        m.color = vec4<f32>(1.0, 1.0, 1.0, 0.0);
-        m.emissive = vec4<f32>(st.c.rgb, 1.0);
-        // Glyph sprites are thin: light wraps around them.
-        lit = shade(mix(s.pos, top, 0.5), normal, tint, m, 1.0);
-    }
+    var lit = s.lit.rgb;
     if (g.fog2.y > 0.5) {
         let d = length(p - g.eye.xyz);
-        let f = 1.0 - exp(-max(d - g.fog2.x, 0.0) * max(g.fog.w, 0.0));
-        lit = mix(lit, g.fog.rgb, f);
+        let fog = 1.0 - exp(-max(d - g.fog2.x, 0.0) * max(g.fog.w, 0.0));
+        lit = mix(lit, g.fog.rgb, fog);
     }
     o.color = lit;
     o.layer = i32(layer);
-    o.normal = normal;
+    o.normal = f.normal;
     return o;
 }
 

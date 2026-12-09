@@ -196,11 +196,14 @@ pub(crate) struct SpriteStyleRaw {
     c: [f32; 4],
     d: [f32; 4],
     e: [f32; 4],
+    f: [f32; 4],
 }
 
 impl SpriteStyleRaw {
-    /// `range`: the set's (first layer, count, glyph aspect).
-    pub fn new(s: &SpriteStyle, range: (u32, u32, f32)) -> Self {
+    /// `range`: the set's (first layer, count, glyph aspect); `first` and
+    /// `count`: the draw's sprites in their buffer; `lit`: its first slot
+    /// in the frame's sprite light buffer.
+    pub fn new(s: &SpriteStyle, range: (u32, u32, f32), first: u32, count: u32, lit: u32) -> Self {
         let facing = match s.facing {
             Facing::Upright => 0.0,
             Facing::Camera => 1.0,
@@ -214,18 +217,24 @@ impl SpriteStyleRaw {
                 Some((near, far)) => [s.gradient, near, far.max(near + 1e-3), 1.0],
                 None => [s.gradient, 0.0, 0.0, 0.0],
             },
+            f: [first as f32, count as f32, lit as f32, 0.0],
         }
     }
 }
 
 pub(crate) const SPRITE_STRIDE: u64 = std::mem::size_of::<SpriteRaw>() as u64;
+/// One lit color (vec4) per sprite drawn this frame.
+pub(crate) const SPRITE_LIT_STRIDE: u64 = 16;
 
 /// Where a sprite draw reads its instances.
 #[derive(Clone, Copy)]
 pub(crate) enum SpriteSource {
     Batch(SpriteBatch),
     /// A range of this frame's immediate sprites.
-    Frame { first: u32, count: u32 },
+    Frame {
+        first: u32,
+        count: u32,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -233,6 +242,9 @@ pub(crate) struct SpriteDraw {
     pub source: SpriteSource,
     /// Index into this frame's styles.
     pub style: u32,
+    /// Sprites drawn and their first slot in the frame's light buffer.
+    pub count: u32,
+    pub lit: u32,
 }
 
 #[cfg(test)]

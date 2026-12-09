@@ -4,7 +4,7 @@
 struct Globals {
     view_proj: mat4x4<f32>,
     eye: vec4<f32>,
-    ambient: vec4<f32>,   // rgb, w = light count
+    ambient: vec4<f32>,   // rgb, w = directional light count (they come first)
     params: vec4<f32>,    // x = near, y = far, z = view width / height
     forward: vec4<f32>,   // camera forward (for view depth)
     light_vp: mat4x4<f32>,
@@ -15,6 +15,8 @@ struct Globals {
     glyph: vec4<f32>,     // x = surface glyphs on (pixel output)
     wind: vec4<f32>,      // xy = direction (world xz), z = strength, w = gust scale
     wind2: vec4<f32>,     // x = gust speed, y = time, z = flutter
+    cluster: vec4<f32>,   // tiles x, tiles y, depth slices, slices per ln(depth / near)
+    cluster2: vec4<f32>,  // x = near, y = guard band (NDC halves)
 };
 
 struct LightG {
@@ -37,6 +39,8 @@ struct Mat {
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var<storage, read> lights: array<LightG>;
 @group(0) @binding(2) var<storage, read> mats: array<Mat>;
+// Per cluster: (offset, count) into this same array, then light indices.
+@group(0) @binding(3) var<storage, read> clusters: array<u32>;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
 @group(2) @binding(0) var shadow_tex: texture_depth_2d;
@@ -141,9 +145,26 @@ struct FsOut {
     @location(1) normal: vec4<f32>,
 };
 
+// The cluster a world point falls in (same as ClusterGrid::cluster_of).
+fn cluster_index(world: vec3<f32>) -> u32 {
+    let c = g.view_proj * vec4<f32>(world, 1.0);
+    var w = c.w;
+    if (abs(w) < 1e-6) {
+        w = 1e-6;
+    }
+    let ndc = c.xy / w;
+    let u = (ndc * 0.5 + 0.5 + g.cluster2.y) / (1.0 + 2.0 * g.cluster2.y);
+    let tx = u32(clamp(floor(u.x * g.cluster.x), 0.0, g.cluster.x - 1.0));
+    let ty = u32(clamp(floor(u.y * g.cluster.y), 0.0, g.cluster.y - 1.0));
+    let depth = max(dot(world - g.eye.xyz, g.forward.xyz), g.cluster2.x);
+    let tz = u32(clamp(floor(log(depth / g.cluster2.x) * g.cluster.w), 0.0, g.cluster.z - 1.0));
+    return (tz * u32(g.cluster.y) + ty) * u32(g.cluster.x) + tx;
+}
+
 // Lit color of a surface point: same as the CPU renderer when `wrap` is 0.
 // `wrap` > 0 lets light reach around the surface (thin, translucent things
 // like grass: 1 = half of a light from the side still counts).
+// Directional lights all apply; point lights come from the point's cluster.
 fn shade(world: vec3<f32>, n: vec3<f32>, base: vec3<f32>, m: Mat, wrap: f32) -> vec3<f32> {
     if (m.extra.x > 0.5) {
         return base + m.emissive.rgb;
@@ -154,35 +175,49 @@ fn shade(world: vec3<f32>, n: vec3<f32>, base: vec3<f32>, m: Mat, wrap: f32) -> 
     }
     var diffuse = g.ambient.rgb;
     var spec = vec3<f32>(0.0);
+    let shiny = m.color.w > 0.0;
     let view_dir = normalize(g.eye.xyz - world);
-    let count = u32(g.ambient.w);
-    for (var k = 0u; k < count; k = k + 1u) {
+    let directional = u32(g.ambient.w);
+    for (var k = 0u; k < directional; k = k + 1u) {
         let l = lights[k];
-        var to_light: vec3<f32>;
         var lc = l.b.rgb;
-        if (l.a.w < 0.5) {
-            to_light = -normalize(l.a.xyz);
-            if (k == u32(g.shadow2.x)) {
-                lc = lc * vis;
-            }
-        } else {
-            let d = l.a.xyz - world;
-            let dist = length(d);
-            let f = max(1.0 - dist / max(l.b.w, 1e-4), 0.0);
-            to_light = d / max(dist, 1e-6);
-            lc = lc * f * f;
+        if (k == u32(g.shadow2.x)) {
+            lc = lc * vis;
         }
+        let to_light = -normalize(l.a.xyz);
+        let ndl = (dot(n, to_light) + wrap) / (1.0 + wrap);
+        if (ndl > 0.0) {
+            diffuse = diffuse + lc * ndl;
+            if (shiny) {
+                spec = spec + lc * pow(max(dot(n, normalize(to_light + view_dir)), 0.0), m.emissive.w);
+            }
+        }
+    }
+    let ci = cluster_index(world);
+    let first = clusters[2u * ci];
+    let end = first + clusters[2u * ci + 1u];
+    for (var k = first; k < end; k = k + 1u) {
+        let l = lights[clusters[k]];
+        let d = l.a.xyz - world;
+        let d2 = dot(d, d);
+        let r = l.b.w;
+        if (d2 >= r * r) {
+            continue;
+        }
+        let inv = inverseSqrt(max(d2, 1e-12));
+        let to_light = d * inv;
         let ndl = (dot(n, to_light) + wrap) / (1.0 + wrap);
         if (ndl <= 0.0) {
             continue;
         }
+        let f = 1.0 - d2 * inv / r;
+        let lc = l.b.rgb * (f * f);
         diffuse = diffuse + lc * ndl;
-        if (m.color.w > 0.0) {
-            let h = normalize(to_light + view_dir);
-            spec = spec + lc * m.color.w * pow(max(dot(n, h), 0.0), m.emissive.w);
+        if (shiny) {
+            spec = spec + lc * pow(max(dot(n, normalize(to_light + view_dir)), 0.0), m.emissive.w);
         }
     }
-    return base * diffuse + spec + m.emissive.rgb;
+    return base * diffuse + spec * m.color.w + m.emissive.rgb;
 }
 
 fn hash2(p: vec2<f32>) -> f32 {
@@ -235,12 +270,22 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     if (t.a < m.uv.z) {
         discard;
     }
-    var color: vec3<f32>;
-    if (g.glyph.x > 0.5 && m.glyph2.z > 0.5) {
+    // Up to two points get lit: the pixel itself, and for surface glyphs
+    // the glyph cell's center. `shade` has one call site (in a loop) so the
+    // light loops are compiled once: a smaller shader runs more pixels at a
+    // time, which matters more than anything else with many lights.
+    let glyphs = g.glyph.x > 0.5 && m.glyph2.z > 0.5;
+    let pixel_base = i.color * t.rgb;
+    var cell = vec2<f32>(0.0);
+    var wc = i.world;
+    var nc = n;
+    var base_c = pixel_base;
+    var paper_on = false;
+    if (glyphs) {
         // Light the glyph cell at its center: step from this pixel to the
         // center in screen space (inverting the glyph-space derivatives),
         // then move the world position and UV by the same step.
-        let cell = floor(gp);
+        cell = floor(gp);
         let d = cell + 0.5 - gp;
         let det = gx.x * gy.y - gy.x * gx.y;
         var s = vec2<f32>(0.0);
@@ -254,27 +299,36 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
         // Everything the light depends on moves to the center, the normal
         // too: on curved surfaces every pixel of a cell then sees the same
         // light and picks the same glyph (no glyph split down the middle).
-        let wc = i.world + wx * s.x + wy * s.y;
+        wc = i.world + wx * s.x + wy * s.y;
         let uc = i.uv + ux * s.x + uy * s.y;
-        let nc = normalize(n + nx * s.x + ny * s.y);
-        let base = i.color * textureSampleGrad(tex, samp, uc, ux, uy).rgb;
-        let lit = shade(wc, nc, base, m, 0.0);
+        nc = normalize(n + nx * s.x + ny * s.y);
+        base_c = i.color * textureSampleGrad(tex, samp, uc, ux, uy).rgb;
+        // The paper between glyphs is lit per pixel, so it shades smoothly
+        // with no steps at cell borders.
+        paper_on = any(m.paper.rgb > vec3<f32>(0.0));
+    }
+    var lit = vec3<f32>(0.0);
+    var paper = vec3<f32>(0.0);
+    let points = select(1u, 2u, paper_on);
+    for (var q = 0u; q < points; q = q + 1u) {
+        let second = q == 1u;
+        let c = shade(select(wc, i.world, second), select(nc, n, second), select(base_c, pixel_base, second), m, 0.0);
+        if (second) {
+            paper = c;
+        } else {
+            lit = c;
+        }
+    }
+    var color = lit;
+    if (glyphs) {
         // Brightness picks the glyph (sparse to dense), jitter varies it.
+        // Glyphs take the cell's light (one color per glyph).
         let count = max(m.glyph2.y, 1.0);
         let b = clamp(dot(lit, vec3<f32>(0.299, 0.587, 0.114)) * m.glyph.w, 0.0, 1.0);
         let pick = b * (count - 1.0) + (hash2(cell) - 0.5) * m.glyph.z;
         let idx = i32(m.glyph2.x + clamp(round(pick), 0.0, count - 1.0));
         let cov = textureSampleGrad(glyph_tex, glyph_samp, fract(gp), idx, gx, gy).r;
-        // Glyphs take the cell's light (one color per glyph); the paper
-        // between them is lit per pixel, so it shades smoothly with no
-        // steps at cell borders.
-        var paper = vec3<f32>(0.0);
-        if (any(m.paper.rgb > vec3<f32>(0.0))) {
-            paper = shade(i.world, n, i.color * t.rgb, m, 0.0) * m.paper.rgb;
-        }
-        color = mix(paper, lit * m.ink.rgb, cov);
-    } else {
-        color = shade(i.world, n, i.color * t.rgb, m, 0.0);
+        color = mix(paper * m.paper.rgb, lit * m.ink.rgb, cov);
     }
     if (g.fog2.y > 0.5) {
         let d = length(i.world - g.eye.xyz);

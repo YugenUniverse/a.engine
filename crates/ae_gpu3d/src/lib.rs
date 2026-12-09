@@ -21,6 +21,7 @@ pub use ae_render::{GpuContext, Layer};
 use bytemuck::{Pod, Zeroable};
 
 mod ascii_pass;
+mod clusters;
 mod gbuffer;
 mod glyphs;
 mod layer_pass;
@@ -33,10 +34,12 @@ pub use glyphs::MAX_SURFACE_GLYPHS;
 pub use layer_pass::Bloom;
 use layer_pass::LayerPass;
 pub use sprites::{Facing, GlyphSprite, SpriteBatch, SpriteStyle, Wind};
-use sprites::{SPRITE_STRIDE, SpriteDraw, SpriteRaw, SpriteSource, SpriteStyleRaw};
+use sprites::{SPRITE_LIT_STRIDE, SPRITE_STRIDE, SpriteDraw, SpriteRaw, SpriteSource, SpriteStyleRaw};
 
-/// Most lights per frame.
-pub const MAX_LIGHTS: usize = 256;
+/// Most lights per frame (directional and point together). Point lights
+/// are culled per screen cluster, so hundreds of small ones stay cheap:
+/// what costs is how many reach the same pixel.
+pub const MAX_LIGHTS: usize = 4096;
 
 /// A mesh living on the GPU (see [`Gpu3D::upload`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -50,6 +53,10 @@ pub struct Stats {
     pub triangles: usize,
     /// Glyph sprites drawn.
     pub sprites: usize,
+    /// Point lights in view (reaching at least one cluster).
+    pub point_lights: usize,
+    /// Light entries over all clusters (how much culling left to shade).
+    pub light_refs: usize,
 }
 
 #[repr(C)]
@@ -86,6 +93,8 @@ struct Globals {
     glyph: [f32; 4],
     wind: [f32; 4],
     wind2: [f32; 4],
+    cluster: [f32; 4],
+    cluster2: [f32; 4],
 }
 
 #[repr(C)]
@@ -186,6 +195,12 @@ pub struct Gpu3D {
     pub fog: Option<Fog>,
     /// Glow in the pixel output ([`Gpu3D::render_layer`]).
     pub bloom: Option<Bloom>,
+    /// Share of the window's pixels the 3D renders at, for
+    /// [`Gpu3D::render_layer`] (1 = full; 0.75 and 0.5 cost about 55% and
+    /// 30% as much, smoothly upscaled). Applied by [`Gpu3D::fit_pixels`].
+    /// The biggest single lever on a weak GPU; drive it from frame time
+    /// for dynamic resolution.
+    pub render_scale: f32,
     /// The wind bending glyph sprites.
     pub wind: Wind,
     /// Seconds, for the wind (set it from the game clock each frame).
@@ -202,6 +217,9 @@ pub struct Gpu3D {
     bind_layout: wgpu::BindGroupLayout,
     globals: wgpu::Buffer,
     lights_buf: wgpu::Buffer,
+    /// Per-cluster point light lists (see `clusters.rs`), in u32s.
+    clusters_buf: wgpu::Buffer,
+    clusters_cap: usize,
     materials_buf: wgpu::Buffer,
     materials_cap: usize,
     instances_buf: wgpu::Buffer,
@@ -243,6 +261,18 @@ pub struct Gpu3D {
     sprite_frame_buf: wgpu::Buffer,
     sprite_frame_cap: usize,
     sprite_draws: Vec<SpriteDraw>,
+    /// Window layer size (the G-buffer is `size`, smaller with `render_scale`).
+    out_size: (u32, u32),
+    /// Sprite lighting pass: one light per sprite per frame (compute).
+    pipe_sprite_light: wgpu::ComputePipeline,
+    sprite_light_layout: wgpu::BindGroupLayout,
+    /// Group 0 for the lighting pass (globals, lights, clusters).
+    light_globals_layout: wgpu::BindGroupLayout,
+    light_globals_bind: wgpu::BindGroup,
+    sprite_lit_buf: wgpu::Buffer,
+    sprite_lit_cap: usize,
+    /// Sprites queued this frame (light slots used).
+    sprite_lit_total: u32,
 }
 
 impl Gpu3D {
@@ -308,6 +338,7 @@ impl Gpu3D {
                 },
                 storage(1),
                 storage(2),
+                storage(3),
             ],
         });
         let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -345,7 +376,7 @@ impl Gpu3D {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT.union(wgpu::ShaderStages::COMPUTE),
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -355,7 +386,7 @@ impl Gpu3D {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT.union(wgpu::ShaderStages::COMPUTE),
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
@@ -364,7 +395,12 @@ impl Gpu3D {
         let glyph_atlas = GlyphAtlas::new(&device);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ae scene"),
-            bind_group_layouts: &[Some(&bind_layout), Some(&tex_layout), Some(&shadow_layout), Some(&glyph_atlas.layout)],
+            bind_group_layouts: &[
+                Some(&bind_layout),
+                Some(&tex_layout),
+                Some(&shadow_layout),
+                Some(&glyph_atlas.layout),
+            ],
             immediate_size: 0,
         });
         let shadow_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -423,13 +459,15 @@ impl Gpu3D {
         };
         let pipe_cull = make(Some(wgpu::Face::Back));
         let pipe_double = make(None);
-        let (pipe_sprite, sprite_layout) =
-            sprite_pipeline(&device, &bind_layout, &shadow_layout, &glyph_atlas.layout);
+        let (pipe_sprite, sprite_layout) = sprite_pipeline(&device, &bind_layout, &shadow_layout, &glyph_atlas.layout);
         let sprite_style_align = (device.limits().min_uniform_buffer_offset_alignment as u64)
             .max(std::mem::size_of::<SpriteStyleRaw>() as u64);
         let sprite_style_buf = sprite_style_buffer(&device, 1, sprite_style_align);
         let sprite_bind = sprite_bind(&device, &sprite_layout, &sprite_style_buf);
         let sprite_frame_buf = sprite_instance_buffer(&device, 1);
+        let (pipe_sprite_light, light_globals_layout, sprite_light_layout) =
+            sprite_light_pipeline(&device, &shadow_layout);
+        let sprite_lit_buf = sprite_lit_buffer(&device, 1);
         // Depth only, from the light; both faces cast shadows.
         let pipe_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("ae shadow"),
@@ -489,7 +527,11 @@ impl Gpu3D {
             (instances_cap * std::mem::size_of::<InstanceRaw>()) as u64,
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         );
-        let bind = Self::make_bind(&device, &bind_layout, &globals, &lights_buf, &materials_buf);
+        let clusters_cap = 2 * clusters::CLUSTERS + 4096;
+        let clusters_buf = buf("ae light clusters", (clusters_cap * 4) as u64, storage_usage);
+        let bind = Self::make_bind(&device, &bind_layout, &globals, &lights_buf, &materials_buf, &clusters_buf);
+        let light_globals_bind =
+            light_globals_bind(&device, &light_globals_layout, &globals, &lights_buf, &clusters_buf);
         let ascii = AsciiPass::new(&device);
         let layer_pass = LayerPass::new(&device);
         let white = make_texture(&device, &queue, &tex_layout, &sampler, &Texture::solid(ae_raster::glam::Vec4::ONE));
@@ -514,6 +556,8 @@ impl Gpu3D {
             bind_layout,
             globals,
             lights_buf,
+            clusters_buf,
+            clusters_cap,
             materials_buf,
             materials_cap,
             instances_buf,
@@ -551,6 +595,15 @@ impl Gpu3D {
             sprite_frame_buf,
             sprite_frame_cap: 1,
             sprite_draws: Vec::new(),
+            render_scale: 1.0,
+            out_size: (1, 1),
+            pipe_sprite_light,
+            sprite_light_layout,
+            light_globals_layout,
+            light_globals_bind,
+            sprite_lit_buf,
+            sprite_lit_cap: 1,
+            sprite_lit_total: 0,
         }
     }
 
@@ -560,6 +613,7 @@ impl Gpu3D {
         globals: &wgpu::Buffer,
         lights: &wgpu::Buffer,
         materials: &wgpu::Buffer,
+        clusters: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ae scene"),
@@ -568,6 +622,7 @@ impl Gpu3D {
                 wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: lights.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: materials.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: clusters.as_entire_binding() },
             ],
         })
     }
@@ -632,6 +687,7 @@ impl Gpu3D {
         self.view = view;
         self.sub = sub;
         self.pixel_aspect = cell_aspect * sub.1 as f32 / sub.0 as f32;
+        self.out_size = size;
         if size != self.size || self.targets.is_none() {
             self.size = size;
             self.targets = Some(Targets::new(&self.device, size));
@@ -644,12 +700,14 @@ impl Gpu3D {
     /// [`Gpu3D::world_to_cell`]). For [`Gpu3D::render_layer`]: pass
     /// `Ctx::layer_px` and the whole screen rectangle.
     pub fn fit_pixels(&mut self, view: Rect, size: (u32, u32)) {
-        let size = (size.0.max(1), size.1.max(1));
-        self.view = view;
-        self.sub = (
-            (size.0 / view.w.max(1) as u32).max(1),
-            (size.1 / view.h.max(1) as u32).max(1),
+        self.out_size = (size.0.max(1), size.1.max(1));
+        let scale = if self.render_scale.is_finite() { self.render_scale.clamp(0.25, 1.0) } else { 1.0 };
+        let size = (
+            ((self.out_size.0 as f32 * scale).round() as u32).max(1),
+            ((self.out_size.1 as f32 * scale).round() as u32).max(1),
         );
+        self.view = view;
+        self.sub = ((size.0 / view.w.max(1) as u32).max(1), (size.1 / view.h.max(1) as u32).max(1));
         self.pixel_aspect = 1.0;
         if size != self.size || self.targets.is_none() {
             self.size = size;
@@ -680,6 +738,7 @@ impl Gpu3D {
         self.sprite_styles.clear();
         self.sprite_frame.clear();
         self.sprite_draws.clear();
+        self.sprite_lit_total = 0;
         self.stats = Stats::default();
     }
 
@@ -692,7 +751,8 @@ impl Gpu3D {
         let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ae sprite batch"),
             contents: bytemuck::cast_slice(if raw.is_empty() { &dummy } else { &raw }),
-            usage: wgpu::BufferUsages::VERTEX,
+            // Storage too: the lighting pass reads it.
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
         });
         self.sprite_batches.push((buf, raw.len() as u32));
         SpriteBatch(self.sprite_batches.len() as u32 - 1)
@@ -701,29 +761,33 @@ impl Gpu3D {
     /// Queue a static sprite batch with a style.
     pub fn draw_sprite_batch(&mut self, batch: SpriteBatch, style: &SpriteStyle) {
         let Some(&(_, count)) = self.sprite_batches.get(batch.0 as usize) else { return };
-        if count > 0 && self.push_sprite_style(style) {
+        if count > 0 && self.push_sprite_style(style, 0, count) {
             self.stats.sprites += count as usize;
-            let style = self.sprite_styles.len() as u32 - 1;
-            self.sprite_draws.push(SpriteDraw { source: SpriteSource::Batch(batch), style });
+            self.push_sprite_draw(SpriteSource::Batch(batch), count);
         }
     }
 
     /// Queue sprites for this frame only (particles, fireflies).
     pub fn draw_sprites(&mut self, sprites: &[GlyphSprite], style: &SpriteStyle) {
-        if sprites.is_empty() || !self.push_sprite_style(style) {
+        let (first, count) = (self.sprite_frame.len() as u32, sprites.len() as u32);
+        if sprites.is_empty() || !self.push_sprite_style(style, first, count) {
             return;
         }
-        let first = self.sprite_frame.len() as u32;
         self.sprite_frame.extend(sprites.iter().map(SpriteRaw::from));
         self.stats.sprites += sprites.len();
-        let style = self.sprite_styles.len() as u32 - 1;
-        self.sprite_draws.push(SpriteDraw { source: SpriteSource::Frame { first, count: sprites.len() as u32 }, style });
+        self.push_sprite_draw(SpriteSource::Frame { first, count }, count);
     }
 
-    fn push_sprite_style(&mut self, style: &SpriteStyle) -> bool {
+    fn push_sprite_style(&mut self, style: &SpriteStyle, first: u32, count: u32) -> bool {
         let Some(range) = self.glyph_atlas.range(style.set) else { return false };
-        self.sprite_styles.push(SpriteStyleRaw::new(style, range));
+        self.sprite_styles.push(SpriteStyleRaw::new(style, range, first, count, self.sprite_lit_total));
         true
+    }
+
+    fn push_sprite_draw(&mut self, source: SpriteSource, count: u32) {
+        let style = self.sprite_styles.len() as u32 - 1;
+        self.sprite_draws.push(SpriteDraw { source, style, count, lit: self.sprite_lit_total });
+        self.sprite_lit_total += count;
     }
 
     /// Queue a mesh with a model transform.
@@ -771,23 +835,37 @@ impl Gpu3D {
     fn upload_frame(&mut self) {
         self.upload_sprites_frame();
         let (near, far) = self.camera.depth_range();
-        let lights: Vec<LightRaw> = self
-            .lights
-            .iter()
-            .take(MAX_LIGHTS)
-            .map(|l| match *l {
-                Light::Directional { dir, color } => {
-                    LightRaw { a: [dir.x, dir.y, dir.z, 0.0], b: [color.x, color.y, color.z, 0.0] }
-                }
-                Light::Point { pos, color, range } => {
-                    LightRaw { a: [pos.x, pos.y, pos.z, 1.0], b: [color.x, color.y, color.z, range] }
-                }
-            })
-            .collect();
+        // Directional lights first (every pixel loops over them), then the
+        // point lights, which the clusters pick from.
+        let mut lights: Vec<LightRaw> = Vec::new();
+        let mut points: Vec<(Vec3, f32)> = Vec::new();
+        for l in self.lights.iter().take(MAX_LIGHTS) {
+            if let Light::Directional { dir, color } = *l {
+                lights.push(LightRaw { a: [dir.x, dir.y, dir.z, 0.0], b: [color.x, color.y, color.z, 0.0] });
+            }
+        }
+        let directional = lights.len();
+        for l in self.lights.iter().take(MAX_LIGHTS) {
+            if let Light::Point { pos, color, range } = *l {
+                lights.push(LightRaw { a: [pos.x, pos.y, pos.z, 1.0], b: [color.x, color.y, color.z, range] });
+                points.push((pos, range));
+            }
+        }
+        let grid = clusters::ClusterGrid::new(&self.camera, self.aspect());
+        let lists = grid.build(&points, directional as u32);
+        self.stats.light_refs = lists.len() - 2 * clusters::CLUSTERS;
+        self.stats.point_lights = {
+            let mut seen = vec![false; points.len()];
+            for &l in &lists[2 * clusters::CLUSTERS..] {
+                seen[l as usize - directional] = true;
+            }
+            seen.iter().filter(|&&s| s).count()
+        };
+        let (cluster, cluster2) = grid.params();
         let eye = self.camera.position;
         // The shadowed light: the first directional one (same as the CPU).
-        let sun = self.lights.iter().take(MAX_LIGHTS).enumerate().find_map(|(i, l)| match *l {
-            Light::Directional { dir, .. } => Some((i, dir)),
+        let sun = self.lights.iter().find_map(|l| match *l {
+            Light::Directional { dir, .. } => Some((0usize, dir)),
             _ => None,
         });
         let (light_vp, shadow, shadow2) = match (self.shadow, sun) {
@@ -808,7 +886,7 @@ impl Gpu3D {
         let globals = Globals {
             view_proj: self.camera.view_proj(self.aspect()).to_cols_array_2d(),
             eye: [eye.x, eye.y, eye.z, 1.0],
-            ambient: [self.ambient.x, self.ambient.y, self.ambient.z, lights.len() as f32],
+            ambient: [self.ambient.x, self.ambient.y, self.ambient.z, directional as f32],
             params: [near, far, self.aspect(), 0.0],
             forward: self.camera.forward().extend(0.0).to_array(),
             light_vp: light_vp.to_cols_array_2d(),
@@ -822,12 +900,25 @@ impl Gpu3D {
                 [d.x, d.y, self.wind.strength, self.wind.gust_scale]
             },
             wind2: [self.wind.speed, self.time, self.wind.flutter, 0.0],
+            cluster,
+            cluster2: [cluster2[0], cluster2[1], 0.0, 0.0],
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         if !lights.is_empty() {
             self.queue.write_buffer(&self.lights_buf, 0, bytemuck::cast_slice(&lights));
         }
         let mut rebind = false;
+        if lists.len() > self.clusters_cap {
+            self.clusters_cap = lists.len().next_power_of_two();
+            self.clusters_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ae light clusters"),
+                size: (self.clusters_cap * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            rebind = true;
+        }
+        self.queue.write_buffer(&self.clusters_buf, 0, bytemuck::cast_slice(&lists));
         if self.materials.len() > self.materials_cap {
             self.materials_cap = self.materials.len().next_power_of_two();
             self.materials_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -854,8 +945,21 @@ impl Gpu3D {
             self.queue.write_buffer(&self.instances_buf, 0, bytemuck::cast_slice(&self.instances));
         }
         if rebind {
-            self.bind =
-                Self::make_bind(&self.device, &self.bind_layout, &self.globals, &self.lights_buf, &self.materials_buf);
+            self.bind = Self::make_bind(
+                &self.device,
+                &self.bind_layout,
+                &self.globals,
+                &self.lights_buf,
+                &self.materials_buf,
+                &self.clusters_buf,
+            );
+            self.light_globals_bind = light_globals_bind(
+                &self.device,
+                &self.light_globals_layout,
+                &self.globals,
+                &self.lights_buf,
+                &self.clusters_buf,
+            );
         }
     }
 
@@ -877,6 +981,10 @@ impl Gpu3D {
         if self.sprite_frame.len() > self.sprite_frame_cap {
             self.sprite_frame_cap = self.sprite_frame.len().next_power_of_two();
             self.sprite_frame_buf = sprite_instance_buffer(&self.device, self.sprite_frame_cap);
+        }
+        if self.sprite_lit_total as usize > self.sprite_lit_cap {
+            self.sprite_lit_cap = (self.sprite_lit_total as usize).next_power_of_two();
+            self.sprite_lit_buf = sprite_lit_buffer(&self.device, self.sprite_lit_cap);
         }
         if !self.sprite_frame.is_empty() {
             self.queue.write_buffer(&self.sprite_frame_buf, 0, bytemuck::cast_slice(&self.sprite_frame));
@@ -903,6 +1011,8 @@ impl Gpu3D {
             };
             let from = start as u64 * SPRITE_STRIDE;
             pass.set_vertex_buffer(0, buf.slice(from..from + count as u64 * SPRITE_STRIDE));
+            let lit = d.lit as u64 * SPRITE_LIT_STRIDE;
+            pass.set_vertex_buffer(1, self.sprite_lit_buf.slice(lit..lit + count as u64 * SPRITE_LIT_STRIDE));
             pass.draw(0..6, 0..count);
         }
     }
@@ -912,7 +1022,53 @@ impl Gpu3D {
         if self.shadow.is_some() && self.shadow_target.0 > 1 {
             self.encode_shadow(encoder);
         }
+        self.encode_sprite_light(encoder);
         self.encode_main(encoder);
+    }
+
+    /// Light every sprite of the frame once (they need the shadow map).
+    fn encode_sprite_light(&self, encoder: &mut wgpu::CommandEncoder) {
+        if self.sprite_draws.is_empty() {
+            return;
+        }
+        let binds: Vec<wgpu::BindGroup> = self
+            .sprite_draws
+            .iter()
+            .map(|d| {
+                let input = match d.source {
+                    SpriteSource::Batch(b) => &self.sprite_batches[b.0 as usize].0,
+                    SpriteSource::Frame { .. } => &self.sprite_frame_buf,
+                };
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ae sprite light"),
+                    layout: &self.sprite_light_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.sprite_style_buf,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(std::mem::size_of::<SpriteStyleRaw>() as u64),
+                            }),
+                        },
+                        wgpu::BindGroupEntry { binding: 3, resource: input.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 4, resource: self.sprite_lit_buf.as_entire_binding() },
+                    ],
+                })
+            })
+            .collect();
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("ae sprite light"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipe_sprite_light);
+        pass.set_bind_group(0, &self.light_globals_bind, &[]);
+        pass.set_bind_group(2, &self.shadow_target.2, &[]);
+        for (d, bind) in self.sprite_draws.iter().zip(&binds) {
+            let offset = (d.style as u64 * self.sprite_style_align) as u32;
+            pass.set_bind_group(1, bind, &[offset]);
+            pass.dispatch_workgroups(d.count.div_ceil(64), 1, 1);
+        }
     }
 
     fn encode_shadow(&self, encoder: &mut wgpu::CommandEncoder) {
@@ -991,8 +1147,10 @@ impl Gpu3D {
         pass.set_bind_group(0, &self.bind, &[]);
         pass.set_bind_group(2, &self.shadow_target.2, &[]);
         pass.set_bind_group(3, &self.glyph_atlas.bind, &[]);
-        self.draw_all(&mut pass, true);
+        // Sprites first: grass is cheap to shade (lit per vertex) and hides
+        // much of the ground, which the depth test then skips shading.
         self.draw_sprites_pass(&mut pass);
+        self.draw_all(&mut pass, true);
     }
 
     /// Render the queued scene and read the G-buffer back as a [`Raster`]
@@ -1018,8 +1176,8 @@ impl Gpu3D {
         self.encode_scene(&mut encoder);
         // A new texture only when the size changes (the window keeps its
         // bind group); the pass itself follows G-buffer rebuilds.
-        if self.layer.as_ref().is_none_or(|l| l.1.size != self.size) {
-            self.layer = Some(Layer::create(&self.device, self.size));
+        if self.layer.as_ref().is_none_or(|l| l.1.size != self.out_size) {
+            self.layer = Some(Layer::create(&self.device, self.out_size));
         }
         let (_, layer) = self.layer.as_ref().unwrap();
         let t = self.targets.as_ref().expect("fit before rendering");
@@ -1030,6 +1188,7 @@ impl Gpu3D {
             &t.color_view,
             (self.targets_gen, self.size),
             &layer.view,
+            self.out_size,
             self.bloom,
         );
         self.queue.submit([encoder.finish()]);
@@ -1270,11 +1429,18 @@ fn sprite_pipeline(
             module: &module,
             entry_point: Some("vs_sprite"),
             compilation_options: Default::default(),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: SPRITE_STRIDE,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &attrs,
-            })],
+            buffers: &[
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: SPRITE_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &attrs,
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: SPRITE_LIT_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![5 => Float32x4],
+                }),
+            ],
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
@@ -1325,7 +1491,90 @@ fn sprite_instance_buffer(device: &wgpu::Device, count: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("ae sprites"),
         size: count.max(1) as u64 * SPRITE_STRIDE,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
+    })
+}
+
+fn sprite_lit_buffer(device: &wgpu::Device, count: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ae sprite light"),
+        size: count.max(1) as u64 * SPRITE_LIT_STRIDE,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
+}
+
+/// The sprite lighting pass: pipeline, its group 0 layout (globals, lights,
+/// clusters: no materials, to stay within 4 storage buffers per stage) and
+/// its group 1 layout (style, input sprites, output lights).
+fn sprite_light_pipeline(
+    device: &wgpu::Device,
+    shadow: &wgpu::BindGroupLayout,
+) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout, wgpu::BindGroupLayout) {
+    let src = format!("{}\n{}", include_str!("scene.wgsl"), include_str!("sprites.wgsl"));
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("ae sprite light"),
+        source: wgpu::ShaderSource::Wgsl(src.into()),
+    });
+    let buffer = |binding, ty, dynamic: bool, min: Option<wgpu::BufferSize>| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: dynamic, min_binding_size: min },
+        count: None,
+    };
+    let storage = |read_only| wgpu::BufferBindingType::Storage { read_only };
+    let globals = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("ae sprite light globals"),
+        entries: &[
+            buffer(0, wgpu::BufferBindingType::Uniform, false, None),
+            buffer(1, storage(true), false, None),
+            buffer(3, storage(true), false, None),
+        ],
+    });
+    let sprites = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("ae sprite light io"),
+        entries: &[
+            buffer(
+                2,
+                wgpu::BufferBindingType::Uniform,
+                true,
+                wgpu::BufferSize::new(std::mem::size_of::<SpriteStyleRaw>() as u64),
+            ),
+            buffer(3, storage(true), false, None),
+            buffer(4, storage(false), false, None),
+        ],
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("ae sprite light"),
+        bind_group_layouts: &[Some(&globals), Some(&sprites), Some(shadow)],
+        immediate_size: 0,
+    });
+    let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("ae sprite light"),
+        layout: Some(&pl),
+        module: &module,
+        entry_point: Some("cs_sprite_light"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    (pipe, globals, sprites)
+}
+
+fn light_globals_bind(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    globals: &wgpu::Buffer,
+    lights: &wgpu::Buffer,
+    clusters: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("ae sprite light globals"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: lights.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: clusters.as_entire_binding() },
+        ],
     })
 }

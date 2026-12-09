@@ -1,12 +1,14 @@
 //! A night meadow in glyphs (M4 style test, first part): wind-swept stroke
 //! grass with flowers, a mossy stone pillar in surface glyphs, a campfire
-//! with rising embers and warm glow, fireflies, a glyph moon and fog.
+//! with rising embers and warm glow, fireflies that each light the grass
+//! around them (clustered point lights), a glyph moon and fog.
 //!
 //!     cargo run --release --example meadow
 //!
 //! Mouse: drag to orbit, wheel to zoom (from the whole field down to single
-//! glyphs). w: wind (calm / breeze / gale) · g: grass on/off · b: bloom ·
-//! f: fog · space: pause · q: quit.
+//! glyphs). w: wind (calm / breeze / gale) · g: grass on/off · l: firefly
+//! and ember lights on/off · r: render scale (100 / 75 / 50% of the window
+//! pixels; 75% by default) · b: bloom · f: fog · space: pause · q: quit.
 //!
 //! Needs the GPU window (the picture goes straight to the screen); in a
 //! terminal it says so and quits.
@@ -22,6 +24,8 @@ const GRASS: usize = 90_000;
 const FIELD: f32 = 14.0;
 const FIRE: Vec3 = Vec3::new(-1.6, 0.0, 1.2);
 const PILLAR: Vec3 = Vec3::new(2.2, 0.0, -1.5);
+const FIREFLIES: usize = 140;
+const SCALES: [f32; 3] = [1.0, 0.75, 0.5];
 
 /// Small deterministic random numbers (no extra dependency).
 struct Rng(u64);
@@ -60,6 +64,9 @@ struct Meadow {
     drag: Option<Point>,
     wind: usize,
     grass_on: bool,
+    small_lights: bool,
+    /// Index into SCALES.
+    scale: usize,
     bloom: bool,
     fog: bool,
     paused: bool,
@@ -145,6 +152,8 @@ impl Meadow {
             drag: None,
             wind: 1,
             grass_on: true,
+            small_lights: true,
+            scale: 1,
             bloom: true,
             fog: true,
             paused: false,
@@ -181,6 +190,12 @@ impl Game for Meadow {
         }
         if ctx.pressed(Key::Char('g')) {
             self.grass_on = !self.grass_on;
+        }
+        if ctx.pressed(Key::Char('l')) {
+            self.small_lights = !self.small_lights;
+        }
+        if ctx.pressed(Key::Char('r')) {
+            self.scale = (self.scale + 1) % SCALES.len();
         }
         if ctx.pressed(Key::Char('b')) {
             self.bloom = !self.bloom;
@@ -230,13 +245,17 @@ impl Game for Meadow {
         let Some(sc) = &self.scene else { return };
         let on = |b: bool| if b { "on" } else { "off" };
         let hud = format!(
-            " meadow · [#fff]{}[/] fps · {}k glyph sprites · [#fff]drag[/] orbit · [#fff]wheel[/] zoom · \
-             [#fff]w[/] wind [#8cf]{}[/] · [#fff]g[/] grass [#8cf]{}[/] · [#fff]b[/] bloom [#8cf]{}[/] · \
+            " meadow · [#fff]{}[/] fps · {}k glyph sprites · {} lights in view · [#fff]drag[/] orbit · \
+             [#fff]wheel[/] zoom · [#fff]w[/] wind [#8cf]{}[/] · [#fff]g[/] grass [#8cf]{}[/] · \
+             [#fff]l[/] small lights [#8cf]{}[/] · [#fff]r[/] resolution [#8cf]{}%[/] · [#fff]b[/] bloom [#8cf]{}[/] · \
              [#fff]f[/] fog [#8cf]{}[/] · [#fff]space[/] pause · [#fff]q[/] quit ",
             ctx.fps().round(),
             sc.r.stats.sprites / 1000,
+            sc.r.stats.point_lights,
             ["calm", "breeze", "gale"][self.wind],
             on(self.grass_on),
+            on(self.small_lights),
+            (SCALES[self.scale] * 100.0) as u32,
             on(self.bloom),
             on(self.fog),
         );
@@ -253,6 +272,7 @@ impl Meadow {
         let t = self.t;
         let r = &mut sc.r;
         self.orbit.apply(&mut r.camera);
+        r.render_scale = SCALES[self.scale];
         r.fit_pixels(view, px);
         r.time = t;
         r.wind = wind(self.wind);
@@ -346,19 +366,35 @@ impl Meadow {
         }
         r.draw_sprites(&embers, &SpriteStyle::glow(sc.spark_set));
 
-        // Fireflies wander over the grass.
-        let flies: Vec<GlyphSprite> = (0..50)
+        // The hottest embers light the ground under them a little.
+        if self.small_lights {
+            for e in embers.iter().take(90).step_by(6) {
+                let heat = (e.color.y - 1.0).max(0.0) / 1.2;
+                r.lights.push(Light::Point { pos: e.pos, color: Vec3::new(1.0, 0.45, 0.12) * heat, range: 1.2 });
+            }
+        }
+
+        // Fireflies wander over the field, each with its own small light:
+        // the grass under them glows green as they blink.
+        let flies: Vec<GlyphSprite> = (0..FIREFLIES)
             .map(|i| {
                 let s = i as f32 * 1.37;
-                let p = Vec3::new(
-                    (s * 3.1).sin() * 6.0 + (t * 0.21 + s).sin() * 1.5,
-                    0.35 + 0.25 * (t * 0.9 + s * 2.0).sin(),
-                    (s * 1.7).cos() * 6.0 + (t * 0.17 + s * 1.3).cos() * 1.5,
-                );
+                let home = Vec3::new(((s * 0.618).fract() - 0.5) * 22.0, 0.0, ((s * 0.4142).fract() - 0.5) * 22.0);
+                let p = home
+                    + Vec3::new(
+                        (t * 0.21 + s).sin() * 1.5,
+                        0.3 + 0.25 * (t * 0.9 + s * 2.0).sin(),
+                        (t * 0.17 + s * 1.3).cos() * 1.5,
+                    );
                 let blink = (0.5 + 0.5 * (t * 2.0 + s * 5.0).sin()).powi(3);
                 GlyphSprite { pos: p, size: 0.06, color: Vec3::new(1.6, 2.2, 0.6) * (0.2 + 1.3 * blink), phase: 0.0, glyph: 2 }
             })
             .collect();
+        if self.small_lights {
+            for f in &flies {
+                r.lights.push(Light::Point { pos: f.pos, color: f.color * 0.9, range: 1.5 });
+            }
+        }
         r.draw_sprites(&flies, &SpriteStyle::glow(sc.spark_set));
 
         Some(r.render_layer())

@@ -267,6 +267,18 @@ Measured on the dev machine (Intel UHD 620, GL), 64 meshes, `cargo run --release
   - Tests: sprites stand where they should and are hidden by geometry in front; a steady wind to the right picks `/` and calm picks `|` (pixel-identical to forcing those glyphs); a static batch draws exactly like per-frame sprites; `Wind::at` pushes along its direction and varies over the field.
   - Example `meadow`: a night field of 90k stroke blades with flowers, a mossy inscribed pillar (surface glyphs, `Surface` mapping, moss texture), a campfire of glowing glyph flames and embers with a flickering light, fireflies, a glyph moon, fog and bloom. Drag to orbit, wheel to zoom; `w` cycles calm, breeze and gale.
   - Cost at 1080p, measured on a busy machine: grass about 5 ms in a wide view, 9 ms close up; the whole meadow 16–22 ms. Still to do: cheaper close-ups (overdraw) and density LOD in M5.
+- [x] **Many point lights (step 8):**
+  - Clustered culling: the view is cut into 32×18 screen tiles × 48 depth slices (logarithmic), and each cluster lists the point lights that reach into it. Lights cost by how many touch a pixel, not by how many exist (`MAX_LIGHTS` is now 4096).
+  - Lists are built on the CPU each frame: the light sphere's slab per slice is projected to a tile rectangle, then each tile's box is tested against the sphere. Tile edges are kept as lines in depth, and the box distance splits into depth, column and row parts, so lights near the camera (covering most tiles) stay cheap: 12 → 4 ms of CPU for a close-up full of fireflies. Any stage can find a point's list with `cluster_index` (fragments, the glyph-cell centre, sprite vertices). A guard band past the screen edge covers points shaded just outside it.
+  - Directional lights stay in a plain loop ahead of the clustered point lights; the shadowed light is still the first directional one.
+  - `Stats::point_lights` (lights in view) and `Stats::light_refs` (list entries) show what culling left.
+  - Cost-driven changes: a squared-distance reject and an inlined light loop (about 2× faster on the Intel GPU); `shade` has one call site in the fragment shader; sprites are drawn before meshes, so ground hidden by grass fails the depth test instead of being shaded.
+  - Tests: every point a light reaches finds that light in its cluster (perspective and orthographic cameras, 20k random samples) and lists stay short; 400 colored lights on the GPU match the CPU reference, which tries every light at every pixel (a deliberately broken culler fails this test).
+  - **Sprite lighting pass:** a compute pass lights each glyph sprite once per frame (at its middle) into a per-draw slot of a light buffer, which the vertex shader reads as a second instance buffer. Before, every one of a sprite's 6 vertices ran the whole light loop: 540k loops a frame for the meadow's grass, now 90k. Its bind layout leaves out the materials to stay within 4 storage buffers per stage.
+  - **`Gpu3D::render_scale`:** the 3D renders at a share of the window's pixels and the layer pass upscales it smoothly (bilinear; exact at 1). 75% costs about 55% as much, 50% about 30%. It is the biggest lever on a weak GPU and the hook for dynamic resolution.
+  - Tests: half scale still fills the window layer and differs from full by under 1/255 on average, and full again is exact; a point light brightens only the sprite near it; a batch drawn twice in one frame keeps each draw's own lighting (a deliberately shared slot fails this).
+  - Meadow: 140 fireflies each carry a light that pools green on the grass as they blink; the hottest embers light the ground under them. `l` toggles the small lights; `r` cycles the render scale (100/75/50%, 75% by default); the top bar counts the lights in view.
+  - Cost at 1080p (busy machine) with all the small lights: full scale 21 ms wide and 25 ms close up (it was 25 and 38 before the lighting pass and the faster lists); 75% scale 13 and 19 ms; 50% scale 10 and 12 ms. What remains is the GPU's raw rate (about 1 ns per light per pixel on the UHD 620) and surface-glyph materials lighting two points per pixel.
 
 Scene rendering plus readback is about 4 ms at 1920×540 px. Drawing cells straight from GPU memory (a device shared with the window backend) would remove the readback wait. That is postponed: the pipeline already fits the frame budget at the target sizes.
 
@@ -397,7 +409,7 @@ M4 steps 1–4 are done (GPU renderer and ASCII pass, textures, shadows, fog, gl
 1. ~~**Direct-to-window 3D**~~ (done). Later: the screen-grid ASCII path can also skip the readback by drawing cells from the GPU buffer.
 2. ~~**Surface glyphs**~~ (done, with per-glyph color through textures, `Surface` mapping for curved meshes, and bloom). Later: custom fonts for glyph sets.
 3. ~~**Stroke grass**~~ (done, as general glyph sprites: grass, flowers, embers, fireflies).
-4. **Many point lights** (light culling once scenes have dozens).
+4. ~~**Many point lights**~~ (done: clustered culling, fireflies in the meadow).
 5. **Screen-grid stability:** hysteresis so grid glyphs don't shimmer, and tiny-font presets.
 6. **Style-test scene** (our own design): high ground, a stone structure with moss, stroke grass, a fire with glow, a glyph moon, a walking stand-in figure, and a follow camera that zooms from wide to close.
 

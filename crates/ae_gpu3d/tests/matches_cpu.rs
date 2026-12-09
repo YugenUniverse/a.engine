@@ -86,7 +86,11 @@ fn cpu() -> Raster {
 }
 
 fn cpu_with(lit: bool) -> Raster {
-    let (objs, cam, lights) = scene();
+    cpu_lights(lit, scene().2)
+}
+
+fn cpu_lights(lit: bool, lights: Vec<Light>) -> Raster {
+    let (objs, cam, _) = scene();
     let mut r = Renderer3D::for_view(VIEW, SUB, 0.5);
     r.camera = cam;
     r.lights = lights;
@@ -110,6 +114,10 @@ fn gpu() -> Option<Raster> {
 }
 
 fn gpu_with(lit: bool) -> Option<Raster> {
+    gpu_lights(lit, scene().2)
+}
+
+fn gpu_lights(lit: bool, lights: Vec<Light>) -> Option<Raster> {
     let mut g = match Gpu3D::new() {
         Ok(g) => g,
         Err(e) => {
@@ -117,7 +125,7 @@ fn gpu_with(lit: bool) -> Option<Raster> {
             return None;
         }
     };
-    let (objs, cam, lights) = scene();
+    let (objs, cam, _) = scene();
     g.camera = cam;
     g.lights = lights;
     g.ambient = Vec3::splat(0.12);
@@ -151,6 +159,36 @@ fn shadows_and_fog_match_cpu() {
     let darker = (0..c.color.len()).filter(|&i| c.is_covered(i) && c.color[i].x < plain.color[i].x - 0.15).count();
     assert!(darker > 200, "shadowed pixels {darker}");
     // Shadow edges may land one texel apart (rasterization), so allow a bit more.
+    compare(&c, &g, 0.02);
+}
+
+/// Hundreds of small colored lights over the scene (some off screen, some
+/// behind the camera): clustered culling must give what the CPU gives by
+/// trying every light at every pixel.
+fn many_lights() -> Vec<Light> {
+    let mut lights = scene().2;
+    let mut seed = 11u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 40) as f32) / (1u64 << 24) as f32
+    };
+    for _ in 0..400 {
+        let pos = Vec3::new(rnd() * 16.0 - 8.0, rnd() * 2.5 + 0.05, rnd() * 16.0 - 8.0);
+        let color = Vec3::new(rnd(), rnd(), rnd()) * 2.5;
+        lights.push(Light::Point { pos, color, range: 0.4 + rnd() * 1.6 });
+    }
+    lights
+}
+
+#[test]
+fn many_point_lights_match_cpu() {
+    let Some(g) = gpu_lights(true, many_lights()) else { return };
+    let c = cpu_lights(true, many_lights());
+    // The lights really show: the floor is brighter than with the two base lights.
+    let plain = cpu_with(true);
+    let brighter = (0..c.color.len()).filter(|&i| c.is_covered(i) && c.color[i].x > plain.color[i].x + 0.1).count();
+    eprintln!("pixels lit by the small lights: {brighter}");
+    assert!(brighter > 1500, "pixels lit by the small lights: {brighter}");
     compare(&c, &g, 0.02);
 }
 
@@ -351,4 +389,43 @@ fn layer_on_shared_device_matches_raster() {
     let after = read(&g);
     let changed = after.rgba.chunks(4).zip(before.rgba.chunks(4)).filter(|(a, b)| a != b).count();
     assert!(changed > after.rgba.len() / 4 / 10, "layer froze after an ASCII frame: {changed} px changed");
+}
+
+/// `render_scale` renders fewer pixels but still fills the whole window
+/// layer, looking like the full-size render (only softer).
+#[test]
+fn render_scale_fills_the_layer() {
+    let Ok(ctx) = ae_render::gpu::headless_context() else { return };
+    let Ok(mut g) = Gpu3D::with_context(&ctx) else { return };
+    let (objs, cam, lights) = scene();
+    g.camera = cam;
+    g.lights = lights;
+    for t in textures() {
+        g.add_texture(&t);
+    }
+    let ids: Vec<_> = objs.iter().map(|o| g.upload(&o.mesh)).collect();
+    let size = (400, 240);
+    let shot = |g: &mut Gpu3D, scale: f32| {
+        g.render_scale = scale;
+        g.fit_pixels(VIEW, size);
+        g.begin(Vec3::new(0.05, 0.05, 0.1));
+        for (o, id) in objs.iter().zip(&ids) {
+            g.draw(*id, o.model, &o.mat);
+        }
+        let layer = g.render_layer();
+        assert_eq!(layer.size, size, "the layer keeps the window size");
+        let gbuffer = g.size();
+        (ae_render::gpu::read_texture(&ctx.device, &ctx.queue, g.layer_texture().unwrap()).unwrap(), gbuffer)
+    };
+    let (full, full_px) = shot(&mut g, 1.0);
+    let (half, half_px) = shot(&mut g, 0.5);
+    assert_eq!(full_px, size);
+    assert_eq!(half_px, (200, 120));
+    let mean = full.rgba.iter().zip(&half.rgba).map(|(a, b)| (*a as i32 - *b as i32).abs() as f64).sum::<f64>()
+        / full.rgba.len() as f64;
+    eprintln!("mean difference at half scale: {mean:.2}/255");
+    assert!(mean < 6.0, "half-scale render differs by {mean:.2}/255 on average");
+    // And back to full: exact again.
+    let (again, _) = shot(&mut g, 1.0);
+    assert_eq!(again.rgba, full.rgba);
 }

@@ -14,7 +14,7 @@ cargo run --example hello                 # GPU window (terminal if there is no 
 cargo run --example colors                # colors, box styles, blocks, braille
 cargo run --example rogue_demo            # playable roguelike (M2 showcase)
 cargo run --release --example ascii_shader [model.obj]   # 3D scene in every ASCII mode, GPU by default (g: CPU)
-cargo run --release --example meadow                     # night meadow: stroke grass in the wind, glyph fire, fireflies (GPU window)
+cargo run --release --example meadow                     # night meadow: stroke grass in the wind, glyph fire, fireflies that light the grass; r: resolution (GPU window)
 cargo run --release --example bench3d                    # CPU vs GPU 3D → ASCII timings
 cargo run --release --example donut3d     # the classic spinning donut
 cargo run --release -p ae_cli -- convert photo.jpg --mode edges   # image → ASCII art

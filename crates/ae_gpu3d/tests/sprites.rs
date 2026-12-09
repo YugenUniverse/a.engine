@@ -121,3 +121,52 @@ fn batches_draw_like_frame_sprites() {
     assert_eq!(read(&ctx, &g).rgba, frame.rgba);
     assert_eq!(g.stats.sprites, 60);
 }
+
+/// Sprites are lit once each by the lighting pass: a point light brightens
+/// the blades near it only, and one batch drawn twice in a frame with two
+/// tints keeps both colors (each draw has its own light slots).
+#[test]
+fn point_lights_light_sprites_per_draw() {
+    use ae_raster::Light;
+    let Some((ctx, mut g)) = setup() else { return };
+    let set = g.add_glyph_set_ordered("#", 1.0).unwrap();
+    g.ambient = Vec3::splat(0.1);
+    let left = g.upload_sprites(&[GlyphSprite::new(Vec3::new(-0.6, 0.0, 0.0), 0.8, Vec3::ONE)]);
+    let right = g.upload_sprites(&[GlyphSprite::new(Vec3::new(0.6, 0.0, 0.0), 0.8, Vec3::ONE)]);
+    // A white light beside the left blade only.
+    g.lights = vec![Light::Point { pos: Vec3::new(-0.6, 0.4, 0.4), color: Vec3::splat(3.0), range: 0.9 }];
+    let style = SpriteStyle::new(set);
+    g.begin(Vec3::ZERO);
+    g.draw_sprite_batch(left, &style);
+    g.draw_sprite_batch(right, &style);
+    g.render_layer();
+    let img = read(&ctx, &g);
+    let brightest = |x0: u32, x1: u32| {
+        (0..SIZE.1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| img.pixel(x, y).g).max().unwrap()
+    };
+    let (l, r) = (brightest(0, 100), brightest(100, 200));
+    assert!(l > 100 && r < 40, "lit blade {l}, unlit blade {r}");
+
+    // The left batch twice in one frame, red then blue. At equal depth the
+    // first draw stays (depth test Less), so the left blade must be red:
+    // were the two draws sharing light slots, the second (blue) lighting
+    // would overwrite the first and it would come out blue.
+    g.lights.clear();
+    g.ambient = Vec3::ONE;
+    let red = SpriteStyle { tint: Vec3::new(1.0, 0.0, 0.0), ..SpriteStyle::new(set) };
+    let blue = SpriteStyle { tint: Vec3::new(0.0, 0.0, 1.0), ..SpriteStyle::new(set) };
+    g.begin(Vec3::ZERO);
+    g.draw_sprite_batch(left, &red);
+    g.draw_sprite_batch(right, &blue);
+    g.draw_sprite_batch(left, &blue);
+    g.render_layer();
+    let img = read(&ctx, &g);
+    let has = |x0: u32, x1: u32, f: &dyn Fn([u8; 3]) -> bool| {
+        (0..SIZE.1).any(|y| (x0..x1).any(|x| {
+            let p = img.pixel(x, y);
+            f([p.r, p.g, p.b])
+        }))
+    };
+    assert!(has(0, 100, &|p| p[0] > 200 && p[2] < 50), "left blade keeps its first (red) draw");
+    assert!(has(100, 200, &|p| p[2] > 200 && p[0] < 50), "right blade is blue");
+}

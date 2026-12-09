@@ -150,7 +150,7 @@ impl LayerPass {
         let layer_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ae layer"),
             entries: &[
-                tex_entry(0, false),
+                tex_entry(0, true),
                 tex_entry(1, true),
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
@@ -258,7 +258,8 @@ impl LayerPass {
         });
     }
 
-    /// Record: bloom (if any), then G-buffer color + bloom into `target`.
+    /// Record: bloom (if any), then G-buffer color + bloom into `target`
+    /// (`out` pixels; the G-buffer may be smaller and is then upscaled).
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -268,12 +269,13 @@ impl LayerPass {
         color: &wgpu::TextureView,
         key: (u64, (u32, u32)),
         target: &wgpu::TextureView,
+        out: (u32, u32),
         bloom: Option<Bloom>,
     ) {
         self.ensure(device, color, key);
         let s = self.sized.as_ref().unwrap();
         let strength = bloom.map_or(0.0, |b| b.strength.max(0.0));
-        queue.write_buffer(&self.layer_params, 0, bytemuck::bytes_of(&Params { p: [strength, 0.0, 0.0, 0.0] }));
+        queue.write_buffer(&self.layer_params, 0, bytemuck::bytes_of(&Params { p: [strength, out.0 as f32, out.1 as f32, 0.0] }));
         if let Some(b) = bloom.filter(|_| strength > 0.0) {
             let sigma = (b.radius * key.1.1 as f32 / DOWN as f32 / 2.0).max(0.5);
             let taps = (sigma * 2.5).ceil().min(48.0);
