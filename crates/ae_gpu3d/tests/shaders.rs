@@ -1,0 +1,19 @@
+//! Parse + validate the WGSL with naga, so shader errors show up with line numbers.
+
+fn check(name: &str, src: &str) {
+    let module =
+        naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{}", e.emit_to_string_with_path(src, name)));
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string_with_path(src, name)));
+}
+
+#[test]
+fn scene_shader_is_valid() {
+    check("scene.wgsl", include_str!("../src/scene.wgsl"));
+}
+
+#[test]
+fn ascii_shader_is_valid() {
+    check("ascii.wgsl", include_str!("../src/ascii.wgsl"));
+}

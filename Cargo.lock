@@ -67,6 +67,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae_gpu3d"
+version = "0.1.0"
+dependencies = [
+ "ae_core",
+ "ae_raster",
+ "bytemuck",
+ "naga",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "ae_raster"
 version = "0.1.0"
 dependencies = [
@@ -105,6 +117,7 @@ dependencies = [
  "ae_core",
  "ae_font",
  "ae_fx",
+ "ae_gpu3d",
  "ae_raster",
  "ae_render",
  "ae_rogue",

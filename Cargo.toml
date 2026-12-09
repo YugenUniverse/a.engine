@@ -12,6 +12,7 @@ ae_raster = { path = "crates/ae_raster" }
 ae_render = { path = "crates/ae_render" }
 ae_app = { path = "crates/ae_app" }
 ae_rogue = { path = "crates/ae_rogue" }
+ae_gpu3d = { path = "crates/ae_gpu3d" }
 
 [workspace]
 members = ["crates/*", "tools/*"]

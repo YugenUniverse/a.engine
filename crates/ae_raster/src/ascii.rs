@@ -47,6 +47,11 @@ impl Mode {
         }
     }
 
+    /// Position in [`Mode::ALL`].
+    pub fn index(self) -> usize {
+        Mode::ALL.iter().position(|m| *m == self).unwrap_or(0)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Mode::Ramp => "ramp",
@@ -477,6 +482,9 @@ fn half_cell(s: &Sampler, cx: usize, cy: usize, p: Point, g: &mut Grid, style: &
 /// 4 = bottom-left, 8 = bottom-right.
 pub const QUADRANTS: [char; 16] = [' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█'];
 
+/// How much a split must lower the error to beat a simpler choice.
+const QUAD_MARGIN: f32 = 1e-4;
+
 fn quad_cell(s: &Sampler, cx: usize, cy: usize, p: Point, g: &mut Grid, style: &Style) {
     let q = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| s.part(cx, cy, 2, 2, i, j));
     let on: Vec<bool> = q.iter().map(|a| a.coverage() >= style.min_coverage).collect();
@@ -492,12 +500,12 @@ fn quad_cell(s: &Sampler, cx: usize, cy: usize, p: Point, g: &mut Grid, style: &
         g.put(p, QUADRANTS[mask], style.block_color(avg), Rgba::TRANSPARENT);
         return;
     }
-    // Fully covered: the two-color split with the least error.
+    // Fully covered: the two-color split with the least error. The solid
+    // block goes first and a split must beat it clearly, so near-flat cells
+    // don't flip between patterns from rounding (the GPU pass agrees, and
+    // animation doesn't shimmer).
     let mut best = (f32::MAX, 15usize, Vec3::ZERO, Vec3::ZERO);
-    for pat in 1..16usize {
-        if pat & 1 == 0 && pat != 15 {
-            continue; // a pattern and its complement are the same split
-        }
+    for pat in std::iter::once(15).chain((1..15usize).step_by(2)) {
         let (mut a, mut na, mut b, mut nb) = (Vec3::ZERO, 0.0, Vec3::ZERO, 0.0);
         for (i, c) in col.iter().enumerate() {
             if pat >> i & 1 == 1 {
@@ -512,7 +520,7 @@ fn quad_cell(s: &Sampler, cx: usize, cy: usize, p: Point, g: &mut Grid, style: &
         let mb = if nb > 0.0 { b / nb } else { ma };
         let err: f32 =
             col.iter().enumerate().map(|(i, c)| (*c - if pat >> i & 1 == 1 { ma } else { mb }).length_squared()).sum();
-        if err < best.0 - 1e-6 {
+        if err < best.0 - QUAD_MARGIN {
             best = (err, pat, ma, mb);
         }
     }
@@ -608,6 +616,16 @@ impl GlyphSet {
 
     pub fn len(&self) -> usize {
         self.glyphs.len()
+    }
+
+    /// Each glyph with its sampled coverage (`sx × sy`, row-major) and mean.
+    pub fn entries(&self) -> impl Iterator<Item = (char, &[f32], f32)> {
+        self.glyphs.iter().map(|(c, v, m)| (*c, v.as_slice(), *m))
+    }
+
+    /// Mean coverage of the densest glyph.
+    pub fn max_mean(&self) -> f32 {
+        self.max_mean
     }
 
     pub fn is_empty(&self) -> bool {

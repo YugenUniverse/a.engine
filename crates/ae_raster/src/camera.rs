@@ -143,11 +143,26 @@ impl Camera3D {
         glam::camera::rh::view::look_to_mat4(self.position, self.forward(), Vec3::Y)
     }
 
+    /// The near and far planes actually used (kept valid).
+    pub fn depth_range(&self) -> (f32, f32) {
+        let near = self.near.max(1e-4);
+        (near, self.far.max(near * 2.0))
+    }
+
+    /// View-space depth (distance in front of the camera) for a depth-buffer
+    /// value (NDC z, 0..1).
+    pub fn linear_depth(&self, z_ndc: f32) -> f32 {
+        let (n, f) = self.depth_range();
+        match self.projection {
+            Projection::Perspective { .. } => f * n / (f - z_ndc * (f - n)),
+            Projection::Orthographic { .. } => n + z_ndc * (f - n),
+        }
+    }
+
     /// Projection for an output `aspect` = physical width / height.
     pub fn projection(&self, aspect: f32) -> Mat4 {
         let aspect = aspect.max(1e-6);
-        let near = self.near.max(1e-4);
-        let far = self.far.max(near * 2.0);
+        let (near, far) = self.depth_range();
         match self.projection {
             Projection::Perspective { fov_y } => glam::camera::rh::proj::directx::perspective(fov_y, aspect, near, far),
             Projection::Orthographic { height } => {

@@ -167,6 +167,27 @@ Every milestone moves one flagship project forward: **"Lanterns"**, a small thir
   - tiny-font presets (4×6, 6×8, 8×8) for 250+ column scenes
 - Example: `night_garden`, the style test with ground, stones, lanterns, fireflies and a stand-in character.
 
+*M4 progress, step 1 (the GPU spike) is done:*
+- [x] `ae_gpu3d::Gpu3D` uploads meshes once (`upload → MeshId`), queues `draw` / `draw_instanced` per frame (per-instance model and normal matrix plus a material index; materials and lights live in storage buffers), and renders a G-buffer: lit color in Rgba16Float with view depth in its alpha, and normal plus a material style id.
+- [x] The GL backend can't copy depth textures (`DEPTH_TEXTURE_AND_BUFFER_COPIES` is missing), so view depth travels in the color alpha. That is accurate to about 0.04%.
+- [x] The ASCII compute pass (`ascii.wgsl`) is a line-by-line port of all six CPU modes. Only the cells come back to the CPU, not the pixels. `render_ascii(grid, style)` covers the scene, and `ascii_from_raster` converts any `Raster`.
+- [x] Tests: the GPU raster matches the CPU `Renderer3D` (0% coverage mismatch, color error 0.0002, normals dot 0.99996). GPU glyphs match CPU glyphs in more than 99.9% of cells in every mode, and colors match within 2/255. A naga test validates both shaders with line-numbered errors.
+- [x] Quadrant mode's tie-break changed on both paths: the solid block goes first, and a split must beat it by 1e-4. Near-flat cells no longer flip from rounding, which also helps against shimmer.
+- [x] `UV`s on `Vertex` (primitives generate them; OBJ reads `vt`), and `Camera3D::linear_depth` shared by both paths.
+- [x] `ascii_shader` renders on the GPU by default (`g` toggles CPU/GPU). `bench3d` measures both paths.
+
+Measured on the dev machine (Intel UHD 620, GL), 64 meshes, `cargo run --release --example bench3d`. The times include the synchronous readback:
+
+| grid | mode | CPU | GPU |
+|---|---|---|---|
+| 120×40 | edges | 13.1 ms | 2.8 ms |
+| 240×68 | edges | 43.3 ms | 6.0 ms |
+| 240×68 | braille | 15.2 ms | 1.6 ms |
+| 480×135 | edges | 147.9 ms | 17.9 ms |
+| 480×135 | braille | 63.3 ms | 3.9 ms |
+
+Edges is the slow mode, because each pixel samples its 8 neighbors from all three buffers. The next optimization is a separate per-pixel edge pass, sampled once per cell. After that, avoid the readback stall by drawing the cells straight from GPU memory (a cell buffer shared with the window backend).
+
 **M5: Assets and animation**
 - `ae_asset`: an asset manager with handles, async loading, hot reload of textures, models and shaders, and baked caches.
 - glTF 2.0 import: meshes, PBR materials, textures, scene hierarchy, cameras and lights.
@@ -289,7 +310,12 @@ How the rasterizer works:
 ---
 
 ## Part 4: Next step
-Start M4 with a GPU 3D spike: render the M3 `ascii_shader` scene with wgpu into a G-buffer and convert it on the GPU. Compare against the CPU path in a test (same glyphs within a tolerance), and measure it on the dev machine. Then build out textures, lights, art direction and `night_garden`.
+The M4 GPU spike is done (see "M4 progress" above). Next in M4:
+1. Speed: a separate edge pass, and no readback stall (share the device with the window backend and draw cells from GPU memory).
+2. Textures: a texture registry (`Material` stays `Copy` and refers to textures by id), sampling with mipmaps, and alpha cutout.
+3. Light: many point lights, a shadow map, fog, bloom and glow.
+4. Art direction: per-material glyph sets through the material-id buffer, stroke glyphs for grass, temporal hysteresis, and tiny-font presets.
+5. `night_garden`.
 
 ## Verification
 - `cargo test --workspace`: grid ops, clipping, box-joining, FOV symmetry, converter outputs on known images (golden tests: small expected `.txt` snapshots)

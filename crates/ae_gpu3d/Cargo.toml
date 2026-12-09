@@ -1,0 +1,15 @@
+[package]
+name = "ae_gpu3d"
+description = "a.engine GPU 3D: wgpu scene rendering and the ASCII pass on the GPU"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ae_core = { path = "../ae_core" }
+ae_raster = { path = "../ae_raster" }
+wgpu = "31"
+pollster = "1"
+bytemuck = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in"] }

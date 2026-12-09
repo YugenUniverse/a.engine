@@ -17,7 +17,7 @@ pub struct Raster {
     w: usize,
     h: usize,
     pub color: Vec<Vec3>,
-    /// Distance from the camera plane (view-space depth), INFINITY = empty.
+    /// Distance in front of the camera (view-space depth), INFINITY = empty.
     pub depth: Vec<f32>,
     /// World-space normal, zero = empty or unknown (images).
     pub normal: Vec<Vec3>,
@@ -383,7 +383,7 @@ impl Renderer3D {
                 let base = lerp3(|v| v.color);
                 let color = if mat.unlit { base + mat.emissive } else { self.shade(world, n, base, eye, mat) };
                 self.raster.zbuf[i] = z;
-                self.raster.depth[i] = 1.0 / sum; // = view depth for perspective, w = 1 for ortho
+                self.raster.depth[i] = self.camera.linear_depth(z);
                 self.raster.color[i] = color;
                 self.raster.normal[i] = n;
                 self.stats.pixels_shaded += 1;

@@ -24,6 +24,7 @@ pub use ae_app as app;
 pub use ae_core as core;
 pub use ae_font as font;
 pub use ae_fx as fx;
+pub use ae_gpu3d as gpu3d;
 pub use ae_raster as raster;
 pub use ae_render as render;
 pub use ae_rogue as rogue;

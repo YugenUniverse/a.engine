@@ -12,6 +12,7 @@
 
 use std::sync::Arc;
 
+use aengine::gpu3d::{Gpu3D, MeshId};
 use aengine::prelude::*;
 use aengine::raster::glam::{Mat4, Vec3};
 use aengine::raster::{
@@ -28,8 +29,16 @@ struct Object {
     radius: f32,
 }
 
+/// The GPU renderer with the scene's meshes uploaded (floor first).
+struct Gpu {
+    r: Gpu3D,
+    meshes: Vec<MeshId>,
+}
+
 struct Shader {
     r3d: Renderer3D,
+    gpu: Option<Gpu>,
+    use_gpu: bool,
     orbit: Orbit,
     objects: Vec<Object>,
     floor: Mesh,
@@ -109,8 +118,22 @@ impl Shader {
             glyphs: Some(Arc::new(GlyphSet::ascii(Mode::Shapes.sub().0 as usize, Mode::Shapes.sub().1 as usize))),
             ..Style::default()
         };
+        let floor = Mesh::plane(12.0, 12);
+        let gpu = match Gpu3D::new() {
+            Ok(mut r) => {
+                let meshes =
+                    std::iter::once(&floor).chain(objects.iter().map(|o| &o.mesh)).map(|m| r.upload(m)).collect();
+                Some(Gpu { r, meshes })
+            }
+            Err(e) => {
+                eprintln!("ascii_shader: GPU 3D off ({e}), using the CPU renderer");
+                None
+            }
+        };
         Self {
             r3d,
+            use_gpu: gpu.is_some(),
+            gpu,
             orbit: Orbit {
                 distance: 6.8,
                 pitch: -0.42,
@@ -119,7 +142,7 @@ impl Shader {
                 ..Orbit::default()
             },
             objects,
-            floor: Mesh::plane(12.0, 12),
+            floor,
             style,
             color_mode: 0,
             bg_mode: 0,
@@ -175,6 +198,9 @@ impl Game for Shader {
         }
         if ctx.pressed(Key::Char('E')) {
             self.style.exposure = (self.style.exposure / 1.2).max(0.1);
+        }
+        if ctx.pressed(Key::Char('g')) && self.gpu.is_some() {
+            self.use_gpu = !self.use_gpu;
         }
         if ctx.pressed(Key::Char('o')) {
             self.r3d.camera.projection = match self.r3d.camera.projection {
@@ -243,16 +269,45 @@ impl Game for Shader {
                 range: 7.0,
             },
         ];
-        self.r3d.begin(Vec3::ZERO);
-        self.r3d.draw(&self.floor, Mat4::IDENTITY, &Material { specular: 0.0, ..Material::color(Vec3::splat(0.22)) });
-        for (i, o) in self.objects.iter().enumerate() {
-            let mut mat = o.material;
-            if self.hover == Some(i) {
-                mat.emissive = Vec3::splat(0.25);
+        let floor_mat = Material { specular: 0.0, ..Material::color(Vec3::splat(0.22)) };
+        let mats: Vec<(Mat4, Material)> = self
+            .objects
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let mut mat = o.material;
+                if self.hover == Some(i) {
+                    mat.emissive = Vec3::splat(0.25);
+                }
+                (self.model(o), mat)
+            })
+            .collect();
+        match self.gpu.as_mut().filter(|_| self.use_gpu) {
+            Some(g) => {
+                // Same camera, lights and view as the CPU renderer (which still does picking).
+                g.r.camera = self.r3d.camera;
+                g.r.lights = self.r3d.lights.clone();
+                g.r.ambient = self.r3d.ambient;
+                g.r.fit(view, self.style.mode.sub(), ctx.cell_aspect());
+                g.r.begin(Vec3::ZERO);
+                g.r.draw(g.meshes[0], Mat4::IDENTITY, &floor_mat);
+                for ((model, mat), id) in mats.iter().zip(&g.meshes[1..]) {
+                    g.r.draw(*id, *model, mat);
+                }
+                if let Err(e) = g.r.render_ascii(s, &self.style) {
+                    eprintln!("ascii_shader: GPU error ({e}), using the CPU renderer");
+                    self.use_gpu = false;
+                }
             }
-            self.r3d.draw(&o.mesh, self.model(o), &mat);
+            None => {
+                self.r3d.begin(Vec3::ZERO);
+                self.r3d.draw(&self.floor, Mat4::IDENTITY, &floor_mat);
+                for (o, (model, mat)) in self.objects.iter().zip(&mats) {
+                    self.r3d.draw(&o.mesh, *model, mat);
+                }
+                ascii::draw(&self.r3d.raster, s, view, &self.style);
+            }
         }
-        ascii::draw(&self.r3d.raster, s, view, &self.style);
         self.frame_ms = self.frame_ms * 0.9 + start.elapsed().as_secs_f32() * 1000.0 * 0.1;
 
         // Label the hovered object, placed with world_to_cell.
@@ -290,13 +345,17 @@ impl Game for Shader {
             format!("[#fff][[ ][/] edges  [#8cf]{:.2}[/]", self.style.edge_threshold),
             format!("[#fff]e E[/] expo   [#8cf]{:.2}[/]", self.style.exposure),
             format!("[#fff]o[/] proj    [#8cf]{proj}[/]"),
+            format!("[#fff]g[/] render  [#8cf]{}[/]", if self.use_gpu { "gpu" } else { "cpu" }),
             String::new(),
             "[#fff]drag[/] orbit".into(),
             "[#fff]wheel[/] zoom".into(),
             "[#fff]space[/] pause  [#fff]q[/] quit".into(),
             String::new(),
             format!("[#888]{} fps · 3D {:.1} ms[/]", ctx.fps().round(), self.frame_ms),
-            format!("[#888]{}×{} px · {} tris[/]", w, h, self.r3d.stats.triangles_drawn),
+            match self.gpu.as_ref().filter(|_| self.use_gpu) {
+                Some(g) => format!("[#888]{}×{} px · {} tris[/]", g.r.size().0, g.r.size().1, g.r.stats.triangles),
+                None => format!("[#888]{}×{} px · {} tris[/]", w, h, self.r3d.stats.triangles_drawn),
+            },
             format!("[#888]view {}×{} cells[/]", view.w, view.h),
         ]);
         for (i, text) in lines.iter().enumerate() {

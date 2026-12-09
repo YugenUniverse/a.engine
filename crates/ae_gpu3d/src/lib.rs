@@ -1,0 +1,614 @@
+//! a.engine GPU 3D: draws meshes with wgpu into a G-buffer (lit color,
+//! normal + material style, depth) sized for a rectangle of grid cells.
+//!
+//! It mirrors [`ae_raster::Renderer3D`] (same meshes, materials, lights and
+//! camera), which stays the reference: tests check the GPU output against it.
+
+use ae_core::{Grid, Point, Rect};
+use ae_raster::ascii::Style;
+use ae_raster::glam::{Mat3, Mat4, Vec3};
+use ae_raster::{Camera3D, Light, Material, Mesh, Raster, Ray};
+use bytemuck::{Pod, Zeroable};
+
+mod ascii_pass;
+mod gbuffer;
+
+use ascii_pass::AsciiPass;
+use gbuffer::Targets;
+
+/// Most lights per frame.
+pub const MAX_LIGHTS: usize = 256;
+
+/// A mesh living on the GPU (see [`Gpu3D::upload`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MeshId(u32);
+
+/// Counts from the last frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub draws: usize,
+    pub instances: usize,
+    pub triangles: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct VertexRaw {
+    pos: [f32; 3],
+    normal: [f32; 3],
+    color: [f32; 3],
+    uv: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct InstanceRaw {
+    model: [[f32; 4]; 4],
+    normal: [[f32; 4]; 3],
+    material: u32,
+    _pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Globals {
+    view_proj: [[f32; 4]; 4],
+    eye: [f32; 4],
+    ambient: [f32; 4],
+    params: [f32; 4],
+    forward: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LightRaw {
+    a: [f32; 4],
+    b: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MaterialRaw {
+    color: [f32; 4],
+    emissive: [f32; 4],
+    extra: [f32; 4],
+}
+
+impl MaterialRaw {
+    fn from(m: &Material) -> Self {
+        Self {
+            color: [m.color.x, m.color.y, m.color.z, m.specular],
+            emissive: [m.emissive.x, m.emissive.y, m.emissive.z, m.shininess],
+            extra: [if m.unlit { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+struct GpuMesh {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    index_count: u32,
+}
+
+struct DrawCmd {
+    mesh: MeshId,
+    first_instance: u32,
+    count: u32,
+    double_sided: bool,
+}
+
+/// GPU scene renderer. One per view; it owns its own device so it also
+/// works without a window (terminal, headless tests).
+pub struct Gpu3D {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    adapter_name: String,
+    pub camera: Camera3D,
+    pub lights: Vec<Light>,
+    pub ambient: Vec3,
+    pub stats: Stats,
+    view: Rect,
+    sub: (u32, u32),
+    size: (u32, u32),
+    pixel_aspect: f32,
+    clear: Vec3,
+    targets: Option<Targets>,
+    pipe_cull: wgpu::RenderPipeline,
+    pipe_double: wgpu::RenderPipeline,
+    bind_layout: wgpu::BindGroupLayout,
+    globals: wgpu::Buffer,
+    lights_buf: wgpu::Buffer,
+    materials_buf: wgpu::Buffer,
+    materials_cap: usize,
+    instances_buf: wgpu::Buffer,
+    instances_cap: usize,
+    bind: wgpu::BindGroup,
+    meshes: Vec<GpuMesh>,
+    instances: Vec<InstanceRaw>,
+    materials: Vec<MaterialRaw>,
+    draws: Vec<DrawCmd>,
+    ascii: AsciiPass,
+}
+
+impl Gpu3D {
+    /// Create a renderer with its own GPU device.
+    pub fn new() -> Result<Self, String> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .map_err(|e| format!("no GPU adapter: {e}"))?;
+        let caps = adapter.get_downlevel_capabilities();
+        if !caps.flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) {
+            return Err("GPU has no compute shaders".into());
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ae gpu3d"),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .map_err(|e| format!("no GPU device: {e}"))?;
+        let info = adapter.get_info();
+        Ok(Self::with_device(device, queue, format!("{} ({:?})", info.name, info.backend)))
+    }
+
+    fn with_device(device: wgpu::Device, queue: wgpu::Queue, adapter_name: String) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ae scene"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("scene.wgsl").into()),
+        });
+        let storage = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ae scene"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                storage(1),
+                storage(2),
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ae scene"),
+            bind_group_layouts: &[Some(&bind_layout)],
+            immediate_size: 0,
+        });
+        let vertex_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2];
+        let instance_attrs = wgpu::vertex_attr_array![
+            4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4,
+            8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Uint32
+        ];
+        let make = |cull: Option<wgpu::Face>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("ae scene"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<VertexRaw>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &vertex_attrs,
+                        }),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<InstanceRaw>() as u64,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &instance_attrs,
+                        }),
+                    ],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(gbuffer::COLOR_FORMAT.into()), Some(gbuffer::NORMAL_FORMAT.into())],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: cull,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: gbuffer::DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipe_cull = make(Some(wgpu::Face::Back));
+        let pipe_double = make(None);
+        let buf = |label, size, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+        };
+        let globals = buf(
+            "ae globals",
+            std::mem::size_of::<Globals>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let storage_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        let lights_buf = buf("ae lights", (MAX_LIGHTS * std::mem::size_of::<LightRaw>()) as u64, storage_usage);
+        let materials_cap = 64;
+        let materials_buf =
+            buf("ae materials", (materials_cap * std::mem::size_of::<MaterialRaw>()) as u64, storage_usage);
+        let instances_cap = 256;
+        let instances_buf = buf(
+            "ae instances",
+            (instances_cap * std::mem::size_of::<InstanceRaw>()) as u64,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        );
+        let bind = Self::make_bind(&device, &bind_layout, &globals, &lights_buf, &materials_buf);
+        let ascii = AsciiPass::new(&device);
+        Self {
+            device,
+            queue,
+            adapter_name,
+            camera: Camera3D::default(),
+            lights: vec![Light::Directional { dir: Vec3::new(-0.5, -1.0, -0.6).normalize(), color: Vec3::ONE }],
+            ambient: Vec3::splat(0.15),
+            stats: Stats::default(),
+            view: Rect::new(0, 0, 1, 1),
+            sub: (1, 1),
+            size: (1, 1),
+            pixel_aspect: 1.0,
+            clear: Vec3::ZERO,
+            targets: None,
+            pipe_cull,
+            pipe_double,
+            bind_layout,
+            globals,
+            lights_buf,
+            materials_buf,
+            materials_cap,
+            instances_buf,
+            instances_cap,
+            bind,
+            meshes: Vec::new(),
+            instances: Vec::new(),
+            materials: Vec::new(),
+            draws: Vec::new(),
+            ascii,
+        }
+    }
+
+    fn make_bind(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        globals: &wgpu::Buffer,
+        lights: &wgpu::Buffer,
+        materials: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ae scene"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: lights.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: materials.as_entire_binding() },
+            ],
+        })
+    }
+
+    /// The GPU in use, e.g. "Mesa Intel(R) UHD Graphics 620 (Gl)".
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    /// Put a mesh on the GPU. Keep the id; draw it any number of times.
+    pub fn upload(&mut self, mesh: &Mesh) -> MeshId {
+        use wgpu::util::DeviceExt;
+        let verts: Vec<VertexRaw> = mesh
+            .vertices
+            .iter()
+            .map(|v| VertexRaw {
+                pos: v.pos.to_array(),
+                normal: v.normal.to_array(),
+                color: v.color.to_array(),
+                uv: v.uv.to_array(),
+            })
+            .collect();
+        let n = verts.len() as u32;
+        // Drop triangles with bad indices instead of letting the GPU read garbage.
+        let indices: Vec<u32> =
+            mesh.indices.as_chunks::<3>().0.iter().filter(|t| t.iter().all(|&i| i < n)).flatten().copied().collect();
+        let dummy = [VertexRaw::zeroed()];
+        let vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ae mesh vertices"),
+            contents: bytemuck::cast_slice(if verts.is_empty() { &dummy } else { &verts }),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let idx_contents: &[u32] = if indices.is_empty() { &[0, 0, 0] } else { &indices };
+        let ibuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ae mesh indices"),
+            contents: bytemuck::cast_slice(idx_contents),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        self.meshes.push(GpuMesh { vertices, indices: ibuf, index_count: indices.len() as u32 });
+        MeshId(self.meshes.len() as u32 - 1)
+    }
+
+    /// Size the G-buffer for `view` at `sub` pixels per cell (`cell_aspect`
+    /// = cell width / height). Cheap when nothing changed.
+    pub fn fit(&mut self, view: Rect, sub: (u32, u32), cell_aspect: f32) {
+        let sub = (sub.0.max(1), sub.1.max(1));
+        let size = (view.w.max(1) as u32 * sub.0, view.h.max(1) as u32 * sub.1);
+        self.view = view;
+        self.sub = sub;
+        self.pixel_aspect = cell_aspect * sub.1 as f32 / sub.0 as f32;
+        if size != self.size || self.targets.is_none() {
+            self.size = size;
+            self.targets = Some(Targets::new(&self.device, size));
+        }
+    }
+
+    pub fn view(&self) -> Rect {
+        self.view
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Physical width / height of the G-buffer.
+    pub fn aspect(&self) -> f32 {
+        self.size.0 as f32 / self.size.1.max(1) as f32 * self.pixel_aspect
+    }
+
+    /// Start a frame.
+    pub fn begin(&mut self, background: Vec3) {
+        self.clear = background;
+        self.instances.clear();
+        self.materials.clear();
+        self.draws.clear();
+        self.stats = Stats::default();
+    }
+
+    /// Queue a mesh with a model transform.
+    pub fn draw(&mut self, mesh: MeshId, model: Mat4, material: &Material) {
+        self.draw_instanced(mesh, &[model], material);
+    }
+
+    /// Queue many copies of a mesh (grass, rocks, crowds) in one draw.
+    pub fn draw_instanced(&mut self, mesh: MeshId, models: &[Mat4], material: &Material) {
+        if models.is_empty() || mesh.0 as usize >= self.meshes.len() {
+            return;
+        }
+        let mat = self.materials.len() as u32;
+        self.materials.push(MaterialRaw::from(material));
+        let first = self.instances.len() as u32;
+        for m in models {
+            let n = Mat3::from_mat4(*m).inverse().transpose();
+            let c = |v: Vec3| [v.x, v.y, v.z, 0.0];
+            self.instances.push(InstanceRaw {
+                model: m.to_cols_array_2d(),
+                normal: [c(n.x_axis), c(n.y_axis), c(n.z_axis)],
+                material: mat,
+                _pad: [0; 3],
+            });
+        }
+        let tris = self.meshes[mesh.0 as usize].index_count as usize / 3;
+        self.stats.draws += 1;
+        self.stats.instances += models.len();
+        self.stats.triangles += tris * models.len();
+        self.draws.push(DrawCmd {
+            mesh,
+            first_instance: first,
+            count: models.len() as u32,
+            double_sided: material.double_sided,
+        });
+    }
+
+    fn upload_frame(&mut self) {
+        let (near, far) = self.camera.depth_range();
+        let lights: Vec<LightRaw> = self
+            .lights
+            .iter()
+            .take(MAX_LIGHTS)
+            .map(|l| match *l {
+                Light::Directional { dir, color } => {
+                    LightRaw { a: [dir.x, dir.y, dir.z, 0.0], b: [color.x, color.y, color.z, 0.0] }
+                }
+                Light::Point { pos, color, range } => {
+                    LightRaw { a: [pos.x, pos.y, pos.z, 1.0], b: [color.x, color.y, color.z, range] }
+                }
+            })
+            .collect();
+        let eye = self.camera.position;
+        let globals = Globals {
+            view_proj: self.camera.view_proj(self.aspect()).to_cols_array_2d(),
+            eye: [eye.x, eye.y, eye.z, 1.0],
+            ambient: [self.ambient.x, self.ambient.y, self.ambient.z, lights.len() as f32],
+            params: [near, far, 0.0, 0.0],
+            forward: self.camera.forward().extend(0.0).to_array(),
+        };
+        self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
+        if !lights.is_empty() {
+            self.queue.write_buffer(&self.lights_buf, 0, bytemuck::cast_slice(&lights));
+        }
+        let mut rebind = false;
+        if self.materials.len() > self.materials_cap {
+            self.materials_cap = self.materials.len().next_power_of_two();
+            self.materials_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ae materials"),
+                size: (self.materials_cap * std::mem::size_of::<MaterialRaw>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            rebind = true;
+        }
+        if !self.materials.is_empty() {
+            self.queue.write_buffer(&self.materials_buf, 0, bytemuck::cast_slice(&self.materials));
+        }
+        if self.instances.len() > self.instances_cap {
+            self.instances_cap = self.instances.len().next_power_of_two();
+            self.instances_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ae instances"),
+                size: (self.instances_cap * std::mem::size_of::<InstanceRaw>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !self.instances.is_empty() {
+            self.queue.write_buffer(&self.instances_buf, 0, bytemuck::cast_slice(&self.instances));
+        }
+        if rebind {
+            self.bind =
+                Self::make_bind(&self.device, &self.bind_layout, &self.globals, &self.lights_buf, &self.materials_buf);
+        }
+    }
+
+    /// Record the scene pass into `encoder`.
+    fn encode_scene(&self, encoder: &mut wgpu::CommandEncoder) {
+        let t = self.targets.as_ref().expect("fit() before rendering");
+        let c = self.clear;
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ae scene"),
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &t.color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: c.x as f64, g: c.y as f64, b: c.z as f64, a: 0.0 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &t.normal_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &t.depth_view,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &self.bind, &[]);
+        let stride = std::mem::size_of::<InstanceRaw>() as u64;
+        for d in &self.draws {
+            let mesh = &self.meshes[d.mesh.0 as usize];
+            if mesh.index_count == 0 {
+                continue;
+            }
+            pass.set_pipeline(if d.double_sided { &self.pipe_double } else { &self.pipe_cull });
+            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            let start = d.first_instance as u64 * stride;
+            pass.set_vertex_buffer(1, self.instances_buf.slice(start..start + d.count as u64 * stride));
+            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..d.count);
+        }
+    }
+
+    /// Render the queued scene and read the G-buffer back as a [`Raster`]
+    /// (for the CPU ASCII converter, tests and screenshots).
+    pub fn render_raster(&mut self) -> Result<Raster, String> {
+        self.upload_frame();
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.encode_scene(&mut encoder);
+        let t = self.targets.as_ref().unwrap();
+        let readback = t.encode_readback(&self.device, &mut encoder);
+        self.queue.submit([encoder.finish()]);
+        readback.read(&self.device, self.pixel_aspect)
+    }
+
+    /// Render the queued scene and convert it to glyphs on the GPU, written
+    /// into `grid` at the fitted view. Empty pixels leave the grid as it is.
+    pub fn render_ascii(&mut self, grid: &mut Grid, style: &Style) -> Result<(), String> {
+        self.upload_frame();
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.encode_scene(&mut encoder);
+        let t = self.targets.as_ref().unwrap();
+        let n = self.ascii.encode(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &t.color_view,
+            &t.normal_view,
+            self.size,
+            self.pixel_aspect,
+            self.view,
+            style,
+        );
+        self.queue.submit([encoder.finish()]);
+        self.ascii.apply(&self.device, n, grid, self.view, style)
+    }
+
+    /// Convert any [`Raster`] (a picture, a CPU render) to glyphs on the GPU,
+    /// into `view` of `grid`. Same result as `ae_raster::ascii::draw`.
+    pub fn ascii_from_raster(
+        &mut self,
+        raster: &Raster,
+        grid: &mut Grid,
+        view: Rect,
+        style: &Style,
+    ) -> Result<(), String> {
+        let size = (raster.width() as u32, raster.height() as u32);
+        if size.0 == 0 || size.1 == 0 {
+            return Ok(());
+        }
+        let staging = Targets::new(&self.device, size);
+        staging.upload(&self.queue, raster);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let n = self.ascii.encode(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &staging.color_view,
+            &staging.normal_view,
+            size,
+            raster.pixel_aspect,
+            view,
+            style,
+        );
+        self.queue.submit([encoder.finish()]);
+        self.ascii.apply(&self.device, n, grid, view, style)
+    }
+
+    /// The ray through the center of a grid cell (mouse picking).
+    pub fn cell_ray(&self, cell: Point) -> Ray {
+        let rel = cell - self.view.pos();
+        let x = (rel.x as f32 + 0.5) / self.view.w.max(1) as f32 * 2.0 - 1.0;
+        let y = 1.0 - (rel.y as f32 + 0.5) / self.view.h.max(1) as f32 * 2.0;
+        self.camera.ray(ae_raster::glam::Vec2::new(x, y), self.aspect())
+    }
+
+    /// The grid cell showing a world point, if in front of the camera.
+    pub fn world_to_cell(&self, world: Vec3) -> Option<Point> {
+        let ndc = self.camera.project(world, self.aspect())?;
+        let x = (ndc.x + 1.0) / 2.0 * self.view.w as f32;
+        let y = (1.0 - ndc.y) / 2.0 * self.view.h as f32;
+        Some(self.view.pos() + Point::new(x.floor() as i32, y.floor() as i32))
+    }
+}

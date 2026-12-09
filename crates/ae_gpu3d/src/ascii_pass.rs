@@ -1,0 +1,297 @@
+//! Runs `ascii.wgsl`: G-buffer → one glyph per cell, read back as cells.
+
+use std::sync::Arc;
+
+use ae_core::{Cell, Grid, Point, Rect, Rgba};
+use ae_raster::ascii::{Background, ColorStyle, GlyphSet, Mode, Style};
+use bytemuck::{Pod, Zeroable};
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Params {
+    view: [i32; 4],
+    sub: [u32; 4],
+    f0: [f32; 4],
+    f1: [f32; 4],
+    mono: [f32; 4],
+    edge: [f32; 4],
+    counts: [u32; 4],
+    edge_glyphs: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug)]
+pub struct CellOut {
+    pub glyph: u32,
+    pub fg: u32,
+    pub bg: u32,
+    pub flags: u32,
+}
+
+/// Largest glyph sample grid the shader holds (sx × sy).
+const MAX_SAMPLES: usize = 64;
+
+pub struct AsciiPass {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    params: wgpu::Buffer,
+    ramp: wgpu::Buffer,
+    ramp_cap: usize,
+    glyphs: wgpu::Buffer,
+    glyphs_cap: usize,
+    glyph_key: Option<(usize, usize)>,
+    glyph_count: u32,
+    cells: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    cells_cap: usize,
+}
+
+fn storage_buf(device: &wgpu::Device, label: &str, bytes: usize, extra: wgpu::BufferUsages) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: bytes.max(16) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra,
+        mapped_at_creation: false,
+    })
+}
+
+impl AsciiPass {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ae ascii"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("ascii.wgsl").into()),
+        });
+        let tex = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let buf = |binding, read_only| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ae ascii"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                tex(1),
+                tex(2),
+                buf(3, true),
+                buf(4, true),
+                buf(5, false),
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ae ascii"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ae ascii"),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ae ascii params"),
+            size: std::mem::size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cells_cap = 1;
+        Self {
+            pipeline,
+            layout,
+            params,
+            ramp: storage_buf(device, "ae ascii ramp", 64 * 4, wgpu::BufferUsages::empty()),
+            ramp_cap: 64,
+            glyphs: storage_buf(device, "ae ascii glyphs", 16, wgpu::BufferUsages::empty()),
+            glyphs_cap: 4,
+            glyph_key: None,
+            glyph_count: 0,
+            cells: storage_buf(device, "ae ascii cells", 16, wgpu::BufferUsages::COPY_SRC),
+            readback: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ae ascii readback"),
+                size: 16,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            cells_cap,
+        }
+    }
+
+    fn upload_glyphs(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, set: &Arc<GlyphSet>) -> bool {
+        if set.sx * set.sy > MAX_SAMPLES {
+            return false;
+        }
+        let key = (Arc::as_ptr(set) as usize, set.len());
+        if self.glyph_key == Some(key) {
+            return true;
+        }
+        let mut data: Vec<f32> = vec![set.sx as f32, set.sy as f32, set.max_mean(), 0.0];
+        for (ch, cov, mean) in set.entries() {
+            data.push(f32::from_bits(ch as u32));
+            data.push(mean);
+            data.extend_from_slice(cov);
+        }
+        if data.len() > self.glyphs_cap {
+            self.glyphs_cap = data.len().next_power_of_two();
+            self.glyphs = storage_buf(device, "ae ascii glyphs", self.glyphs_cap * 4, wgpu::BufferUsages::empty());
+        }
+        queue.write_buffer(&self.glyphs, 0, bytemuck::cast_slice(&data));
+        self.glyph_key = Some(key);
+        self.glyph_count = set.len() as u32;
+        true
+    }
+
+    /// Record the pass; returns the number of cells it will produce.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        normal: &wgpu::TextureView,
+        raster_size: (u32, u32),
+        pixel_aspect: f32,
+        view: Rect,
+        style: &Style,
+    ) -> usize {
+        let (cols, rows) = (view.w.max(0) as u32, view.h.max(0) as u32);
+        let n = (cols * rows) as usize;
+        if n == 0 {
+            return 0;
+        }
+        let sx = (raster_size.0 / cols).max(1);
+        let sy = (raster_size.1 / rows).max(1);
+        let mut mode = style.mode;
+        if mode == Mode::Shapes {
+            let ok = style.glyphs.as_ref().is_some_and(|g| self.upload_glyphs(device, queue, g));
+            if !ok {
+                mode = Mode::Ramp;
+            }
+        }
+        let ramp: Vec<u32> = style.ramp.iter().map(|&c| c as u32).collect();
+        if ramp.len() > self.ramp_cap {
+            self.ramp_cap = ramp.len().next_power_of_two();
+            self.ramp = storage_buf(device, "ae ascii ramp", self.ramp_cap * 4, wgpu::BufferUsages::empty());
+        }
+        if !ramp.is_empty() {
+            queue.write_buffer(&self.ramp, 0, bytemuck::cast_slice(&ramp));
+        }
+        let (color_style, mono) = match style.color {
+            ColorStyle::Full => (0u32, Rgba::WHITE),
+            ColorStyle::Mono(c) => (1, c),
+            ColorStyle::Gray => (2, Rgba::WHITE),
+        };
+        let (bg_kind, shade) = match style.background {
+            Background::Keep => (0u32, 0.0),
+            Background::Solid(_) => (1, 0.0),
+            Background::Shade(k) => (2, k),
+        };
+        let flags = (style.dither as u32) | (color_style << 1) | (bg_kind << 3);
+        let edge = style.edge_color.map_or([0.0; 4], |c| [c.r as f32, c.g as f32, c.b as f32, 1.0]);
+        let params = Params {
+            view: [view.x, view.y, cols as i32, rows as i32],
+            sub: [sx, sy, mode.index() as u32, flags],
+            f0: [style.exposure, style.gamma, style.edge_threshold, style.edge_fill],
+            f1: [style.min_coverage, style.dot_threshold, style.shape_contrast, pixel_aspect],
+            mono: [mono.r as f32, mono.g as f32, mono.b as f32, shade],
+            edge,
+            counts: [ramp.len() as u32, raster_size.0, raster_size.1, self.glyph_count],
+            edge_glyphs: style.edge_glyphs.map(|c| c as u32),
+        };
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        if n > self.cells_cap {
+            self.cells_cap = n.next_power_of_two();
+            let bytes = self.cells_cap * std::mem::size_of::<CellOut>();
+            self.cells = storage_buf(device, "ae ascii cells", bytes, wgpu::BufferUsages::COPY_SRC);
+            self.readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ae ascii readback"),
+                size: bytes as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+        }
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ae ascii"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(color) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(normal) },
+                wgpu::BindGroupEntry { binding: 3, resource: self.ramp.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: self.glyphs.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: self.cells.as_entire_binding() },
+            ],
+        });
+        {
+            let mut pass = encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ae ascii"), timestamp_writes: None });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(cols.div_ceil(8), rows.div_ceil(8), 1);
+        }
+        let bytes = (n * std::mem::size_of::<CellOut>()) as u64;
+        encoder.copy_buffer_to_buffer(&self.cells, 0, &self.readback, 0, bytes);
+        n
+    }
+
+    /// After submit: read the cells and write them into `grid` at `view`.
+    pub fn apply(
+        &self,
+        device: &wgpu::Device,
+        n: usize,
+        grid: &mut Grid,
+        view: Rect,
+        style: &Style,
+    ) -> Result<(), String> {
+        if let Background::Solid(bg) = style.background {
+            grid.fill(view, Cell::new(' ', Rgba::WHITE, bg));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let bytes = (n * std::mem::size_of::<CellOut>()) as u64;
+        self.readback.map_async(wgpu::MapMode::Read, ..bytes, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+        {
+            let data = self.readback.get_mapped_range(..bytes).map_err(|e| e.to_string())?;
+            let cells: &[CellOut] = bytemuck::cast_slice(&data);
+            let cols = view.w.max(1) as usize;
+            for (i, c) in cells.iter().enumerate() {
+                if c.flags & 1 == 0 {
+                    continue;
+                }
+                let p = view.pos() + Point::new((i % cols) as i32, (i / cols) as i32);
+                let unpack = |v: u32| Rgba::new(v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8);
+                grid.put(p, char::from_u32(c.glyph).unwrap_or(' '), unpack(c.fg), unpack(c.bg));
+            }
+        }
+        self.readback.unmap();
+        Ok(())
+    }
+}

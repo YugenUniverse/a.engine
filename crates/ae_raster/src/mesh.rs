@@ -5,7 +5,7 @@
 use std::f32::consts::{PI, TAU};
 use std::path::Path;
 
-use glam::{Mat3, Mat4, Vec3};
+use glam::{Mat3, Mat4, Vec2, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Vertex {
@@ -13,11 +13,18 @@ pub struct Vertex {
     pub normal: Vec3,
     /// Per-vertex color, multiplied with the material color (white = none).
     pub color: Vec3,
+    /// Texture coordinates (0..1 across a texture, repeating beyond).
+    pub uv: Vec2,
 }
 
 impl Vertex {
     pub fn new(pos: Vec3, normal: Vec3) -> Self {
-        Self { pos, normal, color: Vec3::ONE }
+        Self { pos, normal, color: Vec3::ONE, uv: Vec2::ZERO }
+    }
+
+    pub fn with_uv(mut self, uv: Vec2) -> Self {
+        self.uv = uv;
+        self
     }
 }
 
@@ -135,7 +142,9 @@ impl Mesh {
         for (n, up, right) in faces {
             let base = m.vertices.len() as u32;
             for (u, v) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                m.vertices.push(Vertex::new((n + right * u + up * v) * h, n));
+                m.vertices.push(
+                    Vertex::new((n + right * u + up * v) * h, n).with_uv(Vec2::new((u + 1.0) / 2.0, (1.0 - v) / 2.0)),
+                );
             }
             m.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
         }
@@ -149,7 +158,9 @@ impl Mesh {
         for j in 0..=div {
             for i in 0..=div {
                 let (u, v) = (i as f32 / div as f32 - 0.5, j as f32 / div as f32 - 0.5);
-                m.vertices.push(Vertex::new(Vec3::new(u * size, 0.0, v * size), Vec3::Y));
+                m.vertices.push(
+                    Vertex::new(Vec3::new(u * size, 0.0, v * size), Vec3::Y).with_uv(Vec2::new(u + 0.5, v + 0.5)),
+                );
             }
         }
         grid_indices(&mut m.indices, div, div);
@@ -165,7 +176,9 @@ impl Mesh {
             for i in 0..=seg {
                 let th = TAU * i as f32 / seg as f32;
                 let n = Vec3::new(phi.sin() * th.cos(), phi.cos(), -phi.sin() * th.sin());
-                m.vertices.push(Vertex::new(n * radius, n));
+                m.vertices.push(
+                    Vertex::new(n * radius, n).with_uv(Vec2::new(i as f32 / seg as f32, j as f32 / rings as f32)),
+                );
             }
         }
         grid_indices(&mut m.indices, seg, rings);
@@ -182,7 +195,10 @@ impl Mesh {
                 let th = TAU * i as f32 / seg as f32;
                 let dir = Vec3::new(th.cos(), 0.0, -th.sin());
                 let n = dir * a.cos() - Vec3::Y * a.sin();
-                m.vertices.push(Vertex::new(dir * major + n * minor, n));
+                m.vertices.push(
+                    Vertex::new(dir * major + n * minor, n)
+                        .with_uv(Vec2::new(i as f32 / seg as f32, j as f32 / sides as f32)),
+                );
             }
         }
         grid_indices(&mut m.indices, seg, sides);
@@ -199,16 +215,21 @@ impl Mesh {
             for i in 0..=seg {
                 let th = TAU * i as f32 / seg as f32;
                 let n = Vec3::new(th.cos(), 0.0, -th.sin());
-                m.vertices.push(Vertex::new(n * radius + Vec3::Y * y, n));
+                m.vertices
+                    .push(Vertex::new(n * radius + Vec3::Y * y, n).with_uv(Vec2::new(i as f32 / seg as f32, j as f32)));
             }
         }
         grid_indices(&mut m.indices, seg, 1);
         for (y, n) in [(h, Vec3::Y), (-h, Vec3::NEG_Y)] {
             let c = m.vertices.len() as u32;
-            m.vertices.push(Vertex::new(Vec3::Y * y, n));
+            m.vertices.push(Vertex::new(Vec3::Y * y, n).with_uv(Vec2::splat(0.5)));
             for i in 0..=seg {
                 let th = TAU * i as f32 / seg as f32;
-                m.vertices.push(Vertex::new(Vec3::new(th.cos() * radius, y, -th.sin() * radius), n));
+                let (c, sn) = (th.cos(), th.sin());
+                m.vertices.push(
+                    Vertex::new(Vec3::new(c * radius, y, -sn * radius), n)
+                        .with_uv(Vec2::new(0.5 + c / 2.0, 0.5 + sn / 2.0)),
+                );
             }
             for i in 0..seg {
                 let (a, b) = (c + 1 + i, c + 2 + i);
@@ -220,12 +241,13 @@ impl Mesh {
 
     // ----- OBJ ---------------------------------------------------------------------
 
-    /// Parse Wavefront OBJ text: `v`, `vn`, `f` (any polygon, `v`, `v/t`,
+    /// Parse Wavefront OBJ text: `v`, `vt`, `vn`, `f` (any polygon, `v`, `v/t`,
     /// `v//n`, `v/t/n`, negative indices). Other lines are ignored. Missing
     /// normals are computed smooth.
     pub fn from_obj(text: &str) -> Result<Self, String> {
         let mut pos: Vec<Vec3> = Vec::new();
         let mut nor: Vec<Vec3> = Vec::new();
+        let mut tex: Vec<Vec2> = Vec::new();
         let mut m = Mesh::default();
         let mut missing_normals = false;
         let mut cache = std::collections::HashMap::new();
@@ -242,6 +264,11 @@ impl Mesh {
                     }
                     let v = Vec3::new(c[0], c[1], c[2]);
                     if tag == "v" { pos.push(v) } else { nor.push(v.normalize_or_zero()) }
+                }
+                Some("vt") => {
+                    let c: Vec<f32> =
+                        it.take(2).map(|s| s.parse().map_err(|_| err("bad number"))).collect::<Result<_, _>>()?;
+                    tex.push(Vec2::new(c.first().copied().unwrap_or(0.0), 1.0 - c.get(1).copied().unwrap_or(0.0)));
                 }
                 Some("f") => {
                     let mut poly = Vec::new();
@@ -261,12 +288,14 @@ impl Mesh {
                             }
                         };
                         let vi = resolve(parts.next(), pos.len())?.ok_or_else(|| err("face without vertex"))?;
-                        let _t = parts.next();
+                        let ti = resolve(parts.next(), tex.len())?;
                         let ni = resolve(parts.next(), nor.len())?;
                         missing_normals |= ni.is_none();
-                        let key = (vi, ni);
+                        let key = (vi, ti, ni);
                         let id = *cache.entry(key).or_insert_with(|| {
-                            m.vertices.push(Vertex::new(pos[vi], ni.map(|n| nor[n]).unwrap_or(Vec3::ZERO)));
+                            let n = ni.map(|n| nor[n]).unwrap_or(Vec3::ZERO);
+                            let uv = ti.map(|t| tex[t]).unwrap_or(Vec2::ZERO);
+                            m.vertices.push(Vertex::new(pos[vi], n).with_uv(uv));
                             m.vertices.len() as u32 - 1
                         });
                         poly.push(id);

@@ -13,7 +13,8 @@ how cameras and zoom work (2D now, 3D in M3).
 cargo run --example hello                 # GPU window (terminal if there is no display)
 cargo run --example colors                # colors, box styles, blocks, braille
 cargo run --example rogue_demo            # playable roguelike (M2 showcase)
-cargo run --release --example ascii_shader [model.obj]   # 3D scene in every ASCII mode (M3)
+cargo run --release --example ascii_shader [model.obj]   # 3D scene in every ASCII mode, GPU by default (g: CPU)
+cargo run --release --example bench3d                    # CPU vs GPU 3D → ASCII timings
 cargo run --release --example donut3d     # the classic spinning donut
 cargo run --release -p ae_cli -- convert photo.jpg --mode edges   # image → ASCII art
 cargo run --example hello -- --term       # force the terminal
@@ -35,6 +36,7 @@ In any game, Ctrl + wheel or Ctrl + `=` / `-` / `0` changes the font zoom in the
 - Drag to orbit, use the wheel to zoom, and hover to pick an object.
 - `1`–`6` switch the mode: ramp, edges, half blocks, quadrants, braille, shapes.
 - `c` color, `b` background, `d` dither, `[` `]` edge sensitivity, `e` / `E` exposure, `o` orthographic.
+- `g` switches between the GPU renderer (default) and the CPU reference.
 
 `ae convert` (see `ae help`): writes `.txt`, `.ans` (ANSI colors) or `.png`, or prints to the terminal.
 
@@ -60,6 +62,7 @@ In any game, Ctrl + wheel or Ctrl + `=` / `-` / `0` changes the font zoom in the
 | `crates/ae_render` | `Backend` trait; GPU window (wgpu + winit, CRT post pass); diffing terminal backend; headless backend |
 | `crates/ae_app` | `Game` trait, `Ctx` (time, input, post FX, zoom), frame loop, backend selection, grid that follows the window |
 | `crates/ae_rogue` | symmetric shadowcasting FOV, colored lights, A*, Dijkstra maps (chase/flee), BSP / cave / drunkard map generators |
+| `crates/ae_gpu3d` | wgpu 3D renderer (`Gpu3D`): meshes on the GPU, instanced draws, G-buffer, the ASCII pass as a compute shader (all modes, tested against `ae_raster`) |
 | `crates/ae_raster` | software 3D rasterizer (`Renderer3D`, depth/normal buffers, lights), `Camera3D` + `Orbit` + picking, meshes (primitives, OBJ), raster → glyph converters (ramp, edges, half/quadrant blocks, braille, shape matching), image conversion |
 | `tools/ae_cli` | `ae convert`: images → ASCII art (terminal, .txt, .ans, .png) |
 | `crates/ae_fx` | particles (sparks, blood, smoke, embers, magic), easing + `Tween`, trauma screen shake, smooth noise + flicker |
@@ -70,7 +73,7 @@ In any game, Ctrl + wheel or Ctrl + `=` / `-` / `0` changes the font zoom in the
 - [x] M1: GPU backend (wgpu, font atlas, TTF / CP437 / 8×8 fonts, procedural glyphs, CRT post FX), `colors`
 - [x] M2: roguelike toolkit (FOV, lighting, pathfinding, particles, camera + zoom) + `rogue_demo`
 - [x] M3: raster → ASCII (3D rasterizer, camera, ramps, edge glyphs, shape matching, blocks, braille) + `ascii_shader`, `donut3d`, `ae convert`
-- [ ] M4: GPU 3D pipeline + ASCII art direction (textures, lights, shadows, glow, per-material glyphs, no shimmer) + `night_garden`
+- [ ] M4 (in progress: the GPU renderer and ASCII pass are done): GPU 3D pipeline + ASCII art direction (textures, lights, shadows, glow, per-material glyphs, no shimmer) + `night_garden`
 - [ ] M5: assets & animation (glTF, skeletal animation, instanced grass/foliage, hot reload)
 - [ ] M6: world & scene architecture (ECS, prefabs, terrain, streaming, culling)
 - [ ] M7: physics & gameplay (rapier, character controller, navmesh, AI, input actions, camera rigs)
