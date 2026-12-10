@@ -7,6 +7,8 @@
 (entities: [
     (
         name: "waymarker",
+        // Stands on the terrain wherever it's placed.
+        components: { "OnGround": () },
         children: [
             // The post: a stone cylinder, its glyphs following the curve.
             (

@@ -4,8 +4,16 @@
 //! height and normal anywhere on it (to stand figures, grass and props on
 //! the ground, or keep a camera above it), and the GPU ground field takes
 //! it so its light follows the hills.
+//!
+//! Terrain surfaces: [`Heightmap::splat_mesh`] writes up to four layer
+//! weights (grass, dirt, rock, sand…) into the mesh's vertex colors, from
+//! any rule (height, slope, noise, a painted map); a material with
+//! [`crate::Splat`] layers then gives each glyph cell one layer's glyphs and
+//! color, so the boundary between grass and rock reads in the glyphs.
+//! Holes ([`Heightmap::dig`]) leave the mesh open for wells, pits and cave
+//! mouths.
 
-use glam::{Vec2, Vec3};
+use glam::{Vec2, Vec3, Vec4};
 
 use crate::mesh::Mesh;
 
@@ -19,6 +27,9 @@ pub struct Heightmap {
     pub resolution: u32,
     /// Row-major heights, z rows of x samples.
     pub heights: Vec<f32>,
+    /// Holes, one per sample like `heights` (empty = none): the mesh leaves
+    /// out every quad touching one ([`Heightmap::dig`]).
+    pub holes: Vec<bool>,
 }
 
 impl Heightmap {
@@ -29,7 +40,35 @@ impl Heightmap {
         let step = size / (n - 1) as f32;
         let heights =
             (0..n * n).map(|i| f(origin.x + (i % n) as f32 * step, origin.y + (i / n) as f32 * step)).collect();
-        Self { origin, size, resolution: n, heights }
+        Self { origin, size, resolution: n, heights, holes: Vec::new() }
+    }
+
+    /// Open a round hole of `radius` around world `x`, `z` (a well, a pit,
+    /// a cave mouth). The heights stay, so the rim keeps its shape.
+    pub fn dig(&mut self, x: f32, z: f32, radius: f32) {
+        let n = self.resolution as usize;
+        if self.holes.len() != n * n {
+            self.holes = vec![false; n * n];
+        }
+        let step = self.step();
+        let origin = self.origin;
+        for (i, hole) in self.holes.iter_mut().enumerate() {
+            let p = origin + Vec2::new((i % n) as f32, (i / n) as f32) * step;
+            if p.distance(Vec2::new(x, z)) <= radius {
+                *hole = true;
+            }
+        }
+    }
+
+    /// Is there a hole at world `x`, `z` (the nearest sample)?
+    pub fn is_hole(&self, x: f32, z: f32) -> bool {
+        if self.holes.is_empty() {
+            return false;
+        }
+        let n = self.resolution as i64;
+        let g = ((Vec2::new(x, z) - self.origin) / self.step()).round();
+        let (i, j) = (g.x as i64, g.y as i64);
+        (0..n).contains(&i) && (0..n).contains(&j) && self.holes[(j * n + i) as usize]
     }
 
     /// World distance between neighbouring samples.
@@ -76,10 +115,56 @@ impl Heightmap {
             v.pos.z += center.y;
             v.pos.y = self.height_at(v.pos.x, v.pos.z);
         }
+        if !self.holes.is_empty() {
+            let open: Vec<bool> = m.vertices.iter().map(|v| self.is_hole(v.pos.x, v.pos.z)).collect();
+            let kept: Vec<u32> = m
+                .indices
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .filter(|t| !t.iter().any(|&i| open[i as usize]))
+                .flatten()
+                .copied()
+                .collect();
+            m.indices = kept;
+        }
         m.compute_normals(true);
         m
     }
+
+    /// The ground mesh with terrain layer weights in its vertex colors, for
+    /// a material with [`crate::Splat`] layers. `weights(position, normal)`
+    /// gives the four layers' weights (normalized here; all zero means the
+    /// first layer): rules by height (`position.y`), slope (`normal.y`,
+    /// 1 flat, 0 a cliff), noise or a painted map.
+    pub fn splat_mesh(&self, div: u32, weights: impl Fn(Vec3, Vec3) -> Vec4) -> Mesh {
+        let mut m = self.mesh(div);
+        for v in &mut m.vertices {
+            v.color = splat_color(weights(v.pos, v.normal));
+        }
+        m
+    }
 }
+
+/// Four layer weights as a vertex color for [`crate::Splat`]: normalized,
+/// the first layer implied (`1 - r - g - b`).
+pub fn splat_color(w: Vec4) -> Vec3 {
+    let w = w.max(Vec4::ZERO);
+    let sum = w.x + w.y + w.z + w.w;
+    if sum <= 1e-6 {
+        return Vec3::ZERO;
+    }
+    Vec3::new(w.y, w.z, w.w) / sum
+}
+
+/// 0 below `lo`, 1 above `hi`, smooth between: for splat rules
+/// (`smooth_band(n.y, 0.6, 0.8)` = flat enough for grass).
+pub fn smooth_band(x: f32, lo: f32, hi: f32) -> f32 {
+    let t = ((x - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+impl Heightmap {}
 
 #[cfg(test)]
 mod tests {
@@ -107,5 +192,36 @@ mod tests {
             assert!((v.pos.y - h.height_at(v.pos.x, v.pos.z)).abs() < 1e-5);
             assert!(v.normal.y > 0.0);
         }
+    }
+
+    #[test]
+    fn holes_leave_the_mesh_open() {
+        let mut h = Heightmap::from_fn(Vec2::ZERO, 10.0, 41, |_, _| 0.0);
+        let whole = h.mesh(20).triangle_count();
+        h.dig(1.0, -2.0, 1.0);
+        assert!(h.is_hole(1.0, -2.0) && h.is_hole(1.5, -2.0) && !h.is_hole(3.0, -2.0));
+        let m = h.mesh(20);
+        assert!(m.triangle_count() < whole);
+        // No triangle reaches into the hole.
+        for t in m.indices.as_chunks::<3>().0 {
+            for &i in t {
+                let p = m.vertices[i as usize].pos;
+                assert!(Vec2::new(p.x - 1.0, p.z + 2.0).length() > 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn splat_weights_go_in_vertex_colors() {
+        // Rock where it is steep, grass where flat.
+        let h = Heightmap::from_fn(Vec2::ZERO, 10.0, 41, |x, _| if x > 0.0 { x * 2.0 } else { 0.0 });
+        let m = h.splat_mesh(20, |_, n| {
+            let flat = smooth_band(n.y, 0.6, 0.9);
+            Vec4::new(flat, 0.0, 1.0 - flat, 0.0)
+        });
+        let at = |x: f32| m.vertices.iter().find(|v| (v.pos.x - x).abs() < 0.01 && v.pos.z.abs() < 0.01).unwrap().color;
+        assert_eq!(at(-3.0), Vec3::ZERO, "flat: all first layer");
+        assert!((at(3.0) - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-4, "steep: the third layer");
+        assert_eq!(splat_color(Vec4::new(1.0, 1.0, 0.0, 2.0)), Vec3::new(0.25, 0.0, 0.5));
     }
 }

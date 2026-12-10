@@ -24,6 +24,8 @@ pub use glam;
 pub use serde;
 pub use lighting::{Fog, Shadow, ShadowMap};
 pub use mesh::{Mesh, Vertex};
-pub use render::{FieldSurface, GlyphMapping, GlyphSetId, Light, Material, Raster, Renderer3D, Stats, SurfaceGlyphs};
-pub use terrain::Heightmap;
+pub use render::{
+    FieldSurface, GlyphMapping, GlyphSetId, Light, Material, Raster, Renderer3D, Splat, SplatLayer, Stats, SurfaceGlyphs,
+};
+pub use terrain::{Heightmap, smooth_band, splat_color};
 pub use texture::{Texture, TextureId};

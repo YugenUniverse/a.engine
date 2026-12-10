@@ -164,6 +164,12 @@ struct MaterialRaw {
     /// Field surfaces: rgb = color reflected from the sky (water); w = 1:
     /// no fog.
     surf: [f32; 4],
+    /// Terrain layers: rgb = color, w = first glyph layer.
+    splat: [[f32; 4]; 4],
+    /// Glyph count per terrain layer (all 0: no splat).
+    splat_n: [f32; 4],
+    /// Gain per terrain layer.
+    splat_g: [f32; 4],
 }
 
 /// Where a material's glyph set lives and how big UV units are.
@@ -178,7 +184,9 @@ struct GlyphFit {
 }
 
 impl MaterialRaw {
-    fn from(m: &Material, fit: Option<GlyphFit>) -> Self {
+    /// `layers`: each splat layer's glyph range (first, count), if its set
+    /// is registered.
+    fn from(m: &Material, fit: Option<GlyphFit>, layers: [Option<(u32, u32)>; 4]) -> Self {
         let mut raw = Self {
             color: [m.color.x, m.color.y, m.color.z, m.specular],
             emissive: [m.emissive.x, m.emissive.y, m.emissive.z, m.shininess],
@@ -207,8 +215,22 @@ impl MaterialRaw {
             glyph_uv: [0.0; 4],
             ink: [0.0; 4],
             paper: [0.0; 4],
+            splat: [[0.0; 4]; 4],
+            splat_n: [0.0; 4],
+            splat_g: [0.0; 4],
         };
         raw.surf[3] = if m.fog { 0.0 } else { 1.0 };
+        if let Some(splat) = &m.splat {
+            for (k, layer) in splat.layers.iter().enumerate() {
+                let color = layer.map_or(Vec3::ONE, |l| l.color);
+                let (first, count) = layers[k].unwrap_or((0, 0));
+                raw.splat[k] = [color.x, color.y, color.z, first as f32];
+                // A layer always counts (at least 1), so splat is on even
+                // without glyphs; 0.5 marks "use the material's own set".
+                raw.splat_n[k] = if count > 0 { count as f32 } else { 0.5 };
+                raw.splat_g[k] = layer.map_or(1.0, |l| l.gain);
+            }
+        }
         let (Some(sg), Some(f)) = (m.glyphs, fit) else { return raw };
         let size = sg.size.max(1e-6);
         let cell = (size * f.aspect, size);
@@ -1034,7 +1056,10 @@ impl Gpu3D {
             let px_scale = self.size.1 as f32 / self.out_size.1.max(1) as f32;
             GlyphFit { first, count, aspect, uv_world, px_scale }
         });
-        self.materials.push(MaterialRaw::from(material, fit));
+        let layers = material.splat.map_or([None; 4], |s| {
+            s.layers.map(|l| l.and_then(|l| self.glyph_atlas.range(l.set)).map(|(first, count, _)| (first, count)))
+        });
+        self.materials.push(MaterialRaw::from(material, fit, layers));
         let first = self.instances.len() as u32;
         for m in models {
             let n = Mat3::from_mat4(*m).inverse().transpose();

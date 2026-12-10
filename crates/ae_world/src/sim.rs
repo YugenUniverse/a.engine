@@ -44,7 +44,7 @@ impl Sim {
         let mut world = World::new();
         world.insert_resource(time);
         let mut post = Schedule::default();
-        post.add_systems(transform::propagate);
+        post.add_systems((crate::ground::stand_on_ground, transform::propagate).chain());
         let mut remember = Schedule::default();
         remember.add_systems(transform::remember_previous);
         Self {

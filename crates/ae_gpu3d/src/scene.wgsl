@@ -39,6 +39,9 @@ struct Mat {
     ink: vec4<f32>,       // rgb glyph color multiplier
     paper: vec4<f32>,     // rgb background multiplier, w = paper lit per pixel
     surf: vec4<f32>,      // field surfaces: rgb = sky color reflected (water); w = 1: no fog
+    splat: array<vec4<f32>, 4>, // terrain layers: rgb = color, w = first glyph layer
+    splat_n: vec4<f32>,   // glyph count per layer (0 everywhere: no splat; 0.5: the material's set)
+    splat_g: vec4<f32>,   // gain per layer
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -153,7 +156,8 @@ fn vs(v: VsIn) -> VsOut {
     o.clip = g.view_proj * world;
     o.world = world.xyz;
     o.normal = normal;
-    o.color = v.color * mats[v.mat].color.rgb;
+    // Terrain splatting reads the vertex color as layer weights.
+    o.color = select(v.color * mats[v.mat].color.rgb, v.color, splat_on(mats[v.mat]));
     o.uv = v.uv * mats[v.mat].uv.xy;
     o.mat = v.mat;
     o.local = v.pos * vec3<f32>(length(v.m0.xyz), length(v.m1.xyz), length(v.m2.xyz));
@@ -322,6 +326,36 @@ fn shade(world: vec3<f32>, n: vec3<f32>, base: vec3<f32>, m: Mat, wrap: f32) -> 
     return base * diffuse + spec * m.color.w + m.emissive.rgb;
 }
 
+fn splat_on(m: Mat) -> bool {
+    return dot(m.splat_n, vec4<f32>(1.0)) > 0.25;
+}
+
+// Terrain layer weights from a vertex color: rgb = layers 1..3, layer 0
+// takes what's left.
+fn splat_weights(c: vec3<f32>) -> vec4<f32> {
+    let w = max(c, vec3<f32>(0.0));
+    return vec4<f32>(max(1.0 - w.x - w.y - w.z, 0.0), w);
+}
+
+fn splat_blend(m: Mat, w: vec4<f32>) -> vec3<f32> {
+    let c = m.splat[0].rgb * w.x + m.splat[1].rgb * w.y + m.splat[2].rgb * w.z + m.splat[3].rgb * w.w;
+    return c / max(dot(w, vec4<f32>(1.0)), 1e-4);
+}
+
+// One layer by its weight: `r` (0..1, the same for a whole glyph cell)
+// falls in one layer's share.
+fn splat_pick(w: vec4<f32>, r: f32) -> u32 {
+    let total = max(dot(w, vec4<f32>(1.0)), 1e-4);
+    var acc = 0.0;
+    for (var k = 0u; k < 3u; k = k + 1u) {
+        acc = acc + w[k] / total;
+        if (r < acc) {
+            return k;
+        }
+    }
+    return 3u;
+}
+
 fn hash2(p: vec2<f32>) -> f32 {
     let q = fract(p * vec2<f32>(0.1031, 0.1030));
     let r = q + dot(q, q.yx + 33.33);
@@ -377,6 +411,9 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     let uy = dpdy(i.uv);
     let nx = dpdx(n);
     let ny = dpdy(n);
+    let cx = dpdx(i.color);
+    let cy = dpdy(i.color);
+    let splat = splat_on(m);
     if (t.a < m.uv.z) {
         discard;
     }
@@ -385,7 +422,15 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     // light loops are compiled once: a smaller shader runs more pixels at a
     // time, which matters more than anything else with many lights.
     let glyphs = g.glyph.x > 0.5 && m.glyph2.z > 0.5;
-    let pixel_base = i.color * t.rgb;
+    var pixel_base = i.color * t.rgb;
+    if (splat) {
+        // Between glyphs the layers blend smoothly.
+        pixel_base = splat_blend(m, splat_weights(i.color)) * m.color.rgb * t.rgb;
+    }
+    // The glyph set and gain (a terrain layer's, with splat).
+    var g_first = m.glyph2.x;
+    var g_count = m.glyph2.y;
+    var g_gain = m.glyph.w;
     var cell = vec2<f32>(0.0);
     var wc = i.world;
     var nc = n;
@@ -412,7 +457,19 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
         wc = i.world + wx * s.x + wy * s.y;
         let uc = i.uv + ux * s.x + uy * s.y;
         nc = normalize(n + nx * s.x + ny * s.y);
-        base_c = i.color * textureSampleGrad(tex, samp, uc, ux, uy).rgb;
+        let tc = textureSampleGrad(tex, samp, uc, ux, uy).rgb;
+        base_c = i.color * tc;
+        if (splat) {
+            // One layer per glyph cell, by the weights at its center.
+            let wc_w = splat_weights(i.color + cx * s.x + cy * s.y);
+            let k = splat_pick(wc_w, hash2(cell + vec2<f32>(17.3, 5.9)));
+            base_c = m.splat[k].rgb * m.color.rgb * tc;
+            if (m.splat_n[k] > 0.75) {
+                g_first = m.splat[k].w;
+                g_count = m.splat_n[k];
+            }
+            g_gain = m.splat_g[k];
+        }
         // Smooth paper: the paper between glyphs is lit per pixel, so it
         // shades with no steps at cell borders (a second lighting). Else it
         // takes the cell's light, below.
@@ -443,10 +500,10 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     if (glyphs) {
         // Brightness picks the glyph (sparse to dense), jitter varies it.
         // Glyphs take the cell's light (one color per glyph).
-        let count = max(m.glyph2.y, 1.0);
-        let b = clamp(dot(lit, vec3<f32>(0.299, 0.587, 0.114)) * m.glyph.w, 0.0, 1.0);
+        let count = max(g_count, 1.0);
+        let b = clamp(dot(lit, vec3<f32>(0.299, 0.587, 0.114)) * g_gain, 0.0, 1.0);
         let pick = b * (count - 1.0) + (hash2(cell) - 0.5) * m.glyph.z;
-        let idx = i32(m.glyph2.x + clamp(round(pick), 0.0, count - 1.0));
+        let idx = i32(g_first + clamp(round(pick), 0.0, count - 1.0));
         let cov = textureSampleGrad(glyph_tex, glyph_samp, fract(gp), idx, gx, gy).r;
         if (!paper_on) {
             // The cell's light, with the pixel's own texture color (the

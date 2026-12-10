@@ -6,6 +6,11 @@
 //! campfire with flames, embers and a flickering light, the ASCII cat by
 //! the fire, fireflies, and the grass field itself.
 //!
+//! The land is terrain: rolling hills with the windmill on a rise, the
+//! road graded flat across, a well dug into it, and four ground layers
+//! (soil, dirt, rock, moss) that mix glyph by glyph. Things stand on it
+//! with `OnGround`; the cart leans with the slope.
+//!
 //! The cart, its spoked wheels, the hook, the lantern and its flame are a
 //! hierarchy (each placed relative to its parent); so are the windmill's
 //! sails. Movement runs in fixed steps (60 Hz by default) and is drawn
@@ -36,14 +41,15 @@ use aengine::prelude::*;
 use aengine::raster::glam::Vec4;
 use aengine::raster::glam::{EulerRot, Quat, Vec2, Vec3};
 use aengine::raster::{
-    FlyCam, Fog, GlyphMapping, GlyphSetId, Light, Material, Mesh, Orbit, Shadow, SurfaceGlyphs, Texture, Vertex,
+    FlyCam, Fog, GlyphMapping, GlyphSetId, Heightmap, Light, Material, Mesh, Orbit, Shadow, Splat, SplatLayer,
+    SurfaceGlyphs, Texture, Vertex, smooth_band,
 };
 use aengine::world::prelude::{
     AnimationEvent, Animator, AsciiSpriteDraw, ChildOf, Component, Entity, FieldPusher, GlobalTransform, Hidden,
     Interpolated, LightSource, MeshDraw, MessageReader, ModelDraw, ParticleSource, Query, Res, ResMut, Resource, Sim,
     SpriteFieldDraw, Time, Transform, With, bevy_ecs, draw_world,
 };
-use aengine::world::prelude::{Children, Without, World};
+use aengine::world::prelude::{Children, IntoScheduleConfigs, OnGround, Terrain, Without, World};
 use aengine::world::render::WorldDraws;
 use aengine::world::serde::{Deserialize, Serialize};
 use aengine::world::{Prefab, SceneRegistry};
@@ -53,6 +59,8 @@ const ROAD: f32 = 5.0;
 const LAND: f32 = 13.5;
 const BLADES: usize = 120_000;
 const CAMP: Vec3 = Vec3::new(-2.1, 0.0, 1.9);
+/// The well, on level ground at the foot of the windmill's rise.
+const WELL: Vec3 = Vec3::new(-3.3, 0.0, -1.2);
 /// The cart's size (its parts are modelled at 1).
 const CART_SCALE: f32 = 1.5;
 const WHEEL: f32 = 0.32;
@@ -104,15 +112,21 @@ struct Flicker {
     phase: f32,
 }
 
-/// Walks at the cart's pace: `stride` is the clip's ground speed.
+/// Walks at the cart's pace (`stride` is the clip's ground speed),
+/// `ahead` metres in front of it along the road, on its own feet.
 #[derive(Component)]
 struct Walker {
     stride: f32,
+    ahead: f32,
 }
 
 /// Moved by the fixed step (gets `Interpolated` while interpolation is on).
 #[derive(Component)]
 struct Moving;
+
+/// The terrain's mesh (for the benchmark).
+#[derive(Component)]
+struct Land;
 
 /// A waymarker from the prefab file (reloaded from it by `l`, so not
 /// saved in the scene).
@@ -175,7 +189,20 @@ fn drive(time: Res<Time>, mut carts: Query<(&mut Cart, &mut Transform)>) {
         cart.angle += cart.speed / ROAD * time.delta();
         let a = cart.angle;
         t.translation = Vec3::new(ROAD * a.cos(), 0.0, ROAD * a.sin());
-        // Facing along the road (forward is -Z).
+        // Facing the way it goes: its forward (-Z) along the road's tangent
+        // (-sin a, cos a).
+        t.rotation = Quat::from_rotation_y(PI - a);
+    }
+}
+
+/// The walker keeps ahead of the cart on the road, facing the way they go
+/// (the figure faces +Z). It stands on the ground itself (`OnGround`), so
+/// its feet meet the land where it is, not where the cart's slope says.
+fn lead(carts: Query<&Cart>, mut walkers: Query<(&Walker, &mut Transform)>) {
+    let Some(cart) = carts.iter().next() else { return };
+    for (w, mut t) in &mut walkers {
+        let a = cart.angle + w.ahead / ROAD;
+        t.translation = Vec3::new(ROAD * a.cos(), 0.0, ROAD * a.sin());
         t.rotation = Quat::from_rotation_y(-a);
     }
 }
@@ -237,7 +264,7 @@ fn footstep_dust(
         let e = pool.puffs[pool.next % pool.puffs.len()];
         pool.next += 1;
         if let Ok((mut t, mut src)) = puffs.get_mut(e) {
-            t.translation = Vec3::new(at.x, 0.0, at.z);
+            t.translation = at;
             src.burst();
         }
     }
@@ -259,22 +286,96 @@ fn art(rows: &[&str], fg: Rgba, eyes: (char, Rgba)) -> Grid {
     g
 }
 
-/// A flat ring from `inner` to `outer` radius, facing up: u runs around it
-/// (0..1), v across it (0 inside, 1 outside).
-fn road_ring(inner: f32, outer: f32, segments: u32) -> Mesh {
+/// A ring from `inner` to `outer` radius laid on the land, `lift` above
+/// it: u runs around it (0..1), v across it (0 inside, 1 outside).
+fn road_ring(inner: f32, outer: f32, segments: u32, land: &Heightmap, lift: f32) -> Mesh {
+    const ACROSS: u32 = 4;
     let mut m = Mesh::default();
     for i in 0..=segments {
         let u = i as f32 / segments as f32;
         let (sin, cos) = (u * TAU).sin_cos();
-        for (v, r) in [(0.0, inner), (1.0, outer)] {
-            m.vertices.push(Vertex::new(Vec3::new(r * cos, 0.0, r * sin), Vec3::Y).with_uv(Vec2::new(u, v)));
+        for j in 0..ACROSS {
+            let v = j as f32 / (ACROSS - 1) as f32;
+            let r = inner + (outer - inner) * v;
+            let (x, z) = (r * cos, r * sin);
+            let p = Vec3::new(x, land.height_at(x, z) + lift, z);
+            m.vertices.push(Vertex::new(p, land.normal_at(x, z)).with_uv(Vec2::new(u, v)));
         }
     }
     for i in 0..segments {
-        let (a, b, c, d) = (2 * i, 2 * i + 1, 2 * i + 2, 2 * i + 3);
-        m.indices.extend([a, c, b, b, c, d]);
+        for j in 0..ACROSS - 1 {
+            let a = i * ACROSS + j;
+            let (b, c, d) = (a + 1, a + ACROSS, a + ACROSS + 1);
+            m.indices.extend([a, c, b, b, c, d]);
+        }
     }
     m
+}
+
+/// The rolling land before grading: low hills, the windmill's rise in
+/// the middle, and the ground climbing toward the trees.
+fn hills(x: f32, z: f32) -> f32 {
+    let d = x.hypot(z);
+    0.7 * (x * 0.36 + 0.6).sin() * (z * 0.31 - 0.3).cos()
+        + 0.35 * (x * 0.7 - z * 0.55).sin()
+        + 0.1 * (x * 1.9 + z * 1.5).sin() * (z * 1.2).cos()
+        + 1.8 * (-(d / 3.4).powi(2)).exp()
+        + 1.4 * smooth_band(d, 8.0, 13.5)
+}
+
+/// The road's height at angle `a` round the ring: the hills under it,
+/// averaged over a long stretch and eased, so it climbs and dips gently
+/// (a few degrees, as a cart road would) and the land meets it in banks.
+fn road_height(a: f32) -> f32 {
+    const N: usize = 24;
+    let mean = (0..N)
+        .map(|k| {
+            let b = a + (k as f32 / (N - 1) as f32 - 0.5) * 1.4;
+            hills(ROAD * b.cos(), ROAD * b.sin())
+        })
+        .sum::<f32>()
+        / N as f32;
+    mean * 0.6
+}
+
+/// The land: the hills with the road graded flat across its width and
+/// level clearings for the campfire and the well.
+fn land_height(x: f32, z: f32) -> f32 {
+    let d = x.hypot(z);
+    let a = z.atan2(x);
+    let mut h = hills(x, z);
+    // Wide banks where the land meets the road, so they slope, not cliff.
+    h += (road_height(a) - h) * (1.0 - smooth_band((d - ROAD).abs(), 0.7, 2.6));
+    // Level ground: the campfire's clearing, the well's, and last
+    // (so nothing cuts into it) the windmill's platform on the hilltop.
+    for (c, inner, outer) in [(CAMP, 1.1, 2.0), (WELL, 0.8, 1.3), (Vec3::ZERO, 0.95, 1.4)] {
+        let k = 1.0 - smooth_band(Vec2::new(x - c.x, z - c.z).length(), inner, outer);
+        h += (hills(c.x, c.z) - h) * k;
+    }
+    h
+}
+
+/// The ground's four layers at a point (soil, dirt, rock, moss): rock on
+/// steep ground, the hilltop and outcrops; dirt trodden round the camp,
+/// the well and the road's shoulders, and in dry patches; moss in the
+/// hollows; soil elsewhere.
+fn ground_layers(p: Vec3, n: Vec3) -> Vec4 {
+    let d = Vec2::new(p.x, p.z).length();
+    let noise = 0.5 * (p.x * 1.7 + 0.3).sin() * (p.z * 1.3 - 0.8).cos() + 0.25 * (p.x * 3.1 - p.z * 2.7).sin();
+    let steep = 1.0 - smooth_band(n.y, 0.8, 0.9);
+    let crown = 1.0 - smooth_band(d + noise * 0.4, 0.8, 1.15);
+    let outcrop = smooth_band(noise + 0.4 * (p.x * 0.6 - p.z * 0.9).sin(), 0.88, 1.02);
+    let rock = (steep + crown + outcrop).min(1.0);
+    let near = |c: Vec3, inner: f32, outer: f32| {
+        1.0 - smooth_band(Vec2::new(p.x - c.x, p.z - c.z).length() + noise * 0.3, inner, outer)
+    };
+    let shoulder = 1.0 - smooth_band((d - ROAD).abs() + noise * 0.2, 0.6, 1.0);
+    let dirt = (0.8 * smooth_band(noise, 0.25, 0.6) + near(CAMP, 0.9, 1.6) + near(WELL, 0.5, 1.0) + 0.7 * shoulder)
+        .min(1.0)
+        * (1.0 - rock);
+    let moss = (1.0 - smooth_band(p.y, -0.35, -0.1)) * (1.0 - rock) * (1.0 - dirt);
+    let soil = (1.0 - rock - dirt - moss).max(0.0) + 0.05;
+    Vec4::new(soil, dirt, rock, moss)
 }
 
 /// Smooth noise that tiles over a `size`-pixel texture (sums of waves
@@ -291,7 +392,8 @@ fn tiling_noise(x: f32, y: f32, size: f32, seed: u32) -> f32 {
     n / 2.2
 }
 
-/// Soil: olive earth with dry and damp patches, moss, and pebbles.
+/// Soil detail: dry and damp patches, moss, and pebbles, as a multiplier
+/// around 1 over the terrain layers' colors.
 fn soil_texture() -> Texture {
     const N: usize = 128;
     Texture::from_fn(N, N, |x, y| {
@@ -315,7 +417,8 @@ fn soil_texture() -> Texture {
                 c = Vec3::new(0.48, 0.47, 0.44);
             }
         }
-        c.extend(1.0)
+        // Detail around 1: the terrain layers give the color.
+        (c / earth).extend(1.0)
     })
 }
 
@@ -396,13 +499,13 @@ impl Caravan {
     fn new() -> Self {
         let mut sim = Sim::new();
         sim.add_animation();
-        sim.add_fixed((drive, roll, spin, swing));
+        sim.add_fixed(((drive, lead).chain(), roll, spin, swing));
         sim.add_update((pace, flicker, footstep_dust));
         Self {
             scene: None,
             error: None,
             sim,
-            orbit: Orbit { distance: 12.0, yaw: 0.5, pitch: -0.42, ..Orbit::default() },
+            orbit: Orbit { distance: 10.5, yaw: 0.5, pitch: -0.55, ..Orbit::default() },
             drag: None,
             rate: 0,
             scale: 2,
@@ -430,7 +533,12 @@ impl Caravan {
         let dirt = r.add_glyph_set_weighted(" .,-~=:+*#", 1.2)?;
         let soil_tex = r.add_texture(&soil_texture());
         let road_tex = r.add_texture(&road_texture());
-        let road = r.upload(&road_ring(ROAD - 0.55, ROAD + 0.55, 160));
+        // The land: hills, a graded road, level clearings, a well dug in.
+        let mut land = Heightmap::from_fn(Vec2::ZERO, 2.0 * LAND + 2.0, 233, land_height);
+        land.dig(WELL.x, WELL.z, 0.25);
+        let ground = r.upload(&land.splat_mesh(116, ground_layers));
+        r.set_terrain(Some(&land));
+        let road = r.upload(&road_ring(ROAD - 0.55, ROAD + 0.55, 320, &land, 0.02));
         let leaves = r.add_glyph_set_weighted(" .:*&%@", 1.3)?;
         let stones = r.add_glyph_set_weighted(" .,:;-=+*%#&$@WMQB8", 1.5)?;
         let letters = r.add_glyph_set_weighted(" .:-=+*xzcvunroaesdbpq08&$#@", 1.4)?;
@@ -467,8 +575,12 @@ impl Caravan {
         while blades.len() < BLADES {
             k += 1;
             let (a, d) = (hash(k * 3) * TAU, LAND * hash(k * 3 + 1).sqrt());
-            let p = Vec3::new(d * a.cos(), 0.0, d * a.sin());
-            if (d - ROAD).abs() < 0.6 || d < 1.1 || p.distance(CAMP) < 1.3 {
+            let (x, z) = (d * a.cos(), d * a.sin());
+            let p = land.ground(x, z);
+            // Not on the road, on rock, on trodden dirt or down the well.
+            let w = ground_layers(p, land.normal_at(x, z));
+            let w = w / (w.x + w.y + w.z + w.w);
+            if (d - ROAD).abs() < 0.6 || w.z > 0.45 || w.y > 0.55 || land.is_hole(x, z) {
                 continue;
             }
             let shade = 0.55 + 0.7 * hash(k * 3 + 2);
@@ -524,20 +636,28 @@ impl Caravan {
         };
         let scaled = |x: f32, y: f32, z: f32, s: Vec3| Transform::from_xyz(x, y, z).with_scale(s);
 
-        // The land, the moon, the grass and the fireflies over it.
+        // The land, the moon, the grass and the fireflies over it. The
+        // ground has four layers, each glyph cell drawing one of them (so
+        // soil frays into rock glyph by glyph); the texture varies them cell
+        // by cell (dry, damp, pebbles).
+        w.insert_resource(Terrain::new(land));
+        let terrain_layers = Splat::new(&[
+            SplatLayer::new(soil, Vec3::new(0.24, 0.23, 0.14)).gain(3.0),
+            SplatLayer::new(dirt, Vec3::new(0.36, 0.3, 0.2)).gain(2.6),
+            SplatLayer::new(stones, Vec3::new(0.36, 0.33, 0.29)).gain(1.4),
+            SplatLayer::new(soil, Vec3::new(0.12, 0.25, 0.1)).gain(3.2),
+        ]);
         w.spawn((
-            scaled(0.0, -0.05, 0.0, Vec3::new(LAND + 0.5, 0.1, LAND + 0.5)),
-            // Flat: the box layout lays glyphs evenly over the top. The
-            // texture varies the soil cell by cell (dry, damp, moss, pebbles):
-            // color and, through brightness, which glyph.
+            Transform::default(),
+            Land,
             MeshDraw::new(
-                disc,
+                ground,
                 Material {
                     field_lit: true,
                     texture: Some(soil_tex),
                     uv_scale: Vec2::splat(LAND / 2.0),
+                    splat: Some(terrain_layers),
                     glyphs: look(soil, 0.055, Vec3::ONE).glyphs.map(|g| SurfaceGlyphs {
-                        gain: 3.0,
                         jitter: 3.5,
                         paper: Vec3::splat(0.5),
                         ..g
@@ -546,10 +666,10 @@ impl Caravan {
                 },
             ),
         ));
-        // The road: a ring of packed dirt just above the ground, its glyph
-        // rows running along it (surface layout), two darker wheel ruts.
+        // The road: a ring of packed dirt laid on the land, its glyph rows
+        // running along it (surface layout), two darker wheel ruts.
         w.spawn((
-            Transform::from_xyz(0.0, 0.01, 0.0),
+            Transform::default(),
             MeshDraw::new(
                 road,
                 Material {
@@ -577,7 +697,7 @@ impl Caravan {
         let grass_style = SpriteStyle { lod: Some(SpriteLod::default()), ..SpriteStyle::grass(blade_set, 3) };
         let grass = w.spawn(SpriteFieldDraw { field, style: grass_style }).id();
         w.spawn((
-            Transform::from_xyz(0.0, 0.9, 0.0),
+            Transform::from_xyz(0.0, 1.2, 0.0),
             ParticleSource::add(
                 &mut r,
                 ParticleEmitter { count: 160, ..ParticleEmitter::fireflies(Vec3::ZERO, Vec3::new(10.0, 0.7, 10.0)) },
@@ -596,7 +716,7 @@ impl Caravan {
             let at = Transform::from_xyz(d * a.cos(), 0.0, d * a.sin())
                 .with_scale(Vec3::splat(size))
                 .with_rotation(Quat::from_rotation_y(a * 3.0));
-            let tree = w.spawn(at).id();
+            let tree = w.spawn((at, OnGround::at(-0.05))).id();
             w.spawn((scaled(0.0, 0.7, 0.0, Vec3::new(0.14, 1.4, 0.14)), mesh(rod, dark_wood), ChildOf(tree)));
             if k % 3 == 0 {
                 w.spawn((scaled(0.0, 0.5, 0.0, Vec3::new(1.0, 2.2, 1.0)), mesh(pine, needles), ChildOf(tree)));
@@ -611,11 +731,17 @@ impl Caravan {
         for k in 0..40u32 {
             let (a, d) = (hash(k * 23) * TAU, 1.5 + 11.0 * hash(k * 29));
             let s = 0.1 + 0.2 * hash(k * 31);
+            let at = Vec3::new(d * a.cos(), 0.0, d * a.sin());
+            // Not down the well or in the fire.
+            if at.distance(WELL) < 1.0 || at.distance(CAMP) < 0.9 {
+                continue;
+            }
             w.spawn((
-                // Half sunk in the ground.
-                Transform::from_xyz(d * a.cos(), s * 0.15, d * a.sin())
+                Transform::from_xyz(d * a.cos(), 0.0, d * a.sin())
                     .with_rotation(Quat::from_euler(EulerRot::YXZ, a * 5.0, 0.3, 0.2))
                     .with_scale(Vec3::new(s * 1.4, s, s * 1.1)),
+                // Half sunk in the ground.
+                OnGround::at(s * 0.15),
                 mesh(cube, rock),
             ));
         }
@@ -633,6 +759,7 @@ impl Caravan {
             (dome, "dome"),
             (pine, "pine"),
             (road, "road"),
+            (ground, "terrain"),
         ] {
             registry.name_mesh(id, name);
         }
@@ -652,7 +779,8 @@ impl Caravan {
         // The windmill: a tapered tower with a door and a lit window, a
         // domed cap, and a hub whose four arms carry spars, crossbars and
         // sails.
-        let mill = w.spawn(Transform::default()).id();
+        // Its foot set into the ground.
+        let mill = w.spawn((Transform::default(), OnGround::at(-0.25))).id();
         w.spawn((Transform::default(), mesh(tower, plaster), ChildOf(mill)));
         w.spawn((scaled(0.0, 0.45, 0.76, Vec3::new(0.45, 0.9, 0.1)), mesh(cube, dark_wood), ChildOf(mill)));
         w.spawn((
@@ -682,7 +810,7 @@ impl Caravan {
 
         // The campfire: logs, a ring of stones, flames, embers and a
         // flickering light, and a cat beside it turning to the camera.
-        let camp = w.spawn(Transform::from_translation(CAMP)).id();
+        let camp = w.spawn((Transform::from_translation(CAMP), OnGround::default())).id();
         for a in [0.4, 2.0] {
             w.spawn((
                 Transform::from_xyz(0.0, 0.07, 0.0)
@@ -730,6 +858,48 @@ impl Caravan {
             ChildOf(camp),
         ));
 
+        // The well, dug into the land: a stone shaft down to dark water, a
+        // ring of stones round the hole in two courses, and a frame with a
+        // crossbar and a bucket swinging on its rope.
+        let well = w.spawn((Transform::from_translation(WELL), OnGround::default())).id();
+        let shaft = r.upload(&Mesh::lathe(&[v(0.44, -1.0), v(0.44, 0.1)], 18));
+        w.spawn((
+            Transform::default(),
+            mesh(shaft, Material { double_sided: true, ..look(stones, 0.025, Vec3::new(0.22, 0.22, 0.24)) }),
+            ChildOf(well),
+        ));
+        w.spawn((
+            scaled(0.0, -0.75, 0.0, Vec3::new(0.44, 0.02, 0.44)),
+            mesh(disc, Material { specular: 0.9, shininess: 60.0, ..Material::color(Vec3::new(0.03, 0.05, 0.09)) }),
+            ChildOf(well),
+        ));
+        for course in 0..2 {
+            for k in 0..12 {
+                let a = (k as f32 + course as f32 * 0.5) / 12.0 * TAU;
+                w.spawn((
+                    Transform::from_xyz(0.55 * a.cos(), 0.07 + course as f32 * 0.13, 0.55 * a.sin())
+                        .with_rotation(Quat::from_rotation_y(-a + 0.1 * hash(k * 41 + course)))
+                        .with_scale(Vec3::new(0.16, 0.13, 0.27)),
+                    mesh(cube, rock),
+                    ChildOf(well),
+                ));
+            }
+        }
+        for x in [0.62, -0.62] {
+            w.spawn((scaled(x, 0.6, 0.0, Vec3::new(0.045, 1.2, 0.045)), mesh(rod, dark_wood), ChildOf(well)));
+        }
+        w.spawn((
+            Transform::from_xyz(0.0, 1.15, 0.0)
+                .with_rotation(Quat::from_rotation_z(FRAC_PI_2))
+                .with_scale(Vec3::new(0.04, 1.3, 0.04)),
+            mesh(rod, dark_wood),
+            ChildOf(well),
+        ));
+        let rope =
+            w.spawn((Transform::from_xyz(0.0, 1.13, 0.0), Swing { amplitude: 0.06, rate: 1.3 }, ChildOf(well))).id();
+        w.spawn((scaled(0.0, -0.25, 0.0, Vec3::new(0.006, 0.5, 0.006)), mesh(rod, iron), ChildOf(rope)));
+        w.spawn((scaled(0.0, -0.56, 0.0, Vec3::new(0.09, 0.14, 0.09)), mesh(rod, wood), ChildOf(rope)));
+
         // The cart: a body with side boards and a load, shafts reaching
         // forward to the walker, four axles turning spoked wheels (each
         // pushing the grass aside), a post and arm with a hook, and the
@@ -738,6 +908,8 @@ impl Caravan {
             .spawn((
                 Transform::from_xyz(ROAD, 0.0, 0.0).with_scale(Vec3::splat(CART_SCALE)),
                 Cart { angle: 0.0, speed: 1.3 },
+                // On the road's slope, leaned to it over the wheelbase.
+                OnGround::default().tilted(1.0, 0.42 * CART_SCALE),
                 Moving,
             ))
             .id();
@@ -833,16 +1005,16 @@ impl Caravan {
             ChildOf(hook),
         ));
 
-        // The walker between the shafts, facing the way the cart goes (the
-        // figure faces +Z, the cart -Z), walking at its pace in the glyph
-        // look, parting the grass where it treads. The cart's scale is
-        // undone so the figure keeps its own size.
+        // The walker between the shafts, ahead of the cart and walking at its
+        // pace in the glyph look, parting the grass where it treads. Its own
+        // entity, upright on the ground (the cart leans with the slope; a
+        // person doesn't).
         let mut player = Player::new();
         player.play(&walker_model, 0, walk, Play::default());
         w.spawn((
-            Transform::from_xyz(0.0, -stride.ground / CART_SCALE, -1.75)
-                .with_rotation(Quat::from_rotation_y(PI))
-                .with_scale(Vec3::splat(1.0 / CART_SCALE)),
+            Transform::from_xyz(ROAD, 0.0, 0.0),
+            OnGround::at(-stride.ground),
+            Moving,
             ModelDraw::new(walker_gpu, walker_model.clone()).with_glyphs(SurfaceGlyphs {
                 gain: 2.5,
                 ..SurfaceGlyphs::new(letters, 7.0)
@@ -851,9 +1023,8 @@ impl Caravan {
                     .colors(Vec3::splat(1.8), Vec3::splat(0.2))
             }),
             Animator::new(player),
-            Walker { stride: stride.speed },
+            Walker { stride: stride.speed, ahead: 1.75 * CART_SCALE },
             FieldPusher(FieldPush::radial(Vec2::ZERO, 0.4, 4.0).on(FieldLayers::GRASS)),
-            ChildOf(cart),
         ));
 
         // Footstep dust: a pool of one-shot puffs.
@@ -1118,7 +1289,7 @@ impl Game for Caravan {
         // The camera follows what's drawn (interpolated), so it's as smooth.
         self.orbit.target = match self.follow.then(|| self.cart_position()).flatten() {
             Some(p) => p + Vec3::Y * 1.0,
-            None => Vec3::Y * 1.0,
+            None => Vec3::Y * 1.8,
         };
     }
 
@@ -1254,6 +1425,23 @@ mod bench {
         assert!(w.query::<&Spin>().iter(w).count() > 0);
     }
 
+    /// Everything hidden but the terrain, and the effects off.
+    fn only_ground(c: &mut Caravan) {
+        hide_all::<SpriteFieldDraw>(c);
+        hide_all::<ParticleSource>(c);
+        hide_all::<ModelDraw>(c);
+        let w = &mut c.sim.world;
+        let ground = w.query_filtered::<Entity, With<Land>>().iter(w).next();
+        let meshes: Vec<Entity> = w.query_filtered::<Entity, With<MeshDraw>>().iter(w).collect();
+        for e in meshes.into_iter().filter(|e| Some(*e) != ground) {
+            c.set_hidden(e, true);
+        }
+        c.shadows = false;
+        c.field = false;
+        c.bloom = false;
+        c.fog = false;
+    }
+
     /// Milliseconds a frame over 120 pipelined frames, and the CPU's part.
     fn time(c: &mut Caravan) -> (f64, f64) {
         let frames = 120;
@@ -1280,7 +1468,7 @@ mod bench {
     #[ignore]
     fn where_the_frame_goes() {
         type Change = fn(&mut Caravan);
-        let variants: [(&str, Change); 12] = [
+        let variants: [(&str, Change); 14] = [
             ("everything", |_| {}),
             ("at 75%", |c| c.resolution = Some(1)),
             ("no grass", |c| hide_all::<SpriteFieldDraw>(c)),
@@ -1297,25 +1485,20 @@ mod bench {
                     d.material.glyphs = None;
                 }
             }),
-            ("only the ground", |c| {
-                hide_all::<SpriteFieldDraw>(c);
-                hide_all::<ParticleSource>(c);
-                hide_all::<ModelDraw>(c);
+            ("only the ground", only_ground),
+            ("only the ground, one layer", |c| {
+                only_ground(c);
                 let w = &mut c.sim.world;
-                // The ground: the one mesh wider than 10 m.
-                let ground = w
-                    .query::<(Entity, &MeshDraw, &Transform)>()
-                    .iter(w)
-                    .find(|(_, _, t)| t.scale.x > 10.0)
-                    .map(|(e, ..)| e);
-                let meshes: Vec<Entity> = w.query_filtered::<Entity, With<MeshDraw>>().iter(w).collect();
-                for e in meshes.into_iter().filter(|e| Some(*e) != ground) {
-                    c.set_hidden(e, true);
+                for mut d in w.query_filtered::<&mut MeshDraw, With<Land>>().iter_mut(w) {
+                    d.material.splat = None;
                 }
-                c.shadows = false;
-                c.field = false;
-                c.bloom = false;
-                c.fog = false;
+            }),
+            ("only the ground, no glyphs", |c| {
+                only_ground(c);
+                let w = &mut c.sim.world;
+                for mut d in w.query_filtered::<&mut MeshDraw, With<Land>>().iter_mut(w) {
+                    d.material.glyphs = None;
+                }
             }),
         ];
         let mut base = 0.0;

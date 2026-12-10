@@ -215,6 +215,15 @@ pub fn remember_previous(mut q: Query<(&Transform, &mut Interpolated)>) {
     }
 }
 
+/// What `propagate` reads per entity.
+type Node = (
+    &'static Transform,
+    Option<&'static Interpolated>,
+    Option<&'static Children>,
+    Option<&'static crate::ground::OnGround>,
+    &'static mut GlobalTransform,
+);
+
 /// Compute every [`GlobalTransform`] from the roots down: a child's is
 /// its parent's times its own. Interpolated entities use their drawn
 /// transform at `Time::alpha`. A child without a `Transform` cuts its
@@ -222,20 +231,25 @@ pub fn remember_previous(mut q: Query<(&Transform, &mut Interpolated)>) {
 pub fn propagate(
     time: Option<Res<crate::Time>>,
     roots: Query<Entity, (With<Transform>, Without<ChildOf>)>,
-    mut nodes: Query<(&Transform, Option<&Interpolated>, Option<&Children>, &mut GlobalTransform)>,
+    mut nodes: Query<Node>,
     mut stack: Local<Vec<(Entity, Mat4)>>,
 ) {
     let alpha = time.map_or(1.0, |t| t.alpha());
     stack.clear();
     stack.extend(roots.iter().map(|e| (e, Mat4::IDENTITY)));
     while let Some((e, parent)) = stack.pop() {
-        let Ok((t, interp, children, mut global)) = nodes.get_mut(e) else {
+        let Ok((t, interp, children, on_ground, mut global)) = nodes.get_mut(e) else {
             continue;
         };
-        let local = match interp {
-            Some(i) => i.at(t, alpha).matrix(),
-            None => t.matrix(),
+        let mut local = match interp {
+            Some(i) => i.at(t, alpha),
+            None => *t,
         };
+        // Leaned to the slope (world transform only; see `OnGround`).
+        if let Some(on) = on_ground {
+            local.rotation = on.lean * local.rotation;
+        }
+        let local = local.matrix();
         let m = parent * local;
         if global.0 != m {
             global.0 = m;
@@ -249,10 +263,17 @@ pub fn propagate(
 /// The world transform of `entity` now, computed through its parents
 /// (for gameplay that can't wait for this frame's propagation).
 pub fn world_transform(world: &World, entity: Entity) -> Option<Mat4> {
-    let mut m = world.get::<Transform>(entity)?.matrix();
+    let local = |e: Entity| {
+        let mut t = *world.get::<Transform>(e)?;
+        if let Some(on) = world.get::<crate::ground::OnGround>(e) {
+            t.rotation = on.lean * t.rotation;
+        }
+        Some(t.matrix())
+    };
+    let mut m = local(entity)?;
     let mut at = entity;
     while let Some(parent) = world.get::<ChildOf>(at).map(|c| c.parent()) {
-        m = world.get::<Transform>(parent)?.matrix() * m;
+        m = local(parent)? * m;
         at = parent;
     }
     Some(m)

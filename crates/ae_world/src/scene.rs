@@ -6,7 +6,8 @@
 //! just a prefab of all the roots.
 //!
 //! Only registered components are saved ([`SceneRegistry::register`]);
-//! the engine's own (`MeshDraw`, `LightSource`, `FieldPusher`, `Hidden`)
+//! the engine's own (`MeshDraw`, `LightSource`, `FieldPusher`, `Hidden`,
+//! `OnGround`)
 //! come registered. Registry ids (meshes, glyph sets, textures) are saved
 //! by the names given in [`SceneRegistry::names`], since their numbers
 //! depend on load order.
@@ -98,6 +99,7 @@ impl SceneRegistry {
         r.register::<LightSource>("LightSource");
         r.register::<FieldPusher>("FieldPusher");
         r.register::<Hidden>("Hidden");
+        r.register::<crate::ground::OnGround>("OnGround");
         r
     }
 

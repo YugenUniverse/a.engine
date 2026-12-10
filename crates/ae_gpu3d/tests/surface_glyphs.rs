@@ -173,3 +173,54 @@ fn bloom_spreads_bright_light_only() {
     let far = |img: &Image| img.pixel(20, 20);
     assert_eq!(far(&glow), far(&plain));
 }
+
+/// Terrain splatting: the vertex colors pick layers, each glyph cell
+/// draws in one layer's color, and between glyphs the colors blend.
+#[test]
+fn splat_layers_follow_the_vertex_weights() {
+    let Some(mut s) = setup() else { return };
+    let grass = s.g.add_glyph_set(" .,:;").unwrap();
+    let rock = s.g.add_glyph_set(" -=#%@").unwrap();
+    // Left half all layer 0, right half all layer 2.
+    let mut plane = Mesh::plane(20.0, 40);
+    for v in &mut plane.vertices {
+        v.color = if v.pos.x < 0.0 { Vec3::ZERO } else { Vec3::new(0.0, 1.0, 0.0) };
+    }
+    let terrain = s.g.upload(&plane);
+    let splat = ae_raster::Splat::new(&[
+        ae_raster::SplatLayer::new(grass, Vec3::new(1.0, 0.15, 0.15)),
+        ae_raster::SplatLayer::new(grass, Vec3::ONE),
+        ae_raster::SplatLayer::new(rock, Vec3::new(0.15, 0.15, 1.0)).gain(2.0),
+    ]);
+    let image = |s: &mut Setup, glyphs: bool| {
+        let mat = Material {
+            splat: Some(splat),
+            glyphs: glyphs.then(|| SurfaceGlyphs::new(grass, 0.25).colors(Vec3::splat(1.5), Vec3::splat(0.5))),
+            ..gray()
+        };
+        s.g.begin(Vec3::ZERO);
+        s.g.draw(terrain, wall_model(), &mat);
+        s.g.render_layer();
+        read_texture(&s.ctx.device, &s.ctx.queue, s.g.layer_texture().unwrap()).unwrap()
+    };
+    // Mean red and blue over a column band (x in pixels).
+    let mean = |img: &Image, x0: u32, x1: u32| {
+        let (mut r, mut b, mut n) = (0.0, 0.0, 0.0);
+        for y in 20..img.h - 20 {
+            for x in x0..x1 {
+                let p = &img.rgba[((y * img.w + x) * 4) as usize..][..4];
+                r += p[0] as f32;
+                b += p[2] as f32;
+                n += 1.0;
+            }
+        }
+        (r / n, b / n)
+    };
+    for glyphs in [false, true] {
+        let img = image(&mut s, glyphs);
+        let (lr, lb) = mean(&img, 20, 140);
+        let (rr, rb) = mean(&img, 180, 300);
+        assert!(lr > lb * 2.0, "left is layer 0 (red): r {lr} b {lb} (glyphs {glyphs})");
+        assert!(rb > rr * 2.0, "right is layer 2 (blue): r {rr} b {rb} (glyphs {glyphs})");
+    }
+}

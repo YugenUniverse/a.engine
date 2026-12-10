@@ -159,6 +159,10 @@ pub struct Material {
     /// far mountains painted on a dome), which the fog doesn't reach.
     #[serde(skip_serializing_if = "unchanged::material_fog")]
     pub fog: bool,
+    /// Terrain layers ([`Splat`]): the mesh's vertex colors become layer
+    /// weights, and each glyph cell takes one layer's glyphs and color.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub splat: Option<Splat>,
 }
 
 /// A glyph set registered with a renderer (`Gpu3D::add_glyph_set`).
@@ -267,6 +271,70 @@ impl SurfaceGlyphs {
     }
 }
 
+/// One terrain layer of a [`Splat`]: its glyph set, color and gain.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SplatLayer {
+    pub set: GlyphSetId,
+    /// Multiplies the material color (and texture) where this layer shows.
+    pub color: Vec3,
+    /// Brightness to glyph density, as [`SurfaceGlyphs::gain`] (rock wants
+    /// less than grass, so its lit faces don't fill with dense glyphs).
+    #[serde(default = "one")]
+    pub gain: f32,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+impl SplatLayer {
+    pub fn new(set: GlyphSetId, color: Vec3) -> Self {
+        Self { set, color, gain: 1.0 }
+    }
+
+    pub fn gain(self, gain: f32) -> Self {
+        Self { gain, ..self }
+    }
+}
+
+/// Terrain splatting: up to four surface layers (grass, dirt, rock, sand)
+/// on one mesh. The vertex colors hold the weights: red, green and blue
+/// are layers 1 to 3, layer 0 takes what's left (see
+/// [`crate::Heightmap::splat_mesh`]). Each glyph cell picks one layer by
+/// the weights at its center (mixed cells where layers meet, so the
+/// boundary frays glyph by glyph) and draws with its glyph set, color and
+/// gain; the rest of [`SurfaceGlyphs`] (size, layout, ink, paper) is shared.
+/// The color between glyphs blends smoothly.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Splat {
+    pub layers: [Option<SplatLayer>; 4],
+}
+
+impl Splat {
+    /// Layers 0, 1, ... in order (up to four).
+    pub fn new(layers: &[SplatLayer]) -> Self {
+        let mut l = [None; 4];
+        for (slot, layer) in l.iter_mut().zip(layers) {
+            *slot = Some(*layer);
+        }
+        Self { layers: l }
+    }
+
+    /// The four weights from a vertex color (layer 0 takes what's left).
+    pub fn weights(color: Vec3) -> [f32; 4] {
+        let c = color.max(Vec3::ZERO);
+        [(1.0 - c.x - c.y - c.z).max(0.0), c.x, c.y, c.z]
+    }
+
+    /// The layers' colors blended by a vertex color's weights (the CPU
+    /// renderer's version; missing layers count as white).
+    pub fn blend(&self, color: Vec3) -> Vec3 {
+        let w = Self::weights(color);
+        let sum: f32 = w.iter().sum::<f32>().max(1e-6);
+        self.layers.iter().zip(w).map(|(l, w)| l.map_or(Vec3::ONE, |l| l.color) * w).sum::<Vec3>() / sum
+    }
+}
+
 /// How a surface follows the GPU ground field (see `ae_gpu3d::GroundField`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FieldSurface {
@@ -299,6 +367,7 @@ impl Default for Material {
             field_lit: false,
             field_surface: FieldSurface::Solid,
             fog: true,
+            splat: None,
         }
     }
 }
@@ -547,7 +616,10 @@ impl Renderer3D {
                     clip: vp * world.extend(1.0),
                     world,
                     normal: (normal_m * v.normal).normalize_or_zero(),
-                    color: v.color * mat.color,
+                    color: match &mat.splat {
+                        Some(splat) => splat.blend(v.color) * mat.color,
+                        None => v.color * mat.color,
+                    },
                     uv: v.uv * mat.uv_scale,
                 }
             })
