@@ -609,7 +609,10 @@ impl Gpu3D {
         let shadow_cmp = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ae shadow compare"),
             compare: Some(wgpu::CompareFunction::LessEqual),
-            ..Default::default() // nearest, clamp to edge
+            // Linear: each lookup compares a 2×2 block, blended (soft edges).
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default() // clamp to edge
         });
         let linear = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ae ground field"),

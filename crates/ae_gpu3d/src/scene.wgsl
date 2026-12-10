@@ -70,18 +70,18 @@ fn shadow_visibility(world: vec3<f32>, n: vec3<f32>) -> f32 {
     if (abs(c.x) > 1.0 || abs(c.y) > 1.0 || c.z < 0.0 || c.z > 1.0) {
         return 1.0;
     }
-    let size = i32(g.shadow2.y);
-    let tx = i32(floor((c.x + 1.0) * 0.5 * f32(size)));
-    let ty = i32(floor((1.0 - c.y) * 0.5 * f32(size)));
+    // Four lookups half a texel apart, each comparing a 2×2 block and
+    // blending by position (the sampler filters): a smooth 3×3 footprint
+    // for less than half the lookups of nine nearest ones.
+    let texel = 1.0 / g.shadow2.y;
+    let uv = vec2<f32>((c.x + 1.0) * 0.5, (1.0 - c.y) * 0.5);
+    let z = c.z - g.shadow.y;
     var lit = 0.0;
-    for (var dy = -1; dy <= 1; dy = dy + 1) {
-        for (var dx = -1; dx <= 1; dx = dx + 1) {
-            let q = vec2<i32>(clamp(tx + dx, 0, size - 1), clamp(ty + dy, 0, size - 1));
-            let uv = (vec2<f32>(q) + 0.5) / f32(size);
-            lit = lit + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv, c.z - g.shadow.y);
-        }
-    }
-    return 1.0 - clamp(g.shadow.w, 0.0, 1.0) * (1.0 - lit / 9.0);
+    lit = lit + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(-0.5, -0.5) * texel, z);
+    lit = lit + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(0.5, -0.5) * texel, z);
+    lit = lit + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(-0.5, 0.5) * texel, z);
+    lit = lit + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(0.5, 0.5) * texel, z);
+    return 1.0 - clamp(g.shadow.w, 0.0, 1.0) * (1.0 - lit / 4.0);
 }
 
 struct ShadowOut {
