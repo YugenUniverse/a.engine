@@ -138,14 +138,21 @@ fn pass(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, pipe: &wgp
 }
 
 impl LayerPass {
+    pub(crate) fn take_pipelines(&mut self, fresh: Self) {
+        self.pipe_layer = fresh.pipe_layer;
+        self.pipe_extract = fresh.pipe_extract;
+        self.pipe_blur_x = fresh.pipe_blur_x;
+        self.pipe_blur_y = fresh.pipe_blur_y;
+    }
+
     pub fn new(device: &wgpu::Device) -> Self {
         let layer_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ae layer"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("layer.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(crate::shaders::source("layer.wgsl")),
         });
         let bloom_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ae bloom"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("bloom.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(crate::shaders::source("bloom.wgsl")),
         });
         let layer_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ae layer"),

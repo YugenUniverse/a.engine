@@ -13,6 +13,7 @@ ae_asset = { path = "../ae_asset" }
 wgpu = "31"
 pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }
+# Shader checks for hot reload (wgpu already uses it).
+naga = { version = "31", features = ["wgsl-in"] }
 
 [dev-dependencies]
-naga = { version = "31", features = ["wgsl-in"] }

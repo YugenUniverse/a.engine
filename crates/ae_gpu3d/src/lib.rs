@@ -30,6 +30,7 @@ mod glyphs;
 mod layer_pass;
 mod model;
 mod particles;
+mod shaders;
 mod ascii_sprite;
 mod skin;
 mod sprite_field;
@@ -336,6 +337,8 @@ pub struct Gpu3D {
     skin_pass: Option<skin::SkinPass>,
     /// GPU particles (made with the first system).
     particle_pass: Option<particles::ParticlePass>,
+    /// Shader hot reload, when watching (see `Gpu3D::watch_shaders`).
+    shader_watch: Option<shaders::Watch>,
     sprite_light_layout: wgpu::BindGroupLayout,
     /// Group 0 for the lighting pass (globals, lights, clusters).
     light_globals_layout: wgpu::BindGroupLayout,
@@ -385,7 +388,7 @@ impl Gpu3D {
     fn with_device(device: wgpu::Device, queue: wgpu::Queue, adapter_name: String) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ae scene"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("scene.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(crate::shaders::source("scene.wgsl")),
         });
         let storage = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -705,6 +708,7 @@ impl Gpu3D {
             pipe_sprite_light,
             skin_pass: None,
             particle_pass: None,
+            shader_watch: None,
             field_pass,
             sprite_light_layout,
             light_globals_layout,
@@ -791,6 +795,18 @@ impl Gpu3D {
             uv_scale: mesh.uv_world_scale(),
             uv_axes: mesh.uv_axes(),
         }
+    }
+
+    /// Take `fresh`'s pipelines (built from reloaded shaders).
+    fn take_pipelines(&mut self, fresh: Gpu3D) {
+        self.pipe_cull = fresh.pipe_cull;
+        self.pipe_double = fresh.pipe_double;
+        self.pipe_shadow = fresh.pipe_shadow;
+        self.pipe_sprite = fresh.pipe_sprite;
+        self.pipe_sprite_light = fresh.pipe_sprite_light;
+        self.ascii.take_pipelines(fresh.ascii);
+        self.layer_pass.take_pipelines(fresh.layer_pass);
+        self.field_pass.take_pipelines(fresh.field_pass);
     }
 
     /// Put a texture on the GPU (with mipmaps) for materials to use. Ids
@@ -1693,7 +1709,7 @@ fn sprite_pipeline(
     shadow: &wgpu::BindGroupLayout,
     glyphs: &wgpu::BindGroupLayout,
 ) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
-    let src = format!("{}\n{}", include_str!("scene.wgsl"), include_str!("sprites.wgsl"));
+    let src = format!("{}\n{}", crate::shaders::source("scene.wgsl"), crate::shaders::source("sprites.wgsl"));
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("ae sprites"),
         source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -1807,7 +1823,7 @@ fn sprite_light_pipeline(
     device: &wgpu::Device,
     shadow: &wgpu::BindGroupLayout,
 ) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout, wgpu::BindGroupLayout) {
-    let src = format!("{}\n{}", include_str!("scene.wgsl"), include_str!("sprites.wgsl"));
+    let src = format!("{}\n{}", crate::shaders::source("scene.wgsl"), crate::shaders::source("sprites.wgsl"));
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("ae sprite light"),
         source: wgpu::ShaderSource::Wgsl(src.into()),

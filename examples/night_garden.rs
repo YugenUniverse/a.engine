@@ -268,6 +268,9 @@ struct Garden {
     scale: Option<usize>,
     auto: DynamicScale,
     paused: bool,
+    /// The last shader reload (the shaders are watched: edit a `.wgsl` in
+    /// crates/ae_gpu3d/src and it shows), when, and whether it failed.
+    shader_note: Option<(String, f32, bool)>,
     t: f32,
 }
 
@@ -418,6 +421,7 @@ impl Garden {
             scale: None,
             auto: DynamicScale::new(60.0),
             paused: false,
+            shader_note: None,
             t: 0.0,
         }
     }
@@ -489,12 +493,27 @@ impl Game for Garden {
         if self.scene.is_none() && self.error.is_none() {
             match ctx.gpu().map(Gpu3D::with_context) {
                 Some(Ok(r)) => match Scene::new(r, &self.land, &self.body) {
-                    Ok(s) => self.scene = Some(s),
+                    Ok(mut s) => {
+                        // Shader hot reload while developing.
+                        if let Err(e) = s.r.watch_shaders(Gpu3D::SHADER_SOURCE_DIR) {
+                            self.shader_note = Some((format!("shader error: {e}"), self.t, true));
+                        }
+                        self.scene = Some(s);
+                    }
                     Err(e) => self.error = Some(e),
                 },
                 Some(Err(e)) => self.error = Some(e),
                 None => self.error = Some("night_garden needs the GPU window (run without --term)".into()),
             }
+        }
+        // Every frame: reload the shaders if a file changed.
+        if let Some(sc) = &mut self.scene
+            && let Some(result) = sc.r.poll_shaders()
+        {
+            self.shader_note = Some(match result {
+                Ok(()) => ("shaders reloaded".into(), self.t, false),
+                Err(e) => (format!("shader error: {e}"), self.t, true),
+            });
         }
         if ctx.pressed_any(&[Key::Char('q'), Key::Escape]) {
             ctx.quit();
@@ -616,6 +635,12 @@ impl Game for Garden {
         s.fill(bar, Cell::new(' ', Rgba::WHITE, Rgba::new(0, 0, 0, 160)));
         s.print_markup(pt(1, 0), &status, rgb(170, 180, 200), Rgba::TRANSPARENT);
         s.print_markup(pt(1, 1), &keys, rgb(140, 150, 170), Rgba::TRANSPARENT);
+        if let Some((text, at, failed)) = &self.shader_note
+            && (*failed || self.t - at < 3.0)
+        {
+            let bg = if *failed { Rgba::new(120, 25, 25, 220) } else { Rgba::new(30, 60, 90, 200) };
+            s.print(pt(1, 2), &format!(" {text} "), Rgba::WHITE, bg);
+        }
     }
 }
 

@@ -299,9 +299,14 @@ fn terrain_texture(device: &wgpu::Device, queue: &wgpu::Queue, n: u32, heights: 
 }
 
 impl FieldPass {
+    pub(crate) fn take_pipelines(&mut self, fresh: Self) {
+        self.sim = fresh.sim;
+        self.light = fresh.light;
+    }
+
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, light_globals: &wgpu::BindGroupLayout) -> Self {
         let src =
-            format!("{}\n{}\n{}", include_str!("scene.wgsl"), include_str!("sprites.wgsl"), include_str!("field.wgsl"));
+            format!("{}\n{}\n{}", crate::shaders::source("scene.wgsl"), crate::shaders::source("sprites.wgsl"), crate::shaders::source("field.wgsl"));
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ae ground field"),
             source: wgpu::ShaderSource::Wgsl(src.into()),

@@ -91,6 +91,9 @@ struct Viewer {
     reupload: bool,
     /// A passing message (reloaded, reload failed) and when it was shown.
     notice: Option<(String, f32)>,
+    /// A shader error, shown until it's fixed (the shaders are watched:
+    /// edit a `.wgsl` in crates/ae_gpu3d/src and it shows).
+    shader_error: Option<String>,
     /// Scale to metres.
     scale: f32,
     /// Per clip: ground speed (m/s) that keeps its feet from sliding, and
@@ -142,6 +145,7 @@ impl Viewer {
             file: None,
             reupload: false,
             notice: None,
+            shader_error: None,
             scale: 1.0,
             lift: 0.0,
             strides: Vec::new(),
@@ -318,6 +322,17 @@ impl Scene {
 impl Game for Viewer {
     fn update(&mut self, ctx: &mut Ctx) {
         self.poll_assets();
+        if let Some(sc) = &mut self.scene
+            && let Some(result) = sc.r.poll_shaders()
+        {
+            match result {
+                Ok(()) => {
+                    self.shader_error = None;
+                    self.notice = Some(("shaders reloaded".into(), self.t));
+                }
+                Err(e) => self.shader_error = Some(e),
+            }
+        }
         if self.scene.is_none()
             && self.error.is_none()
             && let Some(model) = &self.model
@@ -325,7 +340,13 @@ impl Game for Viewer {
             self.reupload = false;
             match ctx.gpu().map(Gpu3D::with_context) {
                 Some(Ok(r)) => match Scene::new(r, model) {
-                    Ok(s) => self.scene = Some(s),
+                    Ok(mut s) => {
+                        // Shader hot reload while developing.
+                        if let Err(e) = s.r.watch_shaders(Gpu3D::SHADER_SOURCE_DIR) {
+                            self.shader_error = Some(e);
+                        }
+                        self.scene = Some(s);
+                    }
                     Err(e) => self.error = Some(e),
                 },
                 Some(Err(e)) => self.error = Some(e),
@@ -504,7 +525,9 @@ impl Game for Viewer {
         s.fill(bar, Cell::new(' ', Rgba::WHITE, Rgba::new(0, 0, 0, 160)));
         s.print_markup(pt(1, 0), &status, rgb(170, 180, 200), Rgba::TRANSPARENT);
         s.print_markup(pt(1, 1), &keys, rgb(140, 150, 170), Rgba::TRANSPARENT);
-        if let Some((text, at)) = &self.notice
+        if let Some(e) = &self.shader_error {
+            s.print(pt(1, 2), &format!(" shader error: {e} "), Rgba::WHITE, Rgba::new(120, 25, 25, 220));
+        } else if let Some((text, at)) = &self.notice
             && self.t - at < 4.0
         {
             s.print(pt(1, 2), &format!(" {text} "), Rgba::WHITE, Rgba::new(30, 60, 90, 200));

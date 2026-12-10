@@ -29,10 +29,14 @@ pub(crate) struct SkinPass {
 }
 
 impl SkinPass {
+    pub(crate) fn take_pipeline(&mut self, fresh: Self) {
+        self.pipe = fresh.pipe;
+    }
+
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ae skin"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("skin.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(crate::shaders::source("skin.wgsl")),
         });
         let entry = |binding, ty, dynamic| wgpu::BindGroupLayoutEntry {
             binding,

@@ -72,10 +72,16 @@ fn storage_buf(device: &wgpu::Device, label: &str, bytes: usize, extra: wgpu::Bu
 }
 
 impl AsciiPass {
+    pub(crate) fn take_pipelines(&mut self, fresh: Self) {
+        self.pipeline = fresh.pipeline;
+        self.edge_pipeline = fresh.edge_pipeline;
+        self.glow_pipelines = fresh.glow_pipelines;
+    }
+
     pub fn new(device: &wgpu::Device) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ae ascii"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("ascii.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(crate::shaders::source("ascii.wgsl")),
         });
         let tex = |binding| wgpu::BindGroupLayoutEntry {
             binding,

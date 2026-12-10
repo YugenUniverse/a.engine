@@ -260,12 +260,16 @@ pub(crate) struct ParticlePass {
 }
 
 impl ParticlePass {
+    pub(crate) fn take_pipeline(&mut self, fresh: Self) {
+        self.pipe = fresh.pipe;
+    }
+
     pub(crate) fn new(device: &wgpu::Device, globals: &wgpu::Buffer) -> Self {
         let src = format!(
             "{}\n{}\n{}",
-            include_str!("scene.wgsl"),
-            include_str!("sprites.wgsl"),
-            include_str!("particles.wgsl")
+            crate::shaders::source("scene.wgsl"),
+            crate::shaders::source("sprites.wgsl"),
+            crate::shaders::source("particles.wgsl")
         );
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ae particles"),
