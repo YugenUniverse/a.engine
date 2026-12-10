@@ -123,7 +123,8 @@ impl Gpu3D {
 }
 
 /// Whether a box may be in view: not wholly outside one clip plane.
-fn in_view(view_proj: &Mat4, lo: Vec3, hi: Vec3) -> bool {
+/// `view_proj` may include the box's model matrix (an oriented box).
+pub(crate) fn in_view(view_proj: &Mat4, lo: Vec3, hi: Vec3) -> bool {
     let corners: [Vec4; 8] = std::array::from_fn(|i| {
         let p = Vec3::new(
             if i & 1 == 0 { lo.x } else { hi.x },

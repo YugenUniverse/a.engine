@@ -146,6 +146,113 @@ impl Heightmap {
     }
 }
 
+/// Ground heights anywhere: a [`Heightmap`], or any function of `x`, `z`
+/// (an endless procedural land). Terrain chunks, things standing on the
+/// ground and the ground field all read one.
+pub trait HeightField: Send + Sync {
+    fn height_at(&self, x: f32, z: f32) -> f32;
+
+    /// Is there a hole at `x`, `z`? (No, unless the field says so.)
+    fn is_hole(&self, _x: f32, _z: f32) -> bool {
+        false
+    }
+
+    /// Upward normal from the heights `e` apart around `x`, `z`.
+    fn normal_at(&self, x: f32, z: f32, e: f32) -> Vec3 {
+        let dx = self.height_at(x + e, z) - self.height_at(x - e, z);
+        let dz = self.height_at(x, z + e) - self.height_at(x, z - e);
+        Vec3::new(-dx, 2.0 * e, -dz).normalize()
+    }
+}
+
+impl HeightField for Heightmap {
+    fn height_at(&self, x: f32, z: f32) -> f32 {
+        Heightmap::height_at(self, x, z)
+    }
+
+    fn is_hole(&self, x: f32, z: f32) -> bool {
+        Heightmap::is_hole(self, x, z)
+    }
+}
+
+impl<F: Fn(f32, f32) -> f32 + Send + Sync> HeightField for F {
+    fn height_at(&self, x: f32, z: f32) -> f32 {
+        self(x, z)
+    }
+}
+
+/// One square of terrain from `corner` (min x, min z), `size` across with
+/// `div` quads a side, in world coordinates (draw it with an identity
+/// transform: glyphs, textures and light then run on across chunks).
+/// Normals come from the field, so neighbours shade alike at their seam
+/// whatever their detail. A `skirt` hangs that far down from the edges,
+/// hiding the cracks where a fine chunk meets a coarse one. UVs are world
+/// metres. With `weights`, the vertex colors hold splat weights as in
+/// [`Heightmap::splat_mesh`].
+pub fn chunk_mesh(
+    field: &dyn HeightField,
+    corner: Vec2,
+    size: f32,
+    div: u32,
+    skirt: f32,
+    weights: Option<&dyn Fn(Vec3, Vec3) -> Vec4>,
+) -> Mesh {
+    let n = div.max(1);
+    let step = size / n as f32;
+    // Normals sampled the same way at every detail (neighbours of
+    // different detail shade alike along their seam).
+    let e = (size / 64.0).max(0.05);
+    let mut m = Mesh::default();
+    let vertex = |x: f32, z: f32, drop: f32| {
+        let p = Vec3::new(x, field.height_at(x, z) - drop, z);
+        let normal = field.normal_at(x, z, e);
+        let color = weights.map_or(Vec3::ONE, |w| splat_color(w(p + Vec3::Y * drop, normal)));
+        crate::Vertex { color, ..crate::Vertex::new(p, normal).with_uv(Vec2::new(x, z)) }
+    };
+    let row = n + 1;
+    for j in 0..=n {
+        for i in 0..=n {
+            m.vertices.push(vertex(corner.x + i as f32 * step, corner.y + j as f32 * step, 0.0));
+        }
+    }
+    let at = |i: u32, j: u32| j * row + i;
+    for j in 0..n {
+        for i in 0..n {
+            let c = Vec2::new(corner.x + (i as f32 + 0.5) * step, corner.y + (j as f32 + 0.5) * step);
+            if field.is_hole(c.x, c.y) {
+                continue;
+            }
+            let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j + 1));
+            m.indices.extend([a, c, b, b, c, d]);
+        }
+    }
+    if skirt > 0.0 {
+        // Each edge, walked so the skirt faces out: top vertex, then one
+        // dropped below it.
+        let edges: [Vec<(u32, u32)>; 4] = [
+            (0..=n).map(|i| (i, 0)).collect(),
+            (0..=n).map(|j| (n, j)).collect(),
+            (0..=n).rev().map(|i| (i, n)).collect(),
+            (0..=n).rev().map(|j| (0, j)).collect(),
+        ];
+        for edge in edges {
+            let base = m.vertices.len() as u32;
+            for &(i, j) in &edge {
+                let top = m.vertices[at(i, j) as usize];
+                let x = top.pos.x;
+                let z = top.pos.z;
+                m.vertices.push(top);
+                m.vertices.push(crate::Vertex { pos: Vec3::new(x, top.pos.y - skirt, z), ..top });
+            }
+            for k in 0..edge.len() as u32 - 1 {
+                let (t0, b0, t1, b1) = (base + 2 * k, base + 2 * k + 1, base + 2 * k + 2, base + 2 * k + 3);
+                m.indices.extend([t0, t1, b0, b0, t1, b1]);
+            }
+        }
+    }
+    m
+}
+
 /// Four layer weights as a vertex color for [`crate::Splat`]: normalized,
 /// the first layer implied (`1 - r - g - b`).
 pub fn splat_color(w: Vec4) -> Vec3 {
@@ -192,6 +299,29 @@ mod tests {
             assert!((v.pos.y - h.height_at(v.pos.x, v.pos.z)).abs() < 1e-5);
             assert!(v.normal.y > 0.0);
         }
+    }
+
+    #[test]
+    fn chunks_meet_at_their_seams() {
+        let hills = |x: f32, z: f32| (x * 0.3).sin() * 2.0 + (z * 0.2).cos();
+        let fine = chunk_mesh(&hills, Vec2::new(0.0, 0.0), 16.0, 32, 0.0, None);
+        let coarse = chunk_mesh(&hills, Vec2::new(16.0, 0.0), 16.0, 4, 2.0, None);
+        assert_eq!(fine.triangle_count(), 32 * 32 * 2);
+        // The shared edge x = 16: both lie on the field there, with the
+        // same normal.
+        for m in [&fine, &coarse] {
+            for v in m.vertices.iter().filter(|v| (v.pos.x - 16.0).abs() < 1e-4 && v.pos.y > -5.0) {
+                let on = hills(v.pos.x, v.pos.z);
+                assert!((v.pos.y - on).abs() < 1e-4 || (v.pos.y - (on - 2.0)).abs() < 1e-4, "{}", v.pos);
+            }
+        }
+        let n = |m: &Mesh| m.vertices.iter().find(|v| (v.pos.x - 16.0).abs() < 1e-4 && v.pos.z == 0.0).unwrap().normal;
+        assert!((n(&fine) - n(&coarse)).length() < 1e-5);
+        // The skirt hangs below the edge, facing out.
+        let (lo, _) = coarse.bounds();
+        assert!(lo.y < hills(16.0, 0.0).min(hills(32.0, 16.0)) - 1.0);
+        // World UVs.
+        assert_eq!(coarse.vertices[0].uv, Vec2::new(16.0, 0.0));
     }
 
     #[test]

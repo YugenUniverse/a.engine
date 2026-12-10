@@ -5,7 +5,10 @@ use glam::{Mat4, Vec3};
 
 /// A shadow map for the first directional light (sun or moon). It covers a
 /// square of `2 × radius` around `center`; move `center` with the player or
-/// camera so nearby shadows stay sharp.
+/// camera so nearby shadows stay sharp (best a little ahead of the camera,
+/// where it looks). Shadows fade out toward the square's edge instead of
+/// stopping at a line, and the square snaps to whole texels as it moves, so
+/// shadow edges don't crawl.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shadow {
     pub center: Vec3,
@@ -19,11 +22,14 @@ pub struct Shadow {
     pub normal_offset: f32,
     /// Darkness of shadowed areas for that light: 1 = fully blocked.
     pub strength: f32,
+    /// How much of the square's half-width, at its edge, shadows fade out
+    /// over (0 = a hard cut at the edge).
+    pub fade: f32,
 }
 
 impl Default for Shadow {
     fn default() -> Self {
-        Self { center: Vec3::ZERO, radius: 12.0, resolution: 1024, bias: 0.05, normal_offset: 1.5, strength: 1.0 }
+        Self { center: Vec3::ZERO, radius: 12.0, resolution: 1024, bias: 0.05, normal_offset: 1.5, strength: 1.0, fade: 0.25 }
     }
 }
 
@@ -34,10 +40,29 @@ impl Shadow {
         let d = dir.try_normalize().unwrap_or(Vec3::NEG_Y);
         let up = if d.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
         let r = self.radius.max(1e-3);
-        let eye = self.center - d * r * 2.0;
+        // Snap the center to whole texels across the light, so a moving
+        // center slides the map by texels and shadow edges hold still.
+        let view = glam::camera::rh::view::look_to_mat4(Vec3::ZERO, d, up);
+        let c = view.transform_point3(self.center);
+        let t = self.texel_world();
+        let snapped = Vec3::new((c.x / t).round() * t, (c.y / t).round() * t, c.z);
+        let center = view.inverse().transform_point3(snapped);
+        let eye = center - d * r * 2.0;
         let view = glam::camera::rh::view::look_to_mat4(eye, d, up);
         let proj = glam::camera::rh::proj::directx::orthographic(-r, r, -r, r, 0.0, r * 4.0);
         proj * view
+    }
+
+    /// How much shadow is left at light-space `x`, `y` (-1..1 across the
+    /// square): 1 inside, falling to 0 at the edge over `fade`.
+    pub fn edge_fade(&self, x: f32, y: f32) -> f32 {
+        let e = x.abs().max(y.abs());
+        let f = self.fade.clamp(0.0, 1.0);
+        if f <= 0.0 {
+            return 1.0;
+        }
+        let t = ((1.0 - e) / f).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
     }
 
     pub fn resolution(&self) -> u32 {
@@ -108,7 +133,7 @@ impl ShadowMap {
             }
         }
         let v = lit / 9.0;
-        1.0 - s.strength.clamp(0.0, 1.0) * (1.0 - v)
+        1.0 - s.strength.clamp(0.0, 1.0) * s.edge_fade(x, y) * (1.0 - v)
     }
 }
 

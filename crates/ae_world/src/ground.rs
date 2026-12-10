@@ -10,38 +10,51 @@
 
 use std::sync::Arc;
 
-use ae_raster::Heightmap;
+use ae_raster::HeightField;
 use ae_raster::glam::{Quat, Vec3};
 use bevy_ecs::prelude::*;
 
 use crate::Transform;
 
 /// The world's ground, for [`OnGround`] and for gameplay (heights,
-/// slopes, holes).
-#[derive(Resource, Clone, Debug)]
-pub struct Terrain(pub Arc<Heightmap>);
+/// slopes, holes): a [`ae_raster::Heightmap`] or any [`HeightField`] (an
+/// endless procedural land, streamed with [`crate::stream::TerrainStream`]).
+#[derive(Resource, Clone)]
+pub struct Terrain(pub Arc<dyn HeightField>);
+
+impl std::fmt::Debug for Terrain {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Terrain")
+    }
+}
 
 impl Terrain {
-    pub fn new(heights: Heightmap) -> Self {
+    pub fn new(heights: impl HeightField + 'static) -> Self {
         Self(Arc::new(heights))
+    }
+
+    /// Share a field already held elsewhere (the one a stream builds from).
+    pub fn shared(field: Arc<dyn HeightField>) -> Self {
+        Self(field)
     }
 
     pub fn height_at(&self, x: f32, z: f32) -> f32 {
         self.0.height_at(x, z)
     }
 
+    pub fn is_hole(&self, x: f32, z: f32) -> bool {
+        self.0.is_hole(x, z)
+    }
+
     /// The point on the ground under `p` (its x and z).
     pub fn ground(&self, p: Vec3) -> Vec3 {
-        self.0.ground(p.x, p.z)
+        Vec3::new(p.x, self.height_at(p.x, p.z), p.z)
     }
 
     /// The ground's up direction averaged over a circle of `span` around
     /// `x`, `z` (a cart's wheelbase sees the hill, not each pebble).
     pub fn normal_over(&self, x: f32, z: f32, span: f32) -> Vec3 {
-        let e = span.max(self.0.step());
-        let dx = self.height_at(x + e, z) - self.height_at(x - e, z);
-        let dz = self.height_at(x, z + e) - self.height_at(x, z - e);
-        Vec3::new(-dx, 2.0 * e, -dz).normalize()
+        self.0.normal_at(x, z, span.max(0.05))
     }
 }
 

@@ -27,5 +27,5 @@ pub use mesh::{Mesh, Vertex};
 pub use render::{
     FieldSurface, GlyphMapping, GlyphSetId, Light, Material, Raster, Renderer3D, Splat, SplatLayer, Stats, SurfaceGlyphs,
 };
-pub use terrain::{Heightmap, smooth_band, splat_color};
+pub use terrain::{HeightField, Heightmap, chunk_mesh, smooth_band, splat_color};
 pub use texture::{Texture, TextureId};

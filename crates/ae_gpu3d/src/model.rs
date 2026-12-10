@@ -101,7 +101,12 @@ impl Gpu3D {
                     });
                     Prim { mesh, material, skin }
                 })
-                .collect();
+                .collect::<Vec<Prim>>();
+            // Bent on the GPU into the model's space: their upload bounds
+            // say nothing about where they end up.
+            for p in prims.iter().filter(|p| p.skin.is_some()) {
+                self.never_cull(p.mesh);
+            }
             let skin = skin.map(|s| (s, Pose::skin_matrices_from(model, s, &world)));
             parts.push(Part { node: i, mesh: m, world: world[i], skin, prims });
         }

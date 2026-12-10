@@ -9,7 +9,7 @@ struct Globals {
     forward: vec4<f32>,   // camera forward (for view depth)
     light_vp: mat4x4<f32>,
     shadow: vec4<f32>,    // x = on, y = depth bias, z = normal offset (world), w = strength
-    shadow2: vec4<f32>,   // x = shadowed light index, y = map size
+    shadow2: vec4<f32>,   // x = shadowed light index, y = map size, z = edge fade
     fog: vec4<f32>,       // rgb, w = density
     fog2: vec4<f32>,      // x = start, y = on
     glyph: vec4<f32>,     // x = surface glyphs on (pixel output)
@@ -84,7 +84,13 @@ fn shadow_visibility(world: vec3<f32>, n: vec3<f32>) -> f32 {
     lit = lit + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(0.5, -0.5) * texel, z);
     lit = lit + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(-0.5, 0.5) * texel, z);
     lit = lit + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(0.5, 0.5) * texel, z);
-    return 1.0 - clamp(g.shadow.w, 0.0, 1.0) * (1.0 - lit / 4.0);
+    // Fade out toward the map's edge (as ae_raster::Shadow::edge_fade).
+    let e = max(abs(c.x), abs(c.y));
+    var fade = 1.0;
+    if (g.shadow2.z > 0.0) {
+        fade = smoothstep(0.0, 1.0, clamp((1.0 - e) / g.shadow2.z, 0.0, 1.0));
+    }
+    return 1.0 - clamp(g.shadow.w, 0.0, 1.0) * fade * (1.0 - lit / 4.0);
 }
 
 struct ShadowOut {

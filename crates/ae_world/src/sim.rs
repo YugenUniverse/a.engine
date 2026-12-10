@@ -44,7 +44,7 @@ impl Sim {
         let mut world = World::new();
         world.insert_resource(time);
         let mut post = Schedule::default();
-        post.add_systems((crate::ground::stand_on_ground, transform::propagate).chain());
+        post.add_systems((crate::ground::stand_on_ground, transform::propagate, crate::spatial::index_spatial).chain());
         let mut remember = Schedule::default();
         remember.add_systems(transform::remember_previous);
         Self {
@@ -122,6 +122,9 @@ impl Sim {
         for update in &self.messages {
             update(&mut self.world);
         }
+        // Removed-component events are read by the next frame's systems,
+        // then dropped.
+        self.world.clear_trackers();
     }
 
     /// Bring every `GlobalTransform` up to date now (after spawning or

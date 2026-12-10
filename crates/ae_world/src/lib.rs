@@ -29,6 +29,8 @@
 pub mod ground;
 pub mod render;
 pub mod scene;
+pub mod spatial;
+pub mod stream;
 mod sim;
 mod time;
 mod transform;
@@ -38,6 +40,8 @@ pub use ae_raster::serde;
 pub use bevy_ecs;
 pub use ground::{OnGround, Terrain};
 pub use scene::{Prefab, SceneError, SceneRegistry};
+pub use spatial::{Indexed, SpatialIndex};
+pub use stream::{ChunkLod, StreamStats, TerrainChunk, TerrainStream};
 pub use sim::Sim;
 pub use time::Time;
 pub use transform::{GlobalTransform, Interpolated, Transform, propagate, remember_previous, world_transform};
@@ -53,6 +57,7 @@ pub mod prelude {
     };
     pub use crate::ground::{OnGround, Terrain};
     pub use crate::scene::{Prefab, SceneRegistry};
+    pub use crate::spatial::{Indexed, SpatialIndex};
     pub use crate::{GlobalTransform, Interpolated, Sim, Time, Transform};
     pub use bevy_ecs::prelude::*;
 }

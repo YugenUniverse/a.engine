@@ -97,6 +97,8 @@ pub struct Stats {
     pub point_lights: usize,
     /// Light entries over all clusters (how much culling left to shade).
     pub light_refs: usize,
+    /// Mesh instances skipped: out of view and casting no shadow in view.
+    pub culled: usize,
 }
 
 #[repr(C)]
@@ -264,6 +266,8 @@ struct GpuMesh {
     uv_scale: ae_raster::glam::Vec2,
     /// Which way u and v run in the mesh's own space ([`Mesh::uv_axes`]).
     uv_axes: (Vec3, Vec3),
+    /// Bounds in the mesh's own space, for culling.
+    bounds: (Vec3, Vec3),
 }
 
 fn vertex_raw(v: &ae_raster::Vertex) -> VertexRaw {
@@ -289,6 +293,10 @@ pub struct Gpu3D {
     pub ambient: Vec3,
     /// Shadow map for the first directional light (`None` = no shadows).
     pub shadow: Option<Shadow>,
+    /// Skip mesh instances outside the camera's view (on by default). An
+    /// instance that may cast a shadow into view (inside the shadow
+    /// map's reach) is kept.
+    pub cull: bool,
     pub fog: Option<Fog>,
     /// Glow in the pixel output ([`Gpu3D::render_layer`]).
     pub bloom: Option<Bloom>,
@@ -696,6 +704,7 @@ impl Gpu3D {
             shadow: None,
             fog: None,
             stats: Stats::default(),
+            cull: true,
             view: Rect::new(0, 0, 1, 1),
             sub: (1, 1),
             size: (1, 1),
@@ -810,6 +819,12 @@ impl Gpu3D {
         if gpu.vertex_count == mesh.vertices.len() as u32 && gpu.vertex_count > 0 {
             let verts: Vec<VertexRaw> = mesh.vertices.iter().map(vertex_raw).collect();
             self.queue.write_buffer(&gpu.vertices, 0, bytemuck::cast_slice(&verts));
+            let bounds = mesh.bounds();
+            if let Some(Some(m)) = self.meshes.get_mut(id.0 as usize)
+                && m.bounds.1.x < 1e8
+            {
+                m.bounds = bounds;
+            }
         } else {
             self.meshes[id.0 as usize] = Some(self.make_mesh(mesh));
         }
@@ -842,6 +857,14 @@ impl Gpu3D {
             index_count: indices.len() as u32,
             uv_scale: mesh.uv_world_scale(),
             uv_axes: mesh.uv_axes(),
+            bounds: if mesh.vertices.is_empty() { (Vec3::ZERO, Vec3::ZERO) } else { mesh.bounds() },
+        }
+    }
+
+    /// Draw this mesh whatever the camera sees (meshes bent on the GPU).
+    pub(crate) fn never_cull(&mut self, id: MeshId) {
+        if let Some(Some(m)) = self.meshes.get_mut(id.0 as usize) {
+            m.bounds = (Vec3::splat(-1e9), Vec3::splat(1e9));
         }
     }
 
@@ -1059,6 +1082,38 @@ impl Gpu3D {
         let layers = material.splat.map_or([None; 4], |s| {
             s.layers.map(|l| l.and_then(|l| self.glyph_atlas.range(l.set)).map(|(first, count, _)| (first, count)))
         });
+        // Culling: out of view, and too far from the shadow's center to cast
+        // into it.
+        let bounds = self.mesh_ref(mesh).map(|g| g.bounds).unwrap_or_default();
+        let visible: Vec<Mat4>;
+        let models = if self.cull {
+            let vp = self.camera.view_proj(self.aspect());
+            let (center, radius) = ((bounds.0 + bounds.1) * 0.5, (bounds.1 - bounds.0).length() * 0.5);
+            let shadow = self.shadow;
+            visible = models
+                .iter()
+                .filter(|m| {
+                    if sprite_field::in_view(&(vp * **m), bounds.0, bounds.1) {
+                        return true;
+                    }
+                    let Some(sh) = shadow else { return false };
+                    // Shadow casters: by distance across the ground (a caster
+                    // high above still shades what's below it).
+                    let c = m.transform_point3(center);
+                    let scale = m.x_axis.length().max(m.y_axis.length()).max(m.z_axis.length());
+                    let d = ae_raster::glam::Vec2::new(c.x - sh.center.x, c.z - sh.center.z).length();
+                    d < sh.radius * 1.5 + radius * scale
+                })
+                .copied()
+                .collect();
+            self.stats.culled += models.len() - visible.len();
+            if visible.is_empty() {
+                return;
+            }
+            &visible[..]
+        } else {
+            models
+        };
         self.materials.push(MaterialRaw::from(material, fit, layers));
         let first = self.instances.len() as u32;
         for m in models {
@@ -1133,7 +1188,7 @@ impl Gpu3D {
                     self.rebuild_env();
                 }
                 let off = s.normal_offset * s.texel_world();
-                (s.view_proj(dir), [1.0, s.depth_bias(), off, s.strength], [i as f32, size as f32, 0.0, 0.0])
+                (s.view_proj(dir), [1.0, s.depth_bias(), off, s.strength], [i as f32, size as f32, s.fade.clamp(0.0, 1.0), 0.0])
             }
             _ => (Mat4::IDENTITY, [0.0; 4], [0.0; 4]),
         };
