@@ -255,7 +255,8 @@ pub(crate) struct ParticlePass {
     pipe: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     globals: wgpu::BindGroup,
-    pub(crate) systems: Vec<ParticleSystem>,
+    /// (`None` once freed; ids aren't reused.)
+    pub(crate) systems: Vec<Option<ParticleSystem>>,
     frame: u32,
 }
 
@@ -312,13 +313,13 @@ impl ParticlePass {
     }
 
     pub(crate) fn begin(&mut self) {
-        self.systems.iter_mut().for_each(|s| s.stepped = false);
+        self.systems.iter_mut().flatten().for_each(|s| s.stepped = false);
     }
 
     /// Write the uniforms of the systems stepped this frame.
     pub(crate) fn upload(&mut self, queue: &wgpu::Queue, time: f32) {
         self.frame = self.frame.wrapping_add(1);
-        for s in self.systems.iter_mut().filter(|s| s.stepped) {
+        for s in self.systems.iter_mut().flatten().filter(|s| s.stepped) {
             let dt = s.last.map_or(0.0, |l| (time - l).clamp(0.0, 0.1));
             s.last = Some(time);
             let raw = EmitterRaw::new(&s.emitter, s.count, dt, s.burst, self.frame);
@@ -328,14 +329,14 @@ impl ParticlePass {
     }
 
     pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
-        if !self.systems.iter().any(|s| s.stepped) {
+        if !self.systems.iter().flatten().any(|s| s.stepped) {
             return;
         }
         let mut pass = encoder
             .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ae particles"), timestamp_writes: None });
         pass.set_pipeline(&self.pipe);
         pass.set_bind_group(0, &self.globals, &[]);
-        for s in self.systems.iter().filter(|s| s.stepped) {
+        for s in self.systems.iter().flatten().filter(|s| s.stepped) {
             pass.set_bind_group(1, &s.bind, &[]);
             pass.dispatch_workgroups(s.count.div_ceil(64), 1, 1);
         }
@@ -384,11 +385,15 @@ impl Gpu3D {
                 wgpu::BindGroupEntry { binding: 11, resource: state_buf.as_entire_binding() },
                 wgpu::BindGroupEntry {
                     binding: 12,
-                    resource: self.sprite_batches[batch.0 as usize].0.as_entire_binding(),
+                    resource: self.sprite_batches[batch.0 as usize]
+                        .as_ref()
+                        .expect("a batch just uploaded")
+                        .0
+                        .as_entire_binding(),
                 },
             ],
         });
-        pass.systems.push(ParticleSystem {
+        pass.systems.push(Some(ParticleSystem {
             emitter: *emitter,
             count,
             batch,
@@ -397,21 +402,29 @@ impl Gpu3D {
             last: None,
             stepped: false,
             burst: false,
-        });
+        }));
         Particles(pass.systems.len() as u32 - 1)
+    }
+
+    /// Free a particle system's GPU memory (its id draws nothing after).
+    pub fn free_particles(&mut self, id: Particles) {
+        let freed = self.particle_pass.as_mut().and_then(|p| p.systems.get_mut(id.0 as usize)?.take());
+        if let Some(s) = freed {
+            self.free_sprites(s.batch);
+        }
     }
 
     /// Change a system's emitter (move it, change its colors or rate of
     /// fire); its `count` stays the one it was made with.
     pub fn set_particles(&mut self, id: Particles, emitter: &ParticleEmitter) {
-        if let Some(s) = self.particle_pass.as_mut().and_then(|p| p.systems.get_mut(id.0 as usize)) {
+        if let Some(s) = self.particle_pass.as_mut().and_then(|p| p.systems.get_mut(id.0 as usize)?.as_mut()) {
             s.emitter = *emitter;
         }
     }
 
     /// Every particle of the system is born at its next step.
     pub fn burst_particles(&mut self, id: Particles) {
-        if let Some(s) = self.particle_pass.as_mut().and_then(|p| p.systems.get_mut(id.0 as usize)) {
+        if let Some(s) = self.particle_pass.as_mut().and_then(|p| p.systems.get_mut(id.0 as usize)?.as_mut()) {
             s.burst = true;
         }
     }
@@ -419,7 +432,9 @@ impl Gpu3D {
     /// Step a system (by the time since it was last drawn: `Gpu3D::time`)
     /// and draw it. Systems not drawn are frozen.
     pub fn draw_particles(&mut self, id: Particles, style: &SpriteStyle) {
-        let Some(s) = self.particle_pass.as_mut().and_then(|p| p.systems.get_mut(id.0 as usize)) else { return };
+        let Some(s) = self.particle_pass.as_mut().and_then(|p| p.systems.get_mut(id.0 as usize)?.as_mut()) else {
+            return;
+        };
         s.stepped = true;
         let (batch, count) = (s.batch, s.count);
         if self.push_sprite_style(style, 0, count) {

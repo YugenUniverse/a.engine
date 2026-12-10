@@ -175,6 +175,14 @@ impl Gpu3D {
         AsciiSprite { frames, cols, rows, aspect: (cols * cw) as f32 / (rows * ch) as f32, quad }
     }
 
+    /// Free the art's GPU memory (its frames and quad).
+    pub fn free_ascii(&mut self, art: AsciiSprite) {
+        for t in art.frames {
+            self.free_texture(t);
+        }
+        self.free_mesh(art.quad);
+    }
+
     /// Draw frame `frame` of the art with this transform (from
     /// [`AsciiSprite::billboard`], [`AsciiSprite::placed`], or your own
     /// mapping the unit quad x −0.5..0.5, y 0..1). `material` lights it

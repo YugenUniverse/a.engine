@@ -15,6 +15,10 @@ use crate::{Gpu3D, MeshId};
 #[derive(Clone, Debug)]
 pub struct GpuModel {
     parts: Vec<Part>,
+    /// The model's textures (shared by its copies).
+    textures: Vec<TextureId>,
+    /// A copy owns only its bent vertex buffers; the rest is the original's.
+    copy: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -101,7 +105,23 @@ impl Gpu3D {
             let skin = skin.map(|s| (s, Pose::skin_matrices_from(model, s, &world)));
             parts.push(Part { node: i, mesh: m, world: world[i], skin, prims });
         }
-        GpuModel { parts }
+        GpuModel { parts, textures, copy: false }
+    }
+
+    /// Free a model's GPU memory. A copy frees only its own bent
+    /// vertices; the original frees the meshes and textures its copies
+    /// share, so free the copies along with it (or first).
+    pub fn free_model(&mut self, gpu: GpuModel) {
+        for prim in gpu.parts.iter().flat_map(|p| &p.prims) {
+            if !gpu.copy || prim.skin.is_some() {
+                self.free_mesh(prim.mesh);
+            }
+        }
+        if !gpu.copy {
+            for &t in &gpu.textures {
+                self.free_texture(t);
+            }
+        }
     }
 
     /// Another copy of an uploaded model to pose on its own (a second
@@ -110,6 +130,7 @@ impl Gpu3D {
     /// it was uploaded from.
     pub fn copy_model(&mut self, gpu: &GpuModel, model: &Model) -> GpuModel {
         let mut copy = gpu.clone();
+        copy.copy = true;
         for part in &mut copy.parts {
             for (k, prim) in part.prims.iter_mut().enumerate() {
                 let Some((src, _)) = &prim.skin else { continue };
@@ -123,7 +144,8 @@ impl Gpu3D {
 
     fn skin_target(&mut self, src: &SkinSource, mesh: MeshId) -> SkinTarget {
         let pass = self.skin_pass.get_or_insert_with(|| SkinPass::new(&self.device));
-        SkinTarget::new(&self.device, pass, src, &self.meshes[mesh.0 as usize].vertices)
+        let vertices = &self.meshes[mesh.0 as usize].as_ref().expect("a mesh just uploaded").vertices;
+        SkinTarget::new(&self.device, pass, src, vertices)
     }
 
     /// Draw a model at rest, placed by `placement`, each primitive in its

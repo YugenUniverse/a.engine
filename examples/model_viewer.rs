@@ -544,7 +544,11 @@ impl Viewer {
         let (pos, _) = poses[0].1;
         let sc = self.scene.as_mut()?;
         if std::mem::take(&mut self.reupload) {
-            // (The old buffers stay: nothing frees GPU memory yet.)
+            // Free the old model's GPU memory: the copies, then the original
+            // (whose meshes and textures they shared).
+            for old in std::mem::take(&mut sc.pack).into_iter().rev() {
+                sc.r.free_model(old);
+            }
             sc.pack = vec![sc.r.upload_model(model)];
         }
         while sc.pack.len() < foxes {

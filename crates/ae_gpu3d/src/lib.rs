@@ -63,6 +63,15 @@ pub const MAX_LIGHTS: usize = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MeshId(u32);
 
+/// Counts of what's on the GPU (see [`Gpu3D::resources`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Resources {
+    pub meshes: usize,
+    pub textures: usize,
+    pub sprite_batches: usize,
+    pub particle_systems: usize,
+}
+
 /// Counts from the last frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -284,7 +293,8 @@ pub struct Gpu3D {
     instances_buf: wgpu::Buffer,
     instances_cap: usize,
     bind: wgpu::BindGroup,
-    meshes: Vec<GpuMesh>,
+    /// Uploaded meshes (`None` once freed; ids aren't reused).
+    meshes: Vec<Option<GpuMesh>>,
     instances: Vec<InstanceRaw>,
     materials: Vec<MaterialRaw>,
     draws: Vec<DrawCmd>,
@@ -292,7 +302,7 @@ pub struct Gpu3D {
     tex_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// Bind groups for registered textures; `white` stands in for none.
-    textures: Vec<wgpu::BindGroup>,
+    textures: Vec<Option<wgpu::BindGroup>>,
     white: wgpu::BindGroup,
     pipe_shadow: wgpu::RenderPipeline,
     shadow_layout: wgpu::BindGroupLayout,
@@ -323,7 +333,7 @@ pub struct Gpu3D {
     sprite_style_cap: usize,
     sprite_style_align: u64,
     sprite_bind: wgpu::BindGroup,
-    sprite_batches: Vec<(wgpu::Buffer, u32)>,
+    sprite_batches: Vec<Option<(wgpu::Buffer, u32)>>,
     sprite_frame: Vec<SpriteRaw>,
     sprite_frame_buf: wgpu::Buffer,
     sprite_frame_cap: usize,
@@ -748,7 +758,7 @@ impl Gpu3D {
     /// Put a mesh on the GPU. Keep the id; draw it any number of times.
     pub fn upload(&mut self, mesh: &Mesh) -> MeshId {
         let gpu = self.make_mesh(mesh);
-        self.meshes.push(gpu);
+        self.meshes.push(Some(gpu));
         MeshId(self.meshes.len() as u32 - 1)
     }
 
@@ -758,12 +768,12 @@ impl Gpu3D {
     /// surface glyphs don't swim as it bends. Otherwise the mesh is
     /// replaced whole.
     pub fn update_mesh(&mut self, id: MeshId, mesh: &Mesh) {
-        let Some(gpu) = self.meshes.get(id.0 as usize) else { return };
+        let Some(gpu) = self.mesh_ref(id) else { return };
         if gpu.vertex_count == mesh.vertices.len() as u32 && gpu.vertex_count > 0 {
             let verts: Vec<VertexRaw> = mesh.vertices.iter().map(vertex_raw).collect();
             self.queue.write_buffer(&gpu.vertices, 0, bytemuck::cast_slice(&verts));
         } else {
-            self.meshes[id.0 as usize] = self.make_mesh(mesh);
+            self.meshes[id.0 as usize] = Some(self.make_mesh(mesh));
         }
     }
 
@@ -797,6 +807,49 @@ impl Gpu3D {
         }
     }
 
+    fn mesh_ref(&self, id: MeshId) -> Option<&GpuMesh> {
+        self.meshes.get(id.0 as usize)?.as_ref()
+    }
+
+    fn sprite_batch_ref(&self, batch: SpriteBatch) -> Option<&(wgpu::Buffer, u32)> {
+        self.sprite_batches.get(batch.0 as usize)?.as_ref()
+    }
+
+    /// Free a mesh's GPU memory. Its id draws nothing from now on (ids
+    /// aren't reused, so a stale one never draws something else).
+    pub fn free_mesh(&mut self, id: MeshId) {
+        if let Some(slot) = self.meshes.get_mut(id.0 as usize) {
+            *slot = None;
+        }
+    }
+
+    /// Free a texture's GPU memory; materials using it draw untextured.
+    pub fn free_texture(&mut self, id: TextureId) {
+        if let Some(slot) = self.textures.get_mut(id.0 as usize) {
+            *slot = None;
+        }
+    }
+
+    /// Free a sprite batch's GPU memory.
+    pub fn free_sprites(&mut self, batch: SpriteBatch) {
+        if let Some(slot) = self.sprite_batches.get_mut(batch.0 as usize) {
+            *slot = None;
+        }
+        // (Its lighting bind group would keep the buffer alive.)
+        self.sprite_light_binds.remove(&Some(batch.0));
+    }
+
+    /// What's on the GPU now: meshes, textures, sprite batches and particle
+    /// systems (watch it to find what isn't freed).
+    pub fn resources(&self) -> Resources {
+        Resources {
+            meshes: self.meshes.iter().flatten().count(),
+            textures: self.textures.iter().flatten().count(),
+            sprite_batches: self.sprite_batches.iter().flatten().count(),
+            particle_systems: self.particle_pass.as_ref().map_or(0, |p| p.systems.iter().flatten().count()),
+        }
+    }
+
     /// Take `fresh`'s pipelines (built from reloaded shaders).
     fn take_pipelines(&mut self, fresh: Gpu3D) {
         self.pipe_cull = fresh.pipe_cull;
@@ -814,7 +867,7 @@ impl Gpu3D {
     /// same textures in the same order lets both share materials.
     pub fn add_texture(&mut self, texture: &Texture) -> TextureId {
         let bind = make_texture(&self.device, &self.queue, &self.tex_layout, &self.sampler, texture);
-        self.textures.push(bind);
+        self.textures.push(Some(bind));
         TextureId(self.textures.len() as u32 - 1)
     }
 
@@ -899,13 +952,14 @@ impl Gpu3D {
             // Storage too: the lighting pass reads it.
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
         });
-        self.sprite_batches.push((buf, raw.len() as u32));
+        self.sprite_batches.push(Some((buf, raw.len() as u32)));
         SpriteBatch(self.sprite_batches.len() as u32 - 1)
     }
 
     /// Queue a static sprite batch with a style.
     pub fn draw_sprite_batch(&mut self, batch: SpriteBatch, style: &SpriteStyle) {
-        let Some(&(_, count)) = self.sprite_batches.get(batch.0 as usize) else { return };
+        let Some((_, count)) = self.sprite_batch_ref(batch) else { return };
+        let count = *count;
         if count > 0 && self.push_sprite_style(style, 0, count) {
             self.stats.sprites += count as usize;
             self.push_sprite_draw(SpriteSource::Batch { batch, first: 0 }, count);
@@ -942,15 +996,16 @@ impl Gpu3D {
 
     /// Queue many copies of a mesh (grass, rocks, crowds) in one draw.
     pub fn draw_instanced(&mut self, mesh: MeshId, models: &[Mat4], material: &Material) {
-        if models.is_empty() || mesh.0 as usize >= self.meshes.len() {
+        let Some(gm) = self.mesh_ref(mesh) else { return };
+        if models.is_empty() {
             return;
         }
+        let (uv_scale, uv_axes, tris) = (gm.uv_scale, gm.uv_axes, gm.index_count as usize / 3);
         let mat = self.materials.len() as u32;
         let fit = material.glyphs.and_then(|g| self.glyph_atlas.range(g.set)).map(|(first, count, aspect)| {
             // Object scale from the first instance, along each UV direction
             // (glyph size stays in world units, round on stretched objects).
             let m = Mat3::from_mat4(models[0]);
-            let gm = &self.meshes[mesh.0 as usize];
             let stretch = |axis: Vec3| {
                 let len = axis.length();
                 if len > 1e-8 {
@@ -959,7 +1014,7 @@ impl Gpu3D {
                     (m.x_axis.length() + m.y_axis.length() + m.z_axis.length()) / 3.0
                 }
             };
-            let uv_world = gm.uv_scale * ae_raster::glam::Vec2::new(stretch(gm.uv_axes.0), stretch(gm.uv_axes.1));
+            let uv_world = uv_scale * ae_raster::glam::Vec2::new(stretch(uv_axes.0), stretch(uv_axes.1));
             let px_scale = self.size.1 as f32 / self.out_size.1.max(1) as f32;
             GlyphFit { first, count, aspect, uv_world, px_scale }
         });
@@ -975,7 +1030,6 @@ impl Gpu3D {
                 _pad: [0; 3],
             });
         }
-        let tris = self.meshes[mesh.0 as usize].index_count as usize / 3;
         self.stats.draws += 1;
         self.stats.instances += models.len();
         self.stats.triangles += tris * models.len();
@@ -1191,7 +1245,10 @@ impl Gpu3D {
             let offset = (d.style as u64 * self.sprite_style_align) as u32;
             pass.set_bind_group(1, &self.sprite_bind, &[offset]);
             let (buf, start, count) = match d.source {
-                SpriteSource::Batch { batch, first } => (&self.sprite_batches[batch.0 as usize].0, first, d.count),
+                SpriteSource::Batch { batch, first } => match self.sprite_batch_ref(batch) {
+                    Some((buf, _)) => (buf, first, d.count),
+                    None => continue,
+                },
                 SpriteSource::Frame { first, count } => (&self.sprite_frame_buf, first, count),
             };
             let from = start as u64 * SPRITE_STRIDE;
@@ -1230,7 +1287,10 @@ impl Gpu3D {
         }
         for d in &self.sprite_draws {
             let (key, input) = match d.source {
-                SpriteSource::Batch { batch, .. } => (Some(batch.0), &self.sprite_batches[batch.0 as usize].0),
+                SpriteSource::Batch { batch, .. } => match self.sprite_batches.get(batch.0 as usize) {
+                    Some(Some((buf, _))) => (Some(batch.0), buf),
+                    _ => continue,
+                },
                 SpriteSource::Frame { .. } => (None, &self.sprite_frame_buf),
             };
             self.sprite_light_binds.entry(key).or_insert_with(|| {
@@ -1330,14 +1390,14 @@ impl Gpu3D {
     fn draw_all(&self, pass: &mut wgpu::RenderPass<'_>, main: bool) {
         let stride = std::mem::size_of::<InstanceRaw>() as u64;
         for d in &self.draws {
-            let mesh = &self.meshes[d.mesh.0 as usize];
+            let Some(mesh) = self.mesh_ref(d.mesh) else { continue };
             if mesh.index_count == 0 {
                 continue;
             }
             if main {
                 pass.set_pipeline(if d.double_sided { &self.pipe_double } else { &self.pipe_cull });
             }
-            let tex = d.texture.and_then(|t| self.textures.get(t.0 as usize)).unwrap_or(&self.white);
+            let tex = d.texture.and_then(|t| self.textures.get(t.0 as usize)?.as_ref()).unwrap_or(&self.white);
             pass.set_bind_group(1, tex, &[]);
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             let start = d.first_instance as u64 * stride;

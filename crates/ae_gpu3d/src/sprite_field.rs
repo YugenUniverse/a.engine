@@ -59,6 +59,11 @@ impl SpriteField {
 }
 
 impl Gpu3D {
+    /// Free a sprite field's GPU memory.
+    pub fn free_sprite_field(&mut self, field: SpriteField) {
+        self.free_sprites(field.batch);
+    }
+
     /// Upload a field of sprites cut into `chunk`-sized squares (a few
     /// metres: a few hundred chunks in view is fine).
     pub fn upload_sprite_field(&mut self, sprites: &[GlyphSprite], chunk: f32) -> SpriteField {
