@@ -11,7 +11,8 @@
 //!
 //! Mouse: drag to orbit, wheel to zoom (from the whole field down to single
 //! glyphs). w: wind (calm / breeze / gale) · x: a second, crossing wind ·
-//! g: grass on/off · l: firefly and ember lights on/off · e: shockwave from
+//! g: grass on/off · k: grass budget (40k / 20k / 80k blades a frame, or
+//! off: all the level of detail keeps) · l: firefly and ember lights on/off · e: shockwave from
 //! the walker · p: throw a stone into the pond · r: render scale (auto by
 //! default: fewer pixels when frames run slow, to hold 60 fps; or fixed
 //! 100 / 75 / 50% of the window pixels) · b: bloom · f: fog · space: pause · q: quit.
@@ -21,7 +22,7 @@
 
 use aengine::gpu3d::{
     Bloom, DynamicScale, Facing, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId,
-    SpriteBatch, SpriteStyle, WaterLayer, Wind,
+    SpriteBatch, SpriteBudget, SpriteField, SpriteLod, SpriteStyle, WaterLayer, Wind,
 };
 use aengine::prelude::*;
 use aengine::raster::glam::{Mat4, Vec2, Vec3};
@@ -42,6 +43,13 @@ const FLIGHT: f32 = 0.9;
 const POND_RADIUS: f32 = 2.4;
 const FIREFLIES: usize = 140;
 const SCALES: [f32; 3] = [1.0, 0.75, 0.5];
+/// Grass blades sent a frame (`k` cycles; None: every blade the level of
+/// detail keeps, however many that is).
+const BUDGETS: [Option<u32>; 4] = [Some(40_000), Some(20_000), Some(80_000), None];
+/// The grass's own level of detail: every blade within 7 m, then thinning
+/// with the square of the distance (even blades per screen pixel), none
+/// past 18 m. The budget scales the share it keeps.
+const GRASS_LOD: SpriteLod = SpriteLod { full: 7.0, far: 18.0, widen: 2.0 };
 
 /// A stone the walker throws into the pond.
 struct Stone {
@@ -59,7 +67,7 @@ struct Scene {
     /// Stones of a few shapes (`Mesh::rock`).
     stones: Vec<MeshId>,
     moon: MeshId,
-    grass: SpriteBatch,
+    grass: SpriteField,
     flowers: SpriteBatch,
     grass_set: GlyphSetId,
     flower_set: GlyphSetId,
@@ -88,6 +96,13 @@ struct Meadow {
     wind: usize,
     grass_on: bool,
     small_lights: bool,
+    /// Index into BUDGETS.
+    budget: usize,
+    grass_budget: SpriteBudget,
+    /// Blades the last frame sent.
+    grass_sent: usize,
+    /// The last frame's seconds (the budget eases by it).
+    dt: f32,
     /// Index into SCALES; None: automatic.
     scale: Option<usize>,
     auto: DynamicScale,
@@ -174,7 +189,7 @@ impl Scene {
             pillar: r.upload(&Mesh::cylinder(0.8, 3.6, 32)),
             stones: (0..5).map(|k| r.upload(&Mesh::rock(0.17, k))).collect(),
             moon: r.upload(&Mesh::sphere(1.0, 32, 20)),
-            grass: r.upload_sprites(&grass),
+            grass: r.upload_sprite_field(&grass, 2.0),
             flowers: r.upload_sprites(&flowers),
             r,
             grass_set,
@@ -209,6 +224,10 @@ impl Meadow {
             wind: 1,
             grass_on: true,
             small_lights: true,
+            budget: 0,
+            grass_budget: SpriteBudget::new(40_000),
+            grass_sent: 0,
+            dt: 1.0 / 60.0,
             scale: None,
             auto: DynamicScale::new(60.0),
             bloom: true,
@@ -308,6 +327,10 @@ impl Game for Meadow {
             ctx.quit();
         }
         self.auto.update(ctx.dt());
+        self.dt = ctx.dt();
+        if ctx.pressed(Key::Char('k')) {
+            self.budget = (self.budget + 1) % BUDGETS.len();
+        }
         if ctx.pressed(Key::Char('w')) {
             self.wind = (self.wind + 1) % 3;
         }
@@ -399,7 +422,7 @@ impl Game for Meadow {
         let on = |b: bool| if b { "on" } else { "off" };
         let hud = format!(
             " meadow · [#fff]{}[/] fps · {}k glyph sprites · {} lights in view · [#fff]drag[/] orbit · \
-             [#fff]wheel[/] zoom · [#fff]w[/] wind [#8cf]{}[/] · [#fff]x[/] crosswind [#8cf]{}[/] · [#fff]g[/] grass [#8cf]{}[/] · \
+             [#fff]wheel[/] zoom · [#fff]w[/] wind [#8cf]{}[/] · [#fff]x[/] crosswind [#8cf]{}[/] · [#fff]g[/] grass [#8cf]{}[/] · [#fff]k[/] grass budget [#8cf]{}[/] · \
              [#fff]l[/] small lights [#8cf]{}[/] · [#fff]e[/] shockwave · [#fff]p[/] stone · [#fff]r[/] resolution [#8cf]{}[/] · [#fff]b[/] bloom [#8cf]{}[/] · \
              [#fff]f[/] fog [#8cf]{}[/] · [#fff]space[/] pause · [#fff]q[/] quit ",
             ctx.fps().round(),
@@ -408,6 +431,10 @@ impl Game for Meadow {
             ["calm", "breeze", "gale"][self.wind],
             on(self.crosswind),
             on(self.grass_on),
+            match BUDGETS[self.budget] {
+                Some(n) => format!("{}k ({}k)", n / 1000, self.grass_sent / 1000),
+                None => format!("off ({}k)", self.grass_sent / 1000),
+            },
             on(self.small_lights),
             match self.scale {
                 None => format!("auto {}%", (self.auto.scale() * 100.0).round()),
@@ -587,9 +614,21 @@ impl Meadow {
             },
         );
 
+        self.grass_sent = 0;
         if self.grass_on {
-            let grass = SpriteStyle { fade: Some((7.0, 16.0)), ..SpriteStyle::grass(sc.grass_set, 3) };
-            r.draw_sprite_batch(sc.grass, &grass);
+            // A fixed number of blades, shared by distance (see
+            // `SpriteBudget`); the camera and fit are set above.
+            let lod = match BUDGETS[self.budget] {
+                Some(total) => {
+                    self.grass_budget.total = total;
+                    r.plan_sprite_budget(&mut self.grass_budget, &[(&sc.grass, GRASS_LOD, 1.0)], self.dt)[0]
+                }
+                None => GRASS_LOD,
+            };
+            let grass = SpriteStyle { lod: Some(lod), ..SpriteStyle::grass(sc.grass_set, 3) };
+            let before = r.stats.sprites;
+            r.draw_sprite_field(&sc.grass, &grass);
+            self.grass_sent = r.stats.sprites - before;
             let flowers =
                 // Pale specks that read on the dark (as the reference's `* o`).
                 SpriteStyle { wind: 0.7, fade: Some((7.0, 16.0)), field: true, unlit: true, ..SpriteStyle::new(sc.flower_set) };
@@ -718,4 +757,64 @@ fn main() -> std::io::Result<()> {
     let config =
         Config { title: "a.engine · meadow".into(), cols: 160, rows: 50, fit_window: true, ..Default::default() };
     aengine::run(config, Meadow::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Frame time headless at 1080p, the camera circling and the grass
+    /// under each budget (`AE_BENCH_ONLY` picks by name; `AE_BENCH_RES`:
+    /// an index into SCALES, 0 = 100%):
+    /// `cargo test --release --example meadow frame_time -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn frame_time() {
+        let only = std::env::var("AE_BENCH_ONLY").unwrap_or_default();
+        let res = std::env::var("AE_BENCH_RES").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let runs = BUDGETS
+            .iter()
+            .enumerate()
+            .map(|(k, b)| (b.map_or("budget off".to_string(), |n| format!("budget {}k", n / 1000)), k, true));
+        for (name, k, grass) in runs.chain([("grass off".to_string(), 0, false)]) {
+            if !only.is_empty() && !name.contains(only.as_str()) {
+                continue;
+            }
+            let ctx = match aengine::render::gpu::headless_context() {
+                Ok(c) => c,
+                Err(e) => return eprintln!("skipping meadow benchmark: {e}"),
+            };
+            let mut m = Meadow::new();
+            m.scene = Some(Scene::new(Gpu3D::with_context(&ctx).unwrap()).unwrap());
+            (m.budget, m.scale, m.grass_on) = (k, Some(res), grass);
+            let view = Rect::new(0, 0, 240, 68);
+            let frames = 300;
+            let (mut start, mut most, mut least, mut sent) = (Instant::now(), 0, usize::MAX, 0);
+            for f in 0..frames + 10 {
+                if f == 10 {
+                    m.scene.as_ref().unwrap().r.wait();
+                    start = Instant::now();
+                }
+                m.t += 1.0 / 60.0;
+                // Round the meadow, in close and back out: light and heavy views.
+                m.orbit.rotate(0.02, 0.0);
+                m.orbit.distance = 7.0 + 5.0 * (f as f32 * 0.03).sin();
+                m.render(&mut Grid::new(view.w, view.h), view, (1920, 1080));
+                if f >= 10 {
+                    let n = m.grass_sent;
+                    (most, least, sent) = (most.max(n), least.min(n), sent + n);
+                }
+            }
+            m.scene.as_ref().unwrap().r.wait();
+            let ms = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+            eprintln!(
+                "{name:<11} {ms:5.1} ms ({:3.0} fps) · grass blades a frame {}k avg, {}k–{}k",
+                1000.0 / ms,
+                sent / frames / 1000,
+                least / 1000,
+                most / 1000
+            );
+        }
+    }
 }

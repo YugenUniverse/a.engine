@@ -49,7 +49,7 @@ use layer_pass::LayerPass;
 use letters_pass::LettersPass;
 pub use model::GpuModel;
 pub use particles::{EmitShape, ParticleEmitter, Particles};
-pub use sprite_field::SpriteField;
+pub use sprite_field::{SpriteBudget, SpriteField};
 pub use sprites::{Facing, GlyphSprite, SpriteBatch, SpriteLod, SpriteStyle, Wind, sprite_rank};
 use sprites::{SPRITE_LIT_STRIDE, SPRITE_STRIDE, SpriteDraw, SpriteRaw, SpriteSource, SpriteStyleRaw};
 
