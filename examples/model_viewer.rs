@@ -148,7 +148,7 @@ impl Viewer {
         let mut v = Self {
             letters: true,
             fine: 2,
-            style: aengine::raster::Style { exposure: 4.5, ..aengine::raster::Style::letters() },
+            style: aengine::raster::Style { exposure: 6.5, ..aengine::raster::Style::letters() },
             path,
             model: None,
             assets: Assets::new(".").hot_reload(true),
@@ -278,7 +278,7 @@ impl Viewer {
 
 impl Scene {
     fn new(mut r: Gpu3D, model: &Model) -> Result<Self, String> {
-        let grass_set = r.add_glyph_set_ordered("\\|/(|)`!'", 0.4)?;
+        let grass_set = r.add_glyph_set_ordered("\\|/", -1.5)?; // hairline blades
         let fur = r.add_glyph_set_weighted(" .,:;~-=+*#%", 1.3)?;
         // Sparse to dense, letters in the middle like the reference.
         let letters = r.add_glyph_set_weighted(" .:-=+*xzcvunroaesdbpq08&$#@", 1.4)?;

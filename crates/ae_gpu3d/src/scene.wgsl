@@ -36,7 +36,7 @@ struct Mat {
     glyph: vec4<f32>,     // surface glyphs: xy = cell size (world, box), z = jitter, w = gain
     glyph2: vec4<f32>,    // x = first layer, y = count, z = mapping (0 off, 1 box, 2 along UVs, 3 screen)
     glyph_uv: vec4<f32>,  // xy = glyph cells per UV unit (screen: glyph cell in pixels)
-    ink: vec4<f32>,       // rgb glyph color multiplier
+    ink: vec4<f32>,       // rgb glyph color multiplier, w = texture by world position
     paper: vec4<f32>,     // rgb background multiplier, w = paper lit per pixel
     surf: vec4<f32>,      // field surfaces: rgb = sky color reflected (water); w = 1: no fog
     splat: array<vec4<f32>, 4>, // terrain layers: rgb = color, w = first glyph layer
@@ -403,10 +403,27 @@ fn glyph_coords(i: VsOut, ln: vec3<f32>, wn: vec3<f32>, m: Mat) -> vec2<f32> {
     return q / cell;
 }
 
+// Texture coordinates: the mesh's, or (ink.w set) from world position,
+// projected along the surface's main axis (`uv.xy` repeats per meter;
+// walls stay upright).
+fn surface_uv(i: VsOut, m: Mat) -> vec2<f32> {
+    let n = abs(i.normal);
+    let p = i.world;
+    var q: vec2<f32>;
+    if (n.x >= n.y && n.x >= n.z) {
+        q = vec2<f32>(p.z, -p.y);
+    } else if (n.z >= n.y) {
+        q = vec2<f32>(p.x, -p.y);
+    } else {
+        q = p.xz;
+    }
+    return select(i.uv, q * m.uv.xy, m.ink.w > 0.5);
+}
+
 @fragment
 fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     let m = mats[i.mat];
-    let t = textureSample(tex, samp, i.uv);
+    let t = textureSample(tex, samp, surface_uv(i, m));
     var n = normalize(i.normal);
     // Field surfaces: the slope per pixel (ripples finer than the mesh).
     if (m.extra.w > 0.5 && field_uv(i.world).x >= 0.0) {

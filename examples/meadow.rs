@@ -12,18 +12,19 @@
 //! Mouse: drag to orbit, wheel to zoom (from the whole field down to single
 //! glyphs). w: wind (calm / breeze / gale) · x: a second, crossing wind ·
 //! g: grass on/off · l: firefly and ember lights on/off · e: shockwave from
-//! the walker · p: throw a stone into the pond · r: render scale (100 / 75 / 50% of the window
-//! pixels; 75% by default) · b: bloom · f: fog · space: pause · q: quit.
+//! the walker · p: throw a stone into the pond · r: render scale (auto by
+//! default: fewer pixels when frames run slow, to hold 60 fps; or fixed
+//! 100 / 75 / 50% of the window pixels) · b: bloom · f: fog · space: pause · q: quit.
 //!
 //! Needs the GPU window (the picture goes straight to the screen); in a
 //! terminal it says so and quits.
 
 use aengine::gpu3d::{
-    Bloom, Facing, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId, SpriteBatch,
-    SpriteStyle, WaterLayer, Wind,
+    Bloom, DynamicScale, Facing, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId,
+    SpriteBatch, SpriteStyle, WaterLayer, Wind,
 };
 use aengine::prelude::*;
-use aengine::raster::glam::{Mat4, Vec2, Vec3, Vec4};
+use aengine::raster::glam::{Mat4, Vec2, Vec3};
 use aengine::raster::{
     FieldSurface, Fog, GlyphMapping, GlyphSetId, Light, Material, Mesh, Orbit, Shadow, SurfaceGlyphs, Texture,
     TextureId, Vertex,
@@ -55,7 +56,8 @@ struct Scene {
     pond: MeshId,
     water: GlyphSetId,
     pillar: MeshId,
-    rock: MeshId,
+    /// Stones of a few shapes (`Mesh::rock`).
+    stones: Vec<MeshId>,
     moon: MeshId,
     grass: SpriteBatch,
     flowers: SpriteBatch,
@@ -86,8 +88,9 @@ struct Meadow {
     wind: usize,
     grass_on: bool,
     small_lights: bool,
-    /// Index into SCALES.
-    scale: usize,
+    /// Index into SCALES; None: automatic.
+    scale: Option<usize>,
+    auto: DynamicScale,
     bloom: bool,
     fog: bool,
     paused: bool,
@@ -100,19 +103,27 @@ struct Meadow {
     t: f32,
 }
 
+/// The pillar's skin, once around it: courses of stone blocks (about
+/// 0.3 m high, 0.6 m long), each block its own shade with dark joints,
+/// and moss creeping up from the base (v = 1) in tongues.
 fn moss_texture() -> Texture {
-    Texture::from_fn(128, 128, |x, y| {
+    let blocks = aengine::raster::texgen::bricks(128, 4, 11);
+    let (w, h) = (512, 384);
+    Texture::from_fn(w, h, |x, y| {
+        let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+        let stone = blocks.sample(Vec2::new(u * 4.0, v * 3.0)).truncate() * Vec3::new(0.66, 0.64, 0.6);
         let (fx, fy) = (x as f32, y as f32);
-        let n = ((fx * 0.11).sin() * (fy * 0.07).cos() + (fx * 0.05 + fy * 0.09).sin()) * 0.5;
-        // Moss creeps up from the bottom of the texture (v = 1 at the base).
-        let base = fy / 128.0;
-        if n + base * 0.9 > 0.75 { Vec4::new(0.32, 0.62, 0.25, 1.0) } else { Vec4::new(0.62, 0.6, 0.56, 1.0) }
+        let n = ((fx * 0.045).sin() * (fy * 0.06).cos() + (fx * 0.021 + fy * 0.033).sin()) * 0.5;
+        let m = (n + v * 1.1 - 0.7).clamp(0.0, 0.25) * 4.0;
+        let moss = Vec3::new(0.2, 0.5, 0.3) * (0.6 + 0.8 * stone.x);
+        stone.lerp(moss, m).extend(1.0)
     })
 }
 
 impl Scene {
     fn new(mut r: Gpu3D) -> Result<Self, String> {
-        let grass_set = r.add_glyph_set_ordered("\\|/(|)`!'", 0.4)?;
+        // Hairline blades (eroded strokes), as the reference's grass.
+        let grass_set = r.add_glyph_set_ordered("\\|/", -1.5)?;
         let flower_set = r.add_glyph_set_ordered("*.o+", 1.0)?;
         let spark_set = r.add_glyph_set_ordered("*'.^,", 1.2)?;
         let walker_set = r.add_glyph_set_ordered("@", 1.6)?;
@@ -135,10 +146,9 @@ impl Scene {
             {
                 continue;
             }
-            // Mostly deep green, some lighter, a few dry yellow-green.
-            let shade = rng.range_f32(0.5, 1.25);
-            let dry = (rng.f32() - 0.8).max(0.0) * 1.5;
-            let green = (Vec3::new(0.14, 0.42, 0.13) * shade + Vec3::new(0.25, 0.12, 0.0) * dry).min(Vec3::ONE);
+            // Cool greens, deep teal to sea green, a few lighter.
+            let shade = rng.range_f32(0.8, 1.8);
+            let green = (Vec3::new(0.1, 0.42, 0.32).lerp(Vec3::new(0.2, 0.55, 0.36), rng.f32()) * shade).min(Vec3::ONE);
             grass.push(GlyphSprite {
                 pos: p,
                 size: rng.range_f32(0.14, 0.32),
@@ -147,10 +157,10 @@ impl Scene {
                 glyph: (rng.f32() * 3.0) as u32,
             });
             if rng.f32() < 0.02 {
-                let c = if rng.f32() < 0.7 { Vec3::new(0.95, 0.95, 0.9) } else { Vec3::new(1.0, 0.85, 0.4) };
+                let c = if rng.f32() < 0.85 { Vec3::new(0.85, 0.88, 0.9) } else { Vec3::new(0.9, 0.8, 0.45) };
                 flowers.push(GlyphSprite {
                     pos: p + Vec3::new(0.03, 0.0, 0.0),
-                    size: rng.range_f32(0.07, 0.11),
+                    size: rng.range_f32(0.09, 0.14),
                     color: c,
                     phase: rng.f32(),
                     glyph: (rng.f32() * 4.0) as u32,
@@ -162,7 +172,7 @@ impl Scene {
             pond: r.upload(&disc(POND_RADIUS, 48, 160)),
             water,
             pillar: r.upload(&Mesh::cylinder(0.8, 3.6, 32)),
-            rock: r.upload(&Mesh::cube(1.0)),
+            stones: (0..5).map(|k| r.upload(&Mesh::rock(0.17, k))).collect(),
             moon: r.upload(&Mesh::sphere(1.0, 32, 20)),
             grass: r.upload_sprites(&grass),
             flowers: r.upload_sprites(&flowers),
@@ -185,7 +195,7 @@ impl Meadow {
         Self {
             letters: true,
             fine: 2,
-            style: aengine::raster::Style { exposure: 3.5, ..aengine::raster::Style::letters() },
+            style: aengine::raster::Style { exposure: 5.0, ..aengine::raster::Style::letters() },
             scene: None,
             error: None,
             orbit: Orbit {
@@ -199,7 +209,8 @@ impl Meadow {
             wind: 1,
             grass_on: true,
             small_lights: true,
-            scale: 1,
+            scale: None,
+            auto: DynamicScale::new(60.0),
             bloom: true,
             fog: true,
             paused: false,
@@ -296,6 +307,7 @@ impl Game for Meadow {
         if ctx.pressed_any(&[Key::Char('q'), Key::Escape]) {
             ctx.quit();
         }
+        self.auto.update(ctx.dt());
         if ctx.pressed(Key::Char('w')) {
             self.wind = (self.wind + 1) % 3;
         }
@@ -314,7 +326,11 @@ impl Game for Meadow {
             };
         }
         if ctx.pressed(Key::Char('r')) {
-            self.scale = (self.scale + 1) % SCALES.len();
+            self.scale = match self.scale {
+                None => Some(0),
+                Some(i) if i + 1 < SCALES.len() => Some(i + 1),
+                Some(_) => None,
+            };
         }
         if ctx.pressed(Key::Char('b')) {
             self.bloom = !self.bloom;
@@ -384,7 +400,7 @@ impl Game for Meadow {
         let hud = format!(
             " meadow · [#fff]{}[/] fps · {}k glyph sprites · {} lights in view · [#fff]drag[/] orbit · \
              [#fff]wheel[/] zoom · [#fff]w[/] wind [#8cf]{}[/] · [#fff]x[/] crosswind [#8cf]{}[/] · [#fff]g[/] grass [#8cf]{}[/] · \
-             [#fff]l[/] small lights [#8cf]{}[/] · [#fff]e[/] shockwave · [#fff]p[/] stone · [#fff]r[/] resolution [#8cf]{}%[/] · [#fff]b[/] bloom [#8cf]{}[/] · \
+             [#fff]l[/] small lights [#8cf]{}[/] · [#fff]e[/] shockwave · [#fff]p[/] stone · [#fff]r[/] resolution [#8cf]{}[/] · [#fff]b[/] bloom [#8cf]{}[/] · \
              [#fff]f[/] fog [#8cf]{}[/] · [#fff]space[/] pause · [#fff]q[/] quit ",
             ctx.fps().round(),
             sc.r.stats.sprites / 1000,
@@ -393,7 +409,10 @@ impl Game for Meadow {
             on(self.crosswind),
             on(self.grass_on),
             on(self.small_lights),
-            (SCALES[self.scale] * 100.0) as u32,
+            match self.scale {
+                None => format!("auto {}%", (self.auto.scale() * 100.0).round()),
+                Some(i) => format!("{}%", (SCALES[i] * 100.0).round()),
+            },
             on(self.bloom),
             on(self.fog),
         );
@@ -411,7 +430,10 @@ impl Meadow {
         let t = self.t;
         let r = &mut sc.r;
         self.orbit.apply(&mut r.camera);
-        r.render_scale = SCALES[self.scale];
+        r.render_scale = match self.scale {
+            None => self.auto.scale(),
+            Some(i) => SCALES[i],
+        };
         if letters {
             r.fine_letters = fine;
             r.fit_hybrid(view, px);
@@ -534,14 +556,20 @@ impl Meadow {
         for i in 0..14 {
             let a = i as f32 / 7.0 * std::f32::consts::TAU;
             let p = FIRES[i / 7] + Vec3::new(a.cos(), 0.08, a.sin()) * 0.55;
-            let m = Mat4::from_translation(p) * Mat4::from_rotation_y(a * 1.7) * Mat4::from_scale(Vec3::splat(0.22));
+            // Stones of a few shapes and sizes, sat on the ground.
+            let size = 0.8 + 0.4 * ((i * 7 % 5) as f32 / 4.0);
+            let m = Mat4::from_translation(p - Vec3::Y * 0.08)
+                * Mat4::from_rotation_y(a * 1.7)
+                * Mat4::from_scale(Vec3::splat(size));
             r.draw(
-                sc.rock,
+                sc.stones[i % sc.stones.len()],
                 m,
                 &Material {
                     specular: 0.0,
                     glyphs: Some(sg(sc.stone, 0.06).jitter(3.0)),
-                    ..Material::color(Vec3::splat(0.55))
+                    // Dark grey-brown: the fire lights one side, not all
+                    // of it to the densest letters.
+                    ..Material::color(Vec3::new(0.36, 0.33, 0.3))
                 },
             );
         }
@@ -563,7 +591,8 @@ impl Meadow {
             let grass = SpriteStyle { fade: Some((7.0, 16.0)), ..SpriteStyle::grass(sc.grass_set, 3) };
             r.draw_sprite_batch(sc.grass, &grass);
             let flowers =
-                SpriteStyle { wind: 0.7, fade: Some((7.0, 16.0)), field: true, ..SpriteStyle::new(sc.flower_set) };
+                // Pale specks that read on the dark (as the reference's `* o`).
+                SpriteStyle { wind: 0.7, fade: Some((7.0, 16.0)), field: true, unlit: true, ..SpriteStyle::new(sc.flower_set) };
             r.draw_sprite_batch(sc.flowers, &flowers);
         }
 

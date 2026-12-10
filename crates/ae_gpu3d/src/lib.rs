@@ -228,6 +228,8 @@ impl MaterialRaw {
         raw.surf[3] = if m.fog { 0.0 } else { 1.0 };
         // w: painted (dimmed in a hybrid frame).
         raw.glyph_uv[3] = if m.painted { 1.0 } else { 0.0 };
+        // w: texture by world position.
+        raw.ink[3] = if m.world_uv { 1.0 } else { 0.0 };
         if let Some(splat) = &m.splat {
             for (k, layer) in splat.layers.iter().enumerate() {
                 let color = layer.map_or(Vec3::ONE, |l| l.color);
@@ -263,7 +265,7 @@ impl MaterialRaw {
         let letters = if sg.mapping == GlyphMapping::Object { 1.0 } else { 0.0 };
         raw.glyph2 = [f.first as f32, f.count as f32, mapping, letters];
         raw.glyph_uv = [ku, kv, if sg.mapping == GlyphMapping::World { 1.0 } else { 0.0 }, raw.glyph_uv[3]];
-        raw.ink = [sg.ink.x, sg.ink.y, sg.ink.z, 0.0];
+        raw.ink = [sg.ink.x, sg.ink.y, sg.ink.z, raw.ink[3]];
         raw.paper = [sg.paper.x, sg.paper.y, sg.paper.z, if sg.smooth_paper { 1.0 } else { 0.0 }];
         raw
     }

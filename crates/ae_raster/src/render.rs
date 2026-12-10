@@ -165,6 +165,12 @@ pub struct Material {
     /// still hides what is behind it.
     #[serde(skip_serializing_if = "unchanged::material_painted")]
     pub painted: bool,
+    /// The texture placed by world position instead of the mesh's UVs
+    /// (projected along the surface's main axis, `uv_scale` repeats per
+    /// meter): neighbouring objects, such as wall blocks, continue one
+    /// texture instead of each repeating the same tile. GPU only.
+    #[serde(skip_serializing_if = "unchanged::material_world_uv")]
+    pub world_uv: bool,
     /// Terrain layers ([`Splat`]): the mesh's vertex colors become layer
     /// weights, and each glyph cell takes one layer's glyphs and color.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -388,6 +394,7 @@ impl Default for Material {
             field_surface: FieldSurface::Solid,
             fog: true,
             painted: false,
+            world_uv: false,
             splat: None,
         }
     }
@@ -1063,6 +1070,10 @@ mod unchanged {
 
     pub fn material_painted(v: &bool) -> bool {
         *v == Material::default().painted
+    }
+
+    pub fn material_world_uv(v: &bool) -> bool {
+        *v == Material::default().world_uv
     }
 
     pub fn material_glyphs(v: &Option<SurfaceGlyphs>) -> bool {

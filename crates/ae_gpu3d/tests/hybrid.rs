@@ -147,11 +147,20 @@ fn things_in_front_keep_a_dark_outline() {
         let blank = |x: i32| grid.get(ae_core::pt(x, 10)).unwrap().glyph == ' ';
         (blank(14) || blank(15), blank(24) || blank(25), !blank(5))
     };
-    let (left, right, wall) = blank_around(&Style::letters(), &mut g);
+    let empty = Style { outline: 0.0, ..Style::letters() };
+    let (left, right, wall) = blank_around(&empty, &mut g);
     assert!(left && right, "a dark gap each side of the cube: {left} {right}");
     assert!(wall, "the wall away from the cube is letters");
-    let (left, right, _) = blank_around(&Style { separation: 0.0, ..Style::letters() }, &mut g);
+    let (left, right, _) = blank_around(&Style { separation: 0.0, ..empty.clone() }, &mut g);
     assert!(!(left && right), "without separation the cube melts into the wall");
+    // `outline` > 0: the outline cells keep letters, dimmer than the wall's.
+    let mut grid = Grid::new(40, 20);
+    grid.fill(view, Cell::TRANSPARENT);
+    g.render_hybrid(&mut grid, &Style::letters()).unwrap();
+    let fg = |x: i32| grid.get(ae_core::pt(x, 10)).map(|c| (c.glyph, c.fg.r as u32 + c.fg.g as u32 + c.fg.b as u32));
+    let dim = [14, 15].into_iter().filter_map(fg).filter(|c| c.0 != ' ').map(|c| c.1).min();
+    let wall = fg(5).unwrap().1;
+    assert!(dim.is_some_and(|d| d < wall), "outline cells dimmed letters: {dim:?} against the wall's {wall}");
 }
 
 /// `Gpu3D::fine_letters`: the letters are drawn into the layer on a finer

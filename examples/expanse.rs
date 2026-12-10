@@ -229,7 +229,7 @@ impl Expanse {
         Self {
             letters: true,
             fine: 2,
-            style: aengine::raster::Style { exposure: 5.5, ..aengine::raster::Style::letters() },
+            style: aengine::raster::Style { exposure: 8.0, ..aengine::raster::Style::letters() },
             scene: None,
             error: None,
             sim: Sim::new(),
@@ -260,7 +260,46 @@ impl Expanse {
             specular: 0.0,
             ..Material::color(color)
         };
+        // Textures for the letters look (flat colors give rows of one
+        // letter), placed by world position.
+        use aengine::raster::texgen;
+        let textured = |m: Material, tex: aengine::raster::Texture, per_m: f32, r: &mut Gpu3D| Material {
+            texture: Some(r.add_texture(&tex)),
+            world_uv: true,
+            uv_scale: Vec2::splat(per_m),
+            ..m
+        };
         let v = Vec2::new;
+        let bark = textured(
+            look(grain, 0.12, Vec3::new(0.3, 0.2, 0.12), GlyphMapping::Surface),
+            texgen::bark(64, 3),
+            2.0,
+            &mut r,
+        );
+        let leaves_m = textured(
+            look(leaves, 0.22, Vec3::new(0.2, 0.46, 0.2), GlyphMapping::Surface),
+            texgen::foliage(128, 5),
+            0.8,
+            &mut r,
+        );
+        let needles = textured(
+            look(leaves, 0.2, Vec3::new(0.12, 0.36, 0.2), GlyphMapping::Surface),
+            texgen::foliage(128, 6),
+            1.0,
+            &mut r,
+        );
+        let stone = textured(
+            look(stones, 0.12, Vec3::new(0.32, 0.31, 0.33), GlyphMapping::Box),
+            texgen::rock(128, 7),
+            1.0,
+            &mut r,
+        );
+        let wood = textured(
+            look(grain, 0.08, Vec3::new(0.35, 0.22, 0.12), GlyphMapping::Box),
+            texgen::planks(128, 6, 2),
+            1.2,
+            &mut r,
+        );
         let props = Props {
             rod: r.upload(&Mesh::cylinder(1.0, 1.0, 10)),
             ball: r.upload(&Mesh::sphere(1.0, 14, 9)),
@@ -269,11 +308,11 @@ impl Expanse {
                 12,
             )),
             cube: r.upload(&Mesh::cube(1.0)),
-            bark: look(grain, 0.12, Vec3::new(0.3, 0.2, 0.12), GlyphMapping::Surface),
-            leaves: look(leaves, 0.22, Vec3::new(0.12, 0.3, 0.12), GlyphMapping::Surface),
-            needles: look(leaves, 0.2, Vec3::new(0.08, 0.24, 0.12), GlyphMapping::Surface),
-            stone: look(stones, 0.12, Vec3::new(0.32, 0.31, 0.33), GlyphMapping::Box),
-            wood: look(grain, 0.08, Vec3::new(0.35, 0.22, 0.12), GlyphMapping::Box),
+            bark,
+            leaves: leaves_m,
+            needles,
+            stone,
+            wood,
             glass: Material { emissive: Vec3::new(1.5, 0.85, 0.3), ..Material::color(Vec3::new(1.0, 0.8, 0.4)) },
         };
 

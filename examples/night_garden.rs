@@ -27,7 +27,7 @@ use aengine::gpu3d::{
 };
 use aengine::gpu3d::{Bloom, DynamicScale, GpuModel};
 use aengine::prelude::*;
-use aengine::raster::glam::{Mat4, Vec2, Vec3, Vec4};
+use aengine::raster::glam::{Mat4, Vec2, Vec3};
 use aengine::raster::{
     Fog, Follow, GlyphMapping, GlyphSetId, Heightmap, Light, Material, Mesh, Orbit, Shadow, SurfaceGlyphs, Texture,
     TextureId,
@@ -160,13 +160,19 @@ fn pillar_at(i: usize) -> Vec2 {
     RUIN + Vec2::new(a.cos(), a.sin()) * RING
 }
 
+/// The ruin's stone, 2 m across (placed by world position): courses of
+/// blocks, each its own shade with dark joints, and patches of moss.
 fn moss_texture() -> Texture {
-    Texture::from_fn(128, 128, |x, y| {
-        let (fx, fy) = (x as f32, y as f32);
-        let n = ((fx * 0.11).sin() * (fy * 0.07).cos() + (fx * 0.05 + fy * 0.09).sin()) * 0.5;
-        // Moss creeps up from the bottom of the texture (v = 1 at the base).
-        let base = fy / 128.0;
-        if n + base * 0.9 > 0.75 { Vec4::new(0.32, 0.62, 0.25, 1.0) } else { Vec4::new(0.6, 0.58, 0.55, 1.0) }
+    let blocks = aengine::raster::texgen::bricks(256, 8, 4);
+    Texture::from_fn(256, 256, |x, y| {
+        let stone = blocks.sample(Vec2::new((x as f32 + 0.5) / 256.0, (y as f32 + 0.5) / 256.0)).truncate()
+            * Vec3::new(0.62, 0.6, 0.56);
+        let (fx, fy) = (x as f32 * std::f32::consts::TAU / 256.0, y as f32 * std::f32::consts::TAU / 256.0);
+        // Tileable patches: sums of whole waves across the tile.
+        let n = ((fx * 2.0).sin() * (fy * 3.0).cos() + (fx * 3.0 + fy * 2.0).sin() + (fx * 5.0 - fy).cos() * 0.5) / 2.5;
+        let m = ((n - 0.2) * 4.0).clamp(0.0, 1.0);
+        let moss = Vec3::new(0.2, 0.48, 0.24) * (0.6 + 0.8 * stone.x);
+        stone.lerp(moss, m).extend(1.0)
     })
 }
 
@@ -214,6 +220,8 @@ struct Scene {
     pillar: MeshId,
     floor: MeshId,
     cube: MeshId,
+    /// Stones of a few shapes (`Mesh::rock`).
+    stones: Vec<MeshId>,
     ball: MeshId,
     body: GpuModel,
     grass: SpriteBatch,
@@ -283,7 +291,7 @@ struct Garden {
 
 impl Scene {
     fn new(mut r: Gpu3D, land: &Heightmap, body: &Model) -> Result<Self, String> {
-        let grass_set = r.add_glyph_set_ordered("\\|/(|)`!'", 0.4)?;
+        let grass_set = r.add_glyph_set_ordered("\\|/", -1.5)?; // hairline blades
         let flower_set = r.add_glyph_set_ordered("*.o+", 1.0)?;
         let spark_set = r.add_glyph_set_ordered("*'.^,", 1.2)?;
         let cooling = r.add_glyph_set_ordered("*+.", 1.0)?;
@@ -325,9 +333,12 @@ impl Scene {
             if rng.f32() < up * 0.35 {
                 continue;
             }
-            let shade = rng.range_f32(0.5, 1.25);
-            let dry = (rng.f32() - 0.8 + up * 0.15).max(0.0) * 1.5;
-            let green = (Vec3::new(0.14, 0.42, 0.13) * shade + Vec3::new(0.25, 0.12, 0.0) * dry).min(Vec3::ONE);
+            // Hairline blades carry less ink: brighter, cool greens (deep
+            // teal to sea green), dry ones up high.
+            let shade = rng.range_f32(0.8, 1.8);
+            let dry = (rng.f32() - 0.85 + up * 0.15).max(0.0) * 1.5;
+            let base = Vec3::new(0.1, 0.42, 0.3).lerp(Vec3::new(0.2, 0.55, 0.34), rng.f32());
+            let green = (base * shade + Vec3::new(0.25, 0.12, 0.0) * dry).min(Vec3::ONE);
             let pos = land.ground(xz.x, xz.y);
             grass.push(GlyphSprite {
                 pos,
@@ -352,6 +363,7 @@ impl Scene {
             pillar: r.upload(&Mesh::cylinder(0.42, 1.0, 24)),
             floor: r.upload(&Mesh::cylinder(RING + 0.5, 0.16, 64)),
             cube: r.upload(&Mesh::cube(1.0)),
+            stones: (0..5).map(|k| r.upload(&Mesh::rock(0.17, k + 10))).collect(),
             body: r.upload_model(body),
             ball: r.upload(&Mesh::sphere(1.0, 32, 20)),
             grass: r.upload_sprites(&grass),
@@ -409,7 +421,7 @@ impl Garden {
         Self {
             letters: true,
             fine: 2,
-            style: aengine::raster::Style { exposure: 5.5, ..aengine::raster::Style::letters() },
+            style: aengine::raster::Style { exposure: 8.0, ..aengine::raster::Style::letters() },
             scene: None,
             error: None,
             body,
@@ -752,6 +764,8 @@ impl Garden {
         let top = self.land.height_at(RUIN.x, RUIN.y);
         let stone = |size: f32, jitter: f32| Material {
             texture: Some(sc.moss),
+            world_uv: true,
+            uv_scale: Vec2::splat(0.5),
             specular: 0.0,
             glyphs: Some(sg(sc.stone, size).jitter(jitter).mapping(GlyphMapping::Surface)),
             ..Material::default()
@@ -831,14 +845,17 @@ impl Garden {
         for i in 0..8 {
             let a = i as f32 / 8.0 * TAU;
             let p = fire + Vec3::new(a.cos(), 0.0, a.sin()) * 0.6;
-            let m = Mat4::from_translation(p) * Mat4::from_rotation_y(a * 1.7) * Mat4::from_scale(Vec3::splat(0.24));
+            let size = 0.8 + 0.4 * ((i * 7 % 5) as f32 / 4.0);
+            let m = Mat4::from_translation(p - Vec3::Y * 0.08)
+                * Mat4::from_rotation_y(a * 1.7)
+                * Mat4::from_scale(Vec3::splat(size));
             r.draw(
-                sc.cube,
+                sc.stones[i % sc.stones.len()],
                 m,
                 &Material {
                     specular: 0.0,
                     glyphs: Some(sg(sc.stone, 0.04).jitter(3.0)),
-                    ..Material::color(Vec3::splat(0.55))
+                    ..Material::color(Vec3::new(0.36, 0.33, 0.3))
                 },
             );
         }

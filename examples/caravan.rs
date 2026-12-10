@@ -39,7 +39,7 @@ use aengine::gpu3d::{
 };
 use aengine::prelude::*;
 use aengine::raster::glam::Vec4;
-use aengine::raster::glam::{EulerRot, Quat, Vec2, Vec3};
+use aengine::raster::glam::{Quat, Vec2, Vec3};
 use aengine::raster::{
     FlyCam, Fog, GlyphMapping, GlyphSetId, Heightmap, Light, Material, Mesh, Orbit, Shadow, Splat, SplatLayer,
     SurfaceGlyphs, Texture, Vertex, smooth_band,
@@ -511,7 +511,7 @@ impl Caravan {
         Self {
             letters: true,
             fine: 2,
-            style: aengine::raster::Style { exposure: 4.0, ..aengine::raster::Style::letters() },
+            style: aengine::raster::Style { exposure: 6.0, ..aengine::raster::Style::letters() },
             scene: None,
             error: None,
             sim,
@@ -552,11 +552,13 @@ impl Caravan {
         let leaves = r.add_glyph_set_weighted(" .:*&%@", 1.3)?;
         let stones = r.add_glyph_set_weighted(" .,:;-=+*%#&$@WMQB8", 1.5)?;
         let letters = r.add_glyph_set_weighted(" .:-=+*xzcvunroaesdbpq08&$#@", 1.4)?;
-        let blade_set = r.add_glyph_set_ordered("\\|/(|)`!'", 0.4)?;
+        let blade_set = r.add_glyph_set_ordered("\\|/", -1.5)?; // hairline blades
         let flame_set = r.add_glyph_set_ordered("*'.^,", 1.2)?;
         let cooling = r.add_glyph_set_ordered("*+.", 1.0)?;
         let puffs = r.add_glyph_set_ordered("o:.", 1.0)?;
         let cube = r.upload(&Mesh::cube(1.0));
+        // Stones of a few shapes (lumpy, crisp faces).
+        let boulders: Vec<_> = (0..4).map(|k| r.upload(&Mesh::rock(0.6, k + 20))).collect();
         let disc = r.upload(&Mesh::cylinder(1.0, 1.0, 40));
         let rod = r.upload(&Mesh::cylinder(1.0, 1.0, 10));
         let ball = r.upload(&Mesh::sphere(1.0, 16, 10));
@@ -593,20 +595,39 @@ impl Caravan {
             if (d - ROAD).abs() < 0.6 || w.z > 0.45 || w.y > 0.55 || land.is_hole(x, z) {
                 continue;
             }
-            let shade = 0.55 + 0.7 * hash(k * 3 + 2);
-            let dry = (hash(k * 7) - 0.8).max(0.0) * 1.5;
+            // Hairline blades carry less ink: brighter, cool greens (deep
+            // teal to sea green), a few dry ones.
+            let shade = 0.8 + 1.0 * hash(k * 3 + 2);
+            let dry = (hash(k * 7) - 0.85).max(0.0) * 1.5;
+            let green = Vec3::new(0.1, 0.42, 0.3).lerp(Vec3::new(0.2, 0.55, 0.34), hash(k * 17));
             blades.push(GlyphSprite {
                 phase: hash(k * 5),
                 glyph: (hash(k * 11) * 3.0) as u32,
                 ..GlyphSprite::new(
                     p,
                     0.16 + 0.18 * hash(k * 13),
-                    (Vec3::new(0.14, 0.4, 0.13) * shade + Vec3::new(0.25, 0.12, 0.0) * dry).min(Vec3::ONE),
+                    (green * shade + Vec3::new(0.25, 0.12, 0.0) * dry).min(Vec3::ONE),
                 )
             });
         }
         let field = Arc::new(r.upload_sprite_field(&blades, 3.0));
 
+        // Textures for the letters look: a flat color turns into rows of
+        // one letter, a texture varies them cell by cell. Placed by world
+        // position (`world_uv`), so parts that meet continue one texture
+        // and the density is the same on every part.
+        use aengine::raster::texgen;
+        let tex_planks = r.add_texture(&texgen::planks(128, 6, 3));
+        let tex_plaster = r.add_texture(&texgen::mottle(128, 8));
+        let tex_straw = r.add_texture(&texgen::bark(128, 5));
+        let tex_rock = r.add_texture(&texgen::rock(128, 9));
+        let tex_cloth = r.add_texture(&texgen::mottle(64, 12));
+        let textured = |m: Material, tex: aengine::raster::TextureId, per_m: f32| Material {
+            texture: Some(tex),
+            world_uv: true,
+            uv_scale: Vec2::splat(per_m),
+            ..m
+        };
         let w = &mut self.sim.world;
         let look = |set: GlyphSetId, size: f32, color: Vec3| Material {
             // A night scene is dim: a high gain still picks dense glyphs.
@@ -617,25 +638,25 @@ impl Caravan {
             specular: 0.0,
             ..Material::color(color)
         };
-        let wood = look(grain, 0.035, Vec3::new(0.55, 0.36, 0.2));
-        let dark_wood = look(grain, 0.03, Vec3::new(0.32, 0.2, 0.12));
+        let wood = textured(look(grain, 0.035, Vec3::new(0.55, 0.36, 0.2)), tex_planks, 1.2);
+        let dark_wood = textured(look(grain, 0.03, Vec3::new(0.32, 0.2, 0.12)), tex_planks, 1.5);
         // Near the fire: a lower gain keeps the lit side from filling with `@`.
         let plaster = Material {
             glyphs: Some(SurfaceGlyphs {
                 gain: 1.6,
                 ..SurfaceGlyphs::new(stones, 0.045).jitter(2.0).colors(Vec3::splat(1.4), Vec3::splat(0.4))
             }),
-            ..look(stones, 0.045, Vec3::new(0.5, 0.48, 0.46))
+            ..textured(look(stones, 0.045, Vec3::new(0.5, 0.48, 0.46)), tex_plaster, 0.8)
         };
-        let thatch = look(grain, 0.035, Vec3::new(0.5, 0.4, 0.22));
+        let thatch = textured(look(grain, 0.035, Vec3::new(0.5, 0.4, 0.22)), tex_straw, 1.0);
         // Pale cloth catches the light: a lower gain keeps it from filling with `@`.
         let cloth = Material {
             glyphs: look(grain, 0.04, Vec3::ONE).glyphs.map(|g| SurfaceGlyphs { gain: 1.8, ..g }),
-            ..look(grain, 0.04, Vec3::new(0.85, 0.82, 0.7))
+            ..textured(look(grain, 0.04, Vec3::new(0.85, 0.82, 0.7)), tex_cloth, 1.5)
         };
-        let rock = look(stones, 0.025, Vec3::new(0.3, 0.3, 0.33));
+        let rock = textured(look(stones, 0.025, Vec3::new(0.3, 0.3, 0.33)), tex_rock, 2.0);
         // The cart's load: canvas sacks, fine weave.
-        let canvas = look(grain, 0.025, Vec3::new(0.42, 0.36, 0.26));
+        let canvas = textured(look(grain, 0.025, Vec3::new(0.42, 0.36, 0.26)), tex_cloth, 2.0);
         let iron = Material { specular: 0.6, shininess: 24.0, ..Material::color(Vec3::new(0.25, 0.25, 0.28)) };
         // Glyphs follow curved meshes along their surface (rows wrap round
         // a dome or trunk in one direction); boxes keep the box layout,
@@ -750,11 +771,11 @@ impl Caravan {
             }
             w.spawn((
                 Transform::from_xyz(d * a.cos(), 0.0, d * a.sin())
-                    .with_rotation(Quat::from_euler(EulerRot::YXZ, a * 5.0, 0.3, 0.2))
-                    .with_scale(Vec3::new(s * 1.4, s, s * 1.1)),
-                // Half sunk in the ground.
-                OnGround::at(s * 0.15),
-                mesh(cube, rock),
+                    .with_rotation(Quat::from_rotation_y(a * 5.0))
+                    .with_scale(Vec3::new(s * 1.4, s * 1.2, s * 1.1)),
+                // Sat a little into the ground.
+                OnGround::at(-s * 0.05),
+                mesh(boulders[k as usize % boulders.len()], rock),
             ));
         }
 
@@ -764,6 +785,10 @@ impl Caravan {
         registry.register::<Swing>("Swing").register::<Spin>("Spin");
         for (id, name) in [
             (cube, "cube"),
+            (boulders[0], "boulder0"),
+            (boulders[1], "boulder1"),
+            (boulders[2], "boulder2"),
+            (boulders[3], "boulder3"),
             (disc, "disc"),
             (rod, "rod"),
             (ball, "ball"),
@@ -786,6 +811,15 @@ impl Caravan {
             registry.name_glyph_set(id, name);
         }
         registry.name_texture(soil_tex, "soil").name_texture(road_tex, "road");
+        for (id, name) in [
+            (tex_planks, "planks"),
+            (tex_plaster, "plaster"),
+            (tex_straw, "straw"),
+            (tex_rock, "rock"),
+            (tex_cloth, "cloth"),
+        ] {
+            registry.name_texture(id, name);
+        }
         spawn_waymarkers(w, &registry)?;
 
         // The windmill: a tapered tower with a door and a lit window, a

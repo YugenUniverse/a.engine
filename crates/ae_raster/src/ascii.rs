@@ -133,6 +133,16 @@ pub struct Style {
     /// left dark. Something standing in front of a wall then keeps its
     /// outline instead of melting into the wall's letters.
     pub separation: f32,
+    /// Brightness of the outline cells `separation` makes (0 = empty, 1 =
+    /// no outline): dimmed, they keep sparse letters, so a thing in front
+    /// of another of the same kind (a windmill's sails before its tower)
+    /// gets a shadowed edge instead of a black gap.
+    pub outline: f32,
+    /// Soft highlights (0 = off): brightness rolls off as `(1 - e^(-s·l)) / s`
+    /// instead of clipping at full, so brightly lit surfaces (by a fire)
+    /// keep a gradient of letters instead of all turning to the densest.
+    /// About linear in the darks; 1 keeps detail up to ~3× full light.
+    pub shoulder: f32,
     /// Brightness multiplier, then gamma (< 1 brightens the darks).
     pub exposure: f32,
     pub gamma: f32,
@@ -306,6 +316,12 @@ pub fn glow_tint(g: Vec3, glow: &Glow) -> Rgba {
 }
 
 /// Add a glow tint to the background of the cell at `p` (transparent = black).
+/// Brightness with a soft shoulder (see `Style::shoulder`): `s` = 0 is
+/// `l` itself.
+fn soft(l: f32, s: f32) -> f32 {
+    if s <= 1e-4 { l } else { (1.0 - (-s * l.max(0.0)).exp()) / s.min(1.0) }
+}
+
 pub fn add_glow_bg(grid: &mut Grid, p: Point, tint: Rgba) {
     if tint.r == 0 && tint.g == 0 && tint.b == 0 {
         return;
@@ -337,6 +353,8 @@ impl Default for Style {
             saturation: 1.0,
             shade: 0.0,
             separation: 0.0,
+            outline: 0.0,
+            shoulder: 0.0,
             exposure: 1.0,
             gamma: 1.0,
             edge_threshold: 1.0,
@@ -380,6 +398,12 @@ impl Style {
             gamma: 0.8,
             shade: 0.85,
             separation: 0.3,
+            outline: 0.3,
+            shoulder: 1.0,
+            // Thin parts (spars, poles, edges a sliver into a cell) get a
+            // thin letter: a solid's pixels hide what is behind them, so
+            // a cell left empty there shows as a black ghost of the part.
+            min_coverage: 0.2,
             // Flat parts: the ramp scattered, so a wall reads `wmdbpq$#@`
             // and not one glyph per row; shapes only where a cell really
             // has structure (an edge, a crack); muted colors.
@@ -391,7 +415,7 @@ impl Style {
     }
 
     fn tone(&self, c: Vec3) -> f32 {
-        let l = c.dot(LUMA) * self.exposure;
+        let l = soft(c.dot(LUMA) * self.exposure, self.shoulder);
         l.clamp(0.0, 1.0).powf(self.gamma.max(0.01))
     }
 
@@ -488,6 +512,9 @@ struct Sampler<'a> {
     /// Per cell, the depth past which pixels count as empty (empty = all
     /// count): [`Style::separation`].
     near: Vec<f32>,
+    /// Per cell, the brightness of its content (outline cells dimmed by
+    /// [`Style::outline`]; empty = all 1).
+    dim: Vec<f32>,
 }
 
 impl Sampler<'_> {
@@ -515,7 +542,7 @@ impl Sampler<'_> {
                 if self.r.is_covered(idx) && self.near.get(cy * self.cols + cx).is_none_or(|&n| self.r.depth[idx] <= n)
                 {
                     acc.covered += 1;
-                    acc.color += self.r.color[idx];
+                    acc.color += self.r.color[idx] * self.dim.get(cy * self.cols + cx).copied().unwrap_or(1.0);
                 }
             }
         }
@@ -594,7 +621,8 @@ fn draw_with(r: &Raster, grid: &mut Grid, view: Rect, style: &Style, mut history
     } else {
         (Vec::new(), Vec::new())
     };
-    let s = Sampler { r, sx, sy, cols, glow, near };
+    let dim = dark.iter().map(|&d| if d { style.outline } else { 1.0 }).collect();
+    let s = Sampler { r, sx, sy, cols, glow, near, dim };
     if let Background::Solid(bg) = style.background {
         grid.fill(view, ae_core::Cell::new(' ', Rgba::WHITE, bg));
     }
@@ -627,7 +655,7 @@ fn draw_with(r: &Raster, grid: &mut Grid, view: Rect, style: &Style, mut history
                 _ => None,
             };
             let now = match mode {
-                _ if dark.get(i) == Some(&true) => 0,
+                _ if dark.get(i) == Some(&true) && style.outline <= 0.0 => 0,
                 Mode::Ramp => ramp_cell(&s, cx, cy, p, grid, style, prev, m),
                 Mode::Edges => match edge_cell(&s, edges.as_ref().unwrap(), cx, cy, p, grid, style, prev, m) {
                     Some(h) => h,

@@ -157,6 +157,19 @@ impl App {
             .with_title(self.opts.title.clone())
             .with_inner_size(PhysicalSize::new(gw * scale, gh * scale))
             .with_min_inner_size(PhysicalSize::new(cw * 8, ch * 4));
+        // `AE_APP_ID`: the window's app id (Wayland) / class (X11), so a
+        // window manager rule can place it (test runs on a hidden
+        // workspace).
+        #[cfg(target_os = "linux")]
+        let attrs = match std::env::var("AE_APP_ID") {
+            Ok(id) if !id.is_empty() => {
+                use winit::platform::wayland::WindowAttributesExtWayland;
+                use winit::platform::x11::WindowAttributesExtX11;
+                let attrs = WindowAttributesExtWayland::with_name(attrs, id.clone(), id.clone());
+                WindowAttributesExtX11::with_name(attrs, id.clone(), id)
+            }
+            _ => attrs,
+        };
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
         let surface = self.instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
         let adapter = pollster::block_on(self.instance.request_adapter(&wgpu::RequestAdapterOptions {

@@ -233,6 +233,36 @@ impl Mesh {
         m
     }
 
+    /// A stone about `radius` across: a sphere pushed out and in by a few
+    /// broad bumps (different for each `seed`), squashed and flat at the
+    /// bottom so it sits on the ground, with crisp faces so each facet
+    /// takes the light its own way.
+    pub fn rock(radius: f32, seed: u32) -> Self {
+        let rand = |k: u32| {
+            let mut h = seed.wrapping_mul(0x9E37_79B9) ^ k.wrapping_mul(0x85EB_CA6B);
+            h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
+            h = (h ^ (h >> 12)).wrapping_mul(0x297A_2D39);
+            (h ^ (h >> 15)) as f32 / u32::MAX as f32
+        };
+        // Broad bumps: (direction, height).
+        let bumps: Vec<(Vec3, f32)> = (0..7)
+            .map(|k| {
+                let (a, b) = (rand(k * 3) * TAU, rand(k * 3 + 1) * 2.0 - 1.0);
+                let d = Vec3::new((1.0 - b * b).sqrt() * a.cos(), b, (1.0 - b * b).sqrt() * a.sin());
+                (d, (rand(k * 3 + 2) - 0.35) * 0.55)
+            })
+            .collect();
+        let mut m = Mesh::sphere(1.0, 11, 7);
+        for v in &mut m.vertices {
+            let n = v.pos.normalize_or_zero();
+            let r = 1.0 + bumps.iter().map(|(d, h)| h * n.dot(*d).max(0.0).powi(3)).sum::<f32>();
+            let p = n * r * radius;
+            v.pos = Vec3::new(p.x, (p.y * 0.65).max(-0.3 * radius), p.z);
+        }
+        m.compute_normals(false);
+        m
+    }
+
     /// A torus around the Y axis: `major` ring radius, `minor` tube radius.
     pub fn torus(major: f32, minor: f32, segments: u32, sides: u32) -> Self {
         let (seg, sides) = (segments.max(3), sides.max(3));
@@ -428,6 +458,21 @@ fn grid_indices(out: &mut Vec<u32>, cols: u32, rows: u32) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn rocks_are_lumpy_flat_bottomed_and_differ_by_seed() {
+        let a = Mesh::rock(1.0, 1);
+        let (lo, hi) = a.bounds();
+        // Flat bottom at -0.3, squashed: lower than wide.
+        assert!((lo.y + 0.3).abs() < 1e-4, "{lo}");
+        assert!(hi.y < hi.x.max(hi.z), "{hi}");
+        // Crisp faces: every normal is its triangle's.
+        for t in a.indices.as_chunks::<3>().0 {
+            let v = t.map(|k| a.vertices[k as usize]);
+            assert!(v[0].normal == v[1].normal && v[1].normal == v[2].normal);
+        }
+        assert_ne!(a.bounds(), Mesh::rock(1.0, 2).bounds(), "another seed, another stone");
+    }
 
     #[test]
     fn lathe_turns_a_profile_into_a_closed_solid() {

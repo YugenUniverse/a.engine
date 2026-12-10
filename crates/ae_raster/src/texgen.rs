@@ -94,6 +94,46 @@ pub fn bark(size: usize, seed: u32) -> Texture {
     })
 }
 
+/// Planks: `boards` horizontal boards per tile, each its own shade, with
+/// long grain streaks, dark seams between and the odd knot.
+pub fn planks(size: usize, boards: usize, seed: u32) -> Texture {
+    let board = (size / boards.max(1)).max(2);
+    Texture::from_fn(size, size, |x, y| {
+        let row = y / board;
+        let iy = y % board;
+        if iy == 0 || iy + 1 == board && hash(x as i32 / 7, row as i32, seed + 4) < 0.3 {
+            return grey(0.08);
+        }
+        let shade = 0.55 + 0.35 * hash(row as i32, 0, seed);
+        // Grain: noise stretched along the board.
+        let grain = fbm(x / 6, y, size / 6, 2, 3, seed + 1 + row as u32);
+        let streak = ((y as f32 * 1.7 + grain * 9.0).sin() * 0.5 + 0.5) * 0.35;
+        let kx = (hash(row as i32, 1, seed + 2) * size as f32) as i32;
+        let knot = {
+            let d = ((x as i32 - kx).pow(2) as f32 / 9.0 + (iy as i32 - board as i32 / 2).pow(2) as f32).sqrt();
+            if d < 2.5 { 0.4 } else { 1.0 }
+        };
+        grey(shade * (0.7 + streak) * knot)
+    })
+}
+
+/// Foliage: clumps of leaves, lit on top, with dark gaps between and a
+/// fine speckle of single leaves.
+pub fn foliage(size: usize, seed: u32) -> Texture {
+    Texture::from_fn(size, size, |x, y| {
+        let clumps = fbm(x, y, size, 6, 3, seed);
+        let leaf = hash(x as i32 / 2, y as i32 / 2, seed + 3);
+        // Lighter toward the top of each clump (its upper edge in v).
+        let lift = fbm(x, y + size / 24, size, 6, 3, seed);
+        let v = if clumps < 0.42 {
+            0.06 + 0.1 * leaf
+        } else {
+            0.35 + 0.5 * (clumps - lift + 0.5).clamp(0.0, 1.0) * (0.7 + 0.5 * leaf)
+        };
+        grey(v)
+    })
+}
+
 /// Mottled ground or moss: soft patches over fine speckle.
 pub fn mottle(size: usize, seed: u32) -> Texture {
     Texture::from_fn(size, size, |x, y| {
@@ -119,7 +159,7 @@ mod tests {
 
     #[test]
     fn textures_have_grain_and_tile() {
-        for t in [bricks(64, 4, 1), rock(64, 2), bark(64, 3), mottle(64, 4)] {
+        for t in [bricks(64, 4, 1), rock(64, 2), bark(64, 3), mottle(64, 4), planks(64, 4, 5), foliage(64, 6)] {
             let (mean, dev) = spread(&t);
             assert!(mean > 0.2 && mean < 0.85, "mean {mean}");
             assert!(dev > 0.08, "enough variation for the converter: {dev}");

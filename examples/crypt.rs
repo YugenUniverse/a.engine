@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use aengine::asset::{Held, Humanoid, Model, Play, Quadruped};
 use aengine::fx::ParticleSpec;
-use aengine::gpu3d::{EmitShape, Gpu3D, GpuModel, ParticleEmitter, SpriteStyle};
+use aengine::gpu3d::{EmitShape, GlyphSprite, Gpu3D, GpuModel, ParticleEmitter, SpriteBatch, SpriteStyle};
 use aengine::prelude::*;
 use aengine::raster::ascii::Style;
 use aengine::raster::glam::{Quat, Vec3};
@@ -634,6 +634,9 @@ struct Look3D {
     cube: aengine::gpu3d::MeshId,
     tile: aengine::gpu3d::MeshId,
     stone: Material,
+    /// Rough capstones on the walls' tops (bricks seen from above read
+    /// as a floor).
+    cap: Material,
     water: Material,
     /// Fine letters on the creatures.
     body_letters: SurfaceGlyphs,
@@ -652,6 +655,9 @@ struct Look3D {
     /// White specks among them (spores, dust): `* + o .`.
     specks: SpriteStyle,
     perspective: Projection,
+    /// The floor cover on the GPU, per chunk of `MOSS_CHUNK` tiles: the
+    /// seen floor tiles it was built for, the strokes and the specks.
+    moss: std::collections::HashMap<Point, (u32, SpriteBatch, SpriteBatch)>,
 }
 
 /// An animated model ready to copy onto creatures.
@@ -730,9 +736,20 @@ impl Look3D {
             ..Material::color(color)
         };
         use aengine::raster::texgen;
-        let stone =
-            Material { ..textured(&mut r, &texgen::bricks(64, 4, 3), Vec3::new(0.62, 0.64, 0.74), (1.0, WALL_HEIGHT)) };
-        let water = Material { ..textured(&mut r, &texgen::rock(64, 6), Vec3::new(0.12, 0.3, 0.55), (1.0, 1.0)) };
+        // Textures by world position, a tile 3 m across: the bricks run on
+        // from block to block instead of each cell repeating one tile.
+        let stone = Material {
+            world_uv: true,
+            ..textured(&mut r, &texgen::bricks(256, 12, 3), Vec3::new(0.62, 0.64, 0.74), (1.0 / 3.0, 1.0 / 3.0))
+        };
+        let cap = Material {
+            world_uv: true,
+            ..textured(&mut r, &texgen::rock(128, 13), Vec3::new(0.5, 0.52, 0.6), (0.7, 0.7))
+        };
+        let water = Material {
+            world_uv: true,
+            ..textured(&mut r, &texgen::rock(128, 6), Vec3::new(0.12, 0.3, 0.55), (1.0 / 3.0, 1.0 / 3.0))
+        };
         // Creatures in fine letters (as the reference's characters and
         // spider): rows of small glyphs whose color carries the shading.
         let body_letters = SurfaceGlyphs {
@@ -744,6 +761,7 @@ impl Look3D {
         };
         Ok(Self {
             body_letters,
+            cap,
             cube: r.upload(&Mesh::cube(1.0)),
             tile: r.upload(&Mesh::plane(1.0, 1)),
             stone,
@@ -769,13 +787,14 @@ impl Look3D {
             bowl: r.upload(&brazier_mesh()),
             coin: r.upload(&Mesh::cylinder(1.0, 1.0, 12)),
             flames: r.add_glyph_set_ordered("*'.^,", 1.2)?,
-            style: Style { exposure: 1.5, ..Style::letters() },
+            style: Style { exposure: 2.3, ..Style::letters() },
             // Rubble and moss on the floor: free strokes between the cells.
             // Blades by lean (left, upright, right), eroded into hairlines
             // (a negative weight).
             cover: SpriteStyle::grass(r.add_glyph_set_ordered("\\|/", -1.5)?, 3),
             specks: SpriteStyle::glow(r.add_glyph_set_ordered("*+o.", 0.6)?),
             perspective: r.camera.projection,
+            moss: Default::default(),
             r,
         })
     }
@@ -783,6 +802,10 @@ impl Look3D {
     /// Give every grid entity a body in 3D (they keep their glyphs): map
     /// tiles, creatures, braziers, gold. Run after each new cave.
     fn dress(&mut self, world: &mut World) {
+        for (_, (_, strokes, dots)) in self.moss.drain() {
+            self.r.free_sprites(strokes);
+            self.r.free_sprites(dots);
+        }
         // The map: walls next to open ground, and the ground, as entities
         // with a grid position like everything else.
         let map = world.resource::<GridMap<Ground>>().clone();
@@ -805,6 +828,17 @@ impl Look3D {
             let e = world.spawn((GridPos(p), t, MeshDraw::new(mesh, mat), Unseen, Hidden)).id();
             if tile == Ground::Wall {
                 world.entity_mut(e).insert(Wall);
+                // The capstone: a thin slab just over the top, a child so
+                // it follows the wall when the cutaway lowers it.
+                world.spawn((
+                    Transform::from_xyz(0.0, 0.5 + 0.02 / WALL_HEIGHT, 0.0).with_scale(Vec3::new(
+                        1.0,
+                        0.04 / WALL_HEIGHT,
+                        1.0,
+                    )),
+                    MeshDraw::new(self.cube, self.cap),
+                    ChildOf(e),
+                ));
             }
         }
         let bodies: Vec<(Entity, bool, Option<&'static str>, bool, bool)> = world
@@ -1123,7 +1157,7 @@ impl Crypt {
         }];
         r.begin(Vec3::new(0.005, 0.005, 0.01));
         draw_world(&mut self.sim.world, r);
-        floor_cover(&self.sim.world, r, (&look.cover, &look.specks), me);
+        floor_cover(&self.sim.world, r, &mut look.moss, (&look.cover, &look.specks), me);
         // Solids as letters in the map's cells; the strokes and particles
         // behind them in a layer (in a terminal, the letters alone).
         s.fill(view, Cell::TRANSPARENT);
@@ -1181,54 +1215,86 @@ fn labels(world: &mut World, r: &Gpu3D, s: &mut Grid, view: Rect) {
 
 /// Rubble and moss on the floor around `me`, as free strokes: a few per
 /// floor tile the player has seen, the same every frame (hashed by tile).
-fn floor_cover(world: &World, r: &mut Gpu3D, (style, specks): (&SpriteStyle, &SpriteStyle), me: Point) {
-    use aengine::gpu3d::GlyphSprite;
+/// Tiles across a chunk of floor cover.
+const MOSS_CHUNK: i32 = 8;
+
+fn floor_cover(
+    world: &World,
+    r: &mut Gpu3D,
+    cache: &mut std::collections::HashMap<Point, (u32, SpriteBatch, SpriteBatch)>,
+    (style, specks): (&SpriteStyle, &SpriteStyle),
+    me: Point,
+) {
     let map = world.resource::<GridMap<Ground>>();
     let space = world.resource::<GridSpace>();
     let Some(viewer) = world.iter_entities().find_map(|e| e.get::<Viewer>()) else { return };
+    // Chunks near the hero; each is rebuilt only when more of its floor
+    // has been seen, else drawn from the GPU as it is.
+    const R: i32 = 16;
+    let chunk_of = |p: Point| pt(p.x.div_euclid(MOSS_CHUNK), p.y.div_euclid(MOSS_CHUNK));
+    let (c0, c1) = (chunk_of(me - pt(R, R)), chunk_of(me + pt(R, R)));
+    for cy in c0.y..=c1.y {
+        for cx in c0.x..=c1.x {
+            let chunk = pt(cx, cy);
+            let tiles = || {
+                (0..MOSS_CHUNK * MOSS_CHUNK)
+                    .map(move |i| pt(cx * MOSS_CHUNK + i % MOSS_CHUNK, cy * MOSS_CHUNK + i / MOSS_CHUNK))
+                    .filter(|&p| map.get(p) == Some(Ground::Floor) && viewer.has_seen(p))
+            };
+            let seen = tiles().count() as u32;
+            if seen == 0 {
+                continue;
+            }
+            if cache.get(&chunk).is_none_or(|c| c.0 != seen) {
+                if let Some((_, a, b)) = cache.remove(&chunk) {
+                    r.free_sprites(a);
+                    r.free_sprites(b);
+                }
+                let (strokes, dots) = moss_tiles(space, tiles());
+                cache.insert(chunk, (seen, r.upload_sprites(&strokes), r.upload_sprites(&dots)));
+            }
+            let (_, strokes, dots) = cache[&chunk];
+            r.draw_sprite_batch(strokes, style);
+            r.draw_sprite_batch(dots, specks);
+        }
+    }
+}
+
+/// The floor cover of some tiles: a carpet of thin teal moss strokes,
+/// thick in patches and thinner between (as the reference's grass), and
+/// white specks (spores, dust: `* + o .`) among them.
+fn moss_tiles(space: &GridSpace, tiles: impl Iterator<Item = Point>) -> (Vec<GlyphSprite>, Vec<GlyphSprite>) {
     let hash = |a: i32, b: i32, k: u32| {
         let mut h =
             (a as u32).wrapping_mul(374_761_393) ^ (b as u32).wrapping_mul(668_265_263) ^ k.wrapping_mul(2_246_822_519);
         h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
         (h ^ (h >> 16)) as f32 / u32::MAX as f32
     };
-    let mut strokes = Vec::new();
-    let mut dots = Vec::new();
-    const R: i32 = 16;
-    for y in me.y - R..=me.y + R {
-        for x in me.x - R..=me.x + R {
-            let p = pt(x, y);
-            if map.get(p) != Some(Ground::Floor) || !viewer.has_seen(p) {
+    let (mut strokes, mut dots) = (Vec::new(), Vec::new());
+    for p @ Point { x, y } in tiles {
+        let c = space.center(p, 0.0);
+        let thick = (hash(x / 3, y / 3, 9) * 0.7 + hash(x, y, 8) * 0.3).powi(2);
+        let n = 140 + (thick * 260.0) as u32;
+        for k in 0..n {
+            let (u, v) = (hash(x, y, k * 3) - 0.5, hash(x, y, k * 3 + 1) - 0.5);
+            let shade = 0.5 + 0.6 * hash(x, y, k * 3 + 2);
+            let at = c + Vec3::new(u * space.cell, 0.0, v * space.cell);
+            if hash(x, y, k + 110) < 0.03 {
+                dots.push(GlyphSprite {
+                    glyph: (hash(x, y, k + 130) * 4.0) as u32,
+                    ..GlyphSprite::new(at + Vec3::Y * 0.06, 0.06, Vec3::splat(0.8 + 0.5 * shade))
+                });
                 continue;
             }
-            let c = space.center(p, 0.0);
-            // A carpet of thin moss strokes, thick in patches and thin
-            // between, teal like the reference's grass; white specks (spores,
-            // dust) here and there.
-            let thick = (hash(x / 3, y / 3, 9) * 0.7 + hash(x, y, 8) * 0.3).powi(2);
-            let n = 60 + (thick * 160.0) as u32;
-            for k in 0..n {
-                let (u, v) = (hash(x, y, k * 3) - 0.5, hash(x, y, k * 3 + 1) - 0.5);
-                let shade = 0.45 + 0.7 * hash(x, y, k * 3 + 2);
-                let speck = hash(x, y, k + 110) < 0.035;
-                let at = c + Vec3::new(u * space.cell, 0.0, v * space.cell);
-                if speck {
-                    dots.push(GlyphSprite {
-                        glyph: (hash(x, y, k + 130) * 4.0) as u32,
-                        ..GlyphSprite::new(at + Vec3::Y * 0.08, 0.07, Vec3::splat(0.8 + 0.6 * shade))
-                    });
-                    continue;
-                }
-                let teal = Vec3::new(0.16, 0.5, 0.38).lerp(Vec3::new(0.3, 0.6, 0.25), hash(x, y, k + 150));
-                strokes.push(GlyphSprite {
-                    phase: hash(x, y, k + 50),
-                    ..GlyphSprite::new(at, 0.13 + 0.2 * hash(x, y, k + 90).powi(2), teal * shade)
-                });
-            }
+            // Cool greens, from deep teal to sea green.
+            let teal = Vec3::new(0.1, 0.42, 0.36).lerp(Vec3::new(0.2, 0.55, 0.4), hash(x, y, k + 150));
+            strokes.push(GlyphSprite {
+                phase: hash(x, y, k + 50),
+                ..GlyphSprite::new(at, 0.1 + 0.16 * hash(x, y, k + 90).powi(2), teal * shade)
+            });
         }
     }
-    r.draw_sprites(&strokes, style);
-    r.draw_sprites(&dots, specks);
+    (strokes, dots)
 }
 
 /// `d` turned clockwise by `quarters` on the grid (y down).

@@ -22,6 +22,7 @@ struct Params {
     offs: [u32; 4],
     stab: [f32; 4],
     look: [f32; 4],
+    look2: [f32; 4],
 }
 
 #[repr(C)]
@@ -45,6 +46,8 @@ pub struct AsciiPass {
     pipeline: wgpu::ComputePipeline,
     edge_pipeline: wgpu::ComputePipeline,
     glow_pipelines: [wgpu::ComputePipeline; 3],
+    /// Each cell's nearest depth (`Style::separation`).
+    depth_pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
     /// Read-only tables: ramp, glow weights, glyph shapes.
@@ -79,6 +82,7 @@ impl AsciiPass {
         self.pipeline = fresh.pipeline;
         self.edge_pipeline = fresh.edge_pipeline;
         self.glow_pipelines = fresh.glow_pipelines;
+        self.depth_pipeline = fresh.depth_pipeline;
     }
 
     pub fn new(device: &wgpu::Device) -> Self {
@@ -151,6 +155,7 @@ impl AsciiPass {
             pipeline: make("main"),
             edge_pipeline: make("edges_main"),
             glow_pipelines: [make("glow_extract"), make("glow_blur_x"), make("glow_blur_y")],
+            depth_pipeline: make("cell_depth_main"),
             layout,
             params,
             tables: storage_buf(device, "ae ascii tables", 1024 * 4, wgpu::BufferUsages::empty()),
@@ -256,7 +261,10 @@ impl AsciiPass {
         let edge_len = if mode == Mode::Edges { pixels } else { 0 };
         let glow_len = if style.glow.is_some() { n } else { 0 };
         let (glow_a, glow_b) = (edge_len as u32, (edge_len + glow_len) as u32);
-        let scratch_len = (edge_len + 2 * glow_len).max(1);
+        // Then each cell's nearest depth (separation on).
+        let depth_off = edge_len + 2 * glow_len;
+        let depth_len = if style.separation > 0.0 { n } else { 0 };
+        let scratch_len = (depth_off + depth_len).max(1);
         if scratch_len > self.scratch_cap {
             self.scratch_cap = scratch_len.next_power_of_two();
             self.scratch = storage_buf(device, "ae ascii scratch", self.scratch_cap * 16, wgpu::BufferUsages::empty());
@@ -279,8 +287,8 @@ impl AsciiPass {
         let valid = stability.is_some() && self.memory == Some(key) && n <= self.cells_cap;
         self.memory = Some(key);
         let stab = match stability {
-            Some(st) => [st.margin.clamp(0.0, 0.9), st.release, if valid { 1.0 } else { 0.0 }, 0.0],
-            None => [0.0; 4],
+            Some(st) => [st.margin.clamp(0.0, 0.9), st.release, if valid { 1.0 } else { 0.0 }, style.shoulder],
+            None => [0.0, 0.0, 0.0, style.shoulder],
         };
         let edge = style.edge_color.map_or([0.0; 4], |c| [c.r as f32, c.g as f32, c.b as f32, 1.0]);
         let params = Params {
@@ -297,6 +305,7 @@ impl AsciiPass {
             offs: [glow_off, glyph_off, glow_a, glow_b],
             stab,
             look: [style.scatter, style.saturation, style.shade, style.separation],
+            look2: [style.outline, depth_off as f32, 0.0, 0.0],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         if n > self.cells_cap {
@@ -336,6 +345,10 @@ impl AsciiPass {
                     pass.set_pipeline(p);
                     pass.dispatch_workgroups(cols.div_ceil(8), rows.div_ceil(8), 1);
                 }
+            }
+            if style.separation > 0.0 {
+                pass.set_pipeline(&self.depth_pipeline);
+                pass.dispatch_workgroups(cols.div_ceil(8), rows.div_ceil(8), 1);
             }
             pass.set_pipeline(&self.pipeline);
             pass.dispatch_workgroups(cols.div_ceil(8), rows.div_ceil(8), 1);

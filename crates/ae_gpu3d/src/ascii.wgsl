@@ -17,8 +17,9 @@ struct Params {
     glow: vec4<f32>,      // threshold, strength, background, on
     glow_k: vec4<u32>,    // half-width x, half-width y (weights: x first, then y)
     offs: vec4<u32>,      // tables: glow weights, glyphs; scratch: glow a, glow b
-    stab: vec4<f32>,      // stability: margin, release, on (memory valid), 0
+    stab: vec4<f32>,      // stability: margin, release, on (memory valid); w = shoulder
     look: vec4<f32>,      // scatter (ramp levels), saturation, shade, separation (m)
+    look2: vec4<f32>,     // x = outline brightness, y = scratch offset of the cells' nearest depths
 };
 
 // flags
@@ -130,7 +131,9 @@ fn cell_hash(x: i32, y: i32) -> f32 {
 }
 
 fn tone(c: vec3<f32>) -> f32 {
-    let l = dot(c, LUM) * p.f0.x;
+    var l = dot(c, LUM) * p.f0.x;
+    let s = p.stab.w;
+    if (s > 1e-4) { l = (1.0 - exp(-s * max(l, 0.0))) / min(s, 1.0); }
     return pow(clamp(l, 0.0, 1.0), max(p.f0.y, 0.01));
 }
 
@@ -192,6 +195,8 @@ fn mean(a: Acc) -> vec3<f32> {
 // Separation: pixels deeper than this (view depth) count as empty in the
 // cell being converted.
 var<private> near_cut: f32 = 3.4e38;
+// Brightness of this cell's content (`Style::outline` in outline cells).
+var<private> dim: f32 = 1.0;
 
 // The nearest view depth in cell (cx, cy) (3.4e38: nothing there).
 fn cell_min_depth(cx: u32, cy: u32) -> f32 {
@@ -204,6 +209,20 @@ fn cell_min_depth(cx: u32, cy: u32) -> f32 {
         }
     }
     return m;
+}
+
+// Cell (cx, cy)'s nearest depth, from the `cell_depth_main` pass.
+fn near_depth(cx: u32, cy: u32) -> f32 {
+    return scratch[u32(p.look2.y) + cy * u32(p.view.z) + cx].x;
+}
+
+// Pass (separation on): each cell's nearest depth, once, for itself and
+// its neighbours' outline test.
+@compute @workgroup_size(8, 8)
+fn cell_depth_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let cols = u32(p.view.z);
+    if (id.x >= cols || id.y >= u32(p.view.w)) { return; }
+    scratch[u32(p.look2.y) + id.y * cols + id.x] = vec4<f32>(cell_min_depth(id.x, id.y), 0.0, 0.0, 0.0);
 }
 
 fn texel(x: u32, y: u32) -> vec4<f32> {
@@ -232,7 +251,7 @@ fn part(cx: u32, cy: u32, nx: u32, ny: u32, i: u32, j: u32) -> Acc {
             a.total = a.total + 1u;
             if (t.a > 0.0 && t.a <= near_cut) {
                 a.covered = a.covered + 1u;
-                a.color = a.color + t.rgb;
+                a.color = a.color + t.rgb * dim;
             }
         }
     }
@@ -268,7 +287,11 @@ fn cell_inv_depth(cx: u32, cy: u32) -> f32 {
 // Ramp: the level by brightness (plus dither), kept while it stays within
 // half a level plus the margin of last frame's.
 fn ramp_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32, prev: u32) -> u32 {
-    let a = part(cx, cy, 1u, 1u, 0u, 0u);
+    return ramp_from(part(cx, cy, 1u, 1u, 0u, 0u), idx, px, py, prev);
+}
+
+// The ramp cell from the cell's pixels, already summed.
+fn ramp_from(a: Acc, idx: u32, px: i32, py: i32, prev: u32) -> u32 {
     let n = p.counts.x;
     if (coverage(a) < p.f1.x || n == 0u) { return 0u; }
     let c = mean(a);
@@ -556,6 +579,20 @@ const TONE_WEIGHT: f32 = 6.0;
 fn shape_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32, prev: u32) -> u32 {
     let a = part(cx, cy, 1u, 1u, 0u, 0u);
     if (coverage(a) < p.f1.x * 0.5) { return 0u; }
+    // A quick look at the quarters first: a flat cell (most of a surface)
+    // goes to the ramp without sampling the full glyph grid.
+    var qlo = 3.4e38;
+    var qhi = -3.4e38;
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        let q = part(cx, cy, 2u, 2u, k % 2u, k / 2u);
+        var v = 0.0;
+        if (q.covered > 0u) { v = tone(mean(q)) * coverage(q); }
+        qlo = min(qlo, v);
+        qhi = max(qhi, v);
+    }
+    if (qhi - qlo < p.f1.z * 0.5) {
+        return ramp_from(a, idx, px, py, prev);
+    }
     let gsx = u32(glyph_data(0));
     let gsy = u32(glyph_data(1));
     let max_mean = glyph_data(2);
@@ -576,7 +613,7 @@ fn shape_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32, prev: u32) -> u32 {
         }
     }
     if (hi - lo < p.f1.z) {
-        return ramp_cell(idx, cx, cy, px, py, prev);
+        return ramp_from(a, idx, px, py, prev);
     }
     let nf = f32(max(n, 1u));
     let t_mean = tsum / nf;
@@ -712,14 +749,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     // nearer, the cell stays dark (an outline).
     let sep = p.look.w;
     if (sep > 0.0) {
-        let me = cell_min_depth(id.x, id.y);
+        let me = near_depth(id.x, id.y);
         near_cut = me + sep;
         var dark = false;
-        if (id.x > 0u) { dark = dark || cell_min_depth(id.x - 1u, id.y) < me - sep; }
-        if (id.x + 1u < cols) { dark = dark || cell_min_depth(id.x + 1u, id.y) < me - sep; }
-        if (id.y > 0u) { dark = dark || cell_min_depth(id.x, id.y - 1u) < me - sep; }
-        if (id.y + 1u < rows) { dark = dark || cell_min_depth(id.x, id.y + 1u) < me - sep; }
-        if (dark) { return; }
+        if (id.x > 0u) { dark = dark || near_depth(id.x - 1u, id.y) < me - sep; }
+        if (id.x + 1u < cols) { dark = dark || near_depth(id.x + 1u, id.y) < me - sep; }
+        if (id.y > 0u) { dark = dark || near_depth(id.x, id.y - 1u) < me - sep; }
+        if (id.y + 1u < rows) { dark = dark || near_depth(id.x, id.y + 1u) < me - sep; }
+        if (dark) {
+            if (p.look2.x <= 0.0) { return; }
+            dim = p.look2.x;
+        }
     }
     var now = 0u;
     switch p.sub.z {
