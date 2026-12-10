@@ -14,6 +14,7 @@ ae_app = { path = "crates/ae_app" }
 ae_rogue = { path = "crates/ae_rogue" }
 ae_gpu3d = { path = "crates/ae_gpu3d" }
 ae_asset = { path = "crates/ae_asset" }
+ae_world = { path = "crates/ae_world" }
 
 [workspace]
 members = ["crates/*", "tools/*"]

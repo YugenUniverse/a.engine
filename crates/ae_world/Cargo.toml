@@ -1,0 +1,14 @@
+[package]
+name = "ae_world"
+description = "a.engine world: entities and components (bevy_ecs), transform hierarchies, fixed-step time"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ae_raster = { path = "../ae_raster" }
+bevy_ecs = { version = "0.20", default-features = false, features = ["std"] }
+ae_gpu3d = { path = "../ae_gpu3d" }
+
+[dev-dependencies]
+ae_core = { path = "../ae_core" }
+ae_render = { path = "../ae_render" }

@@ -29,6 +29,7 @@ pub use ae_gpu3d as gpu3d;
 pub use ae_raster as raster;
 pub use ae_render as render;
 pub use ae_rogue as rogue;
+pub use ae_world as world;
 
 pub use ae_app::{BackendKind, Config, Ctx, FontSpec, Game, PostFx, run, run_with};
 

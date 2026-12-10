@@ -365,11 +365,15 @@ Plan:
 - Example: an animated character walking through an instanced grass field at 60 fps.
 
 **M6: World and scene architecture**
-- An ECS (`bevy_ecs` used standalone, recommended) with transform hierarchies, prefabs, scenes saved as RON, and events.
-- Terrain: heightmaps, texture splatting, holes; painting comes in M11.
-- Large worlds: chunk streaming, frustum and occlusion culling, a BVH / spatial index for queries.
-- Time: fixed-step simulation with interpolated rendering, pause and time scale.
-- The 2D toolkit (M2) runs inside the ECS too, so grid games and 3D games share one architecture.
+- [x] The ECS: `ae_world` uses `bevy_ecs` 0.20 standalone (re-exported, and in the prelude so games derive `Component`/`Resource`/`Message` without a dependency of their own). `Sim` holds the world and runs, each frame: startup once, the fixed-step schedule as often as time says, the frame schedule, then transform propagation and message rotation. Messages (`Sim::add_message`) reach readers in either schedule exactly once.
+- [x] Transform hierarchies: `Transform` (local translation, rotation, scale; `looking_at`, local-axis rotation, `lerp`) under bevy's `ChildOf`/`Children`; `GlobalTransform` computed from the roots down once a frame; `world_transform` for an exact value mid-frame. Despawning a parent takes its children.
+- [x] Time: `Time` with fixed step (60 Hz default), pause, time scale, step-once while paused, real time alongside game time, and a cap of 8 steps a frame (a long stall slows the game instead of freezing it). `Interpolated` entities are drawn between the last two steps by `Time::alpha`, so a 5 Hz simulation still moves at the screen's rate; `snap` after a teleport.
+- [x] Drawing a world: `MeshDraw` (mesh + material) and `LightSource` (a light carried by the entity) components, `Hidden` (hides a whole subtree, lights included), `draw_world` (same mesh and material go in one instanced draw). `examples/caravan.rs`: a cart with turning spoked wheels and a swinging lantern whose light travels with it, round a windmill with turning sails; fixed rate 60/20/5 Hz, interpolation on/off, time scale, pause and single steps, follow camera.
+- [ ] Animated models as components (the `Player` and posed draws, footstep events as messages), particles and sprites as components.
+- [ ] Prefabs and scenes saved as RON (spawn a saved subtree; save and load a world).
+- [ ] Terrain: heightmaps, texture splatting, holes; painting comes in M11.
+- [ ] Large worlds: chunk streaming, frustum and occlusion culling, a BVH / spatial index for queries.
+- [ ] The 2D toolkit (M2) runs inside the ECS too, so grid games and 3D games share one architecture.
 
 **M7: Physics and gameplay systems**
 - Physics through `rapier3d` (and `rapier2d` for 2D): rigid bodies, colliders, triggers, raycasts and shape casts.
@@ -413,6 +417,8 @@ Plan:
   - Shadows (~1.5 ms): keep a static shadow map for what doesn't move and redraw only moving casters; smaller maps far from the camera.
   - GPU timings per pass: GL has no timestamp queries in wgpu, so costs are found by switching parts off; a portable timer (a Vulkan path, or query objects through GL) would make every item above measurable.
   - Benchmarks: report the slowest frames as well as the average (a moving camera swings between 48 and 60).
+  - World transforms (`ae_world::propagate`) are recomputed for every entity every frame: skip unchanged subtrees with change detection (`Changed<Transform>`, a dirty flag down the tree), and run big hierarchies in parallel. Fine at the caravan's 128 entities; measure at 10k+.
+  - `draw_world` walks the hierarchy for `Hidden`, gathers draws by a linear search on (mesh, material) and allocates its lists each frame: keep the lists between frames, key the groups by a hash, and cache the visible set until something is hidden or re-parented. Frustum culling belongs here too (the large-worlds item).
 - Multithreading: job system / `rayon` for simulation, culling and the CPU raster fallback.
 - Builds: Linux, Windows and macOS packaging; a WASM/WebGPU web build; game templates.
 - Docs: an API reference, a book-style tutorial that builds a small game, and the Lanterns source as a sample.

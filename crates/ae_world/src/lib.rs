@@ -1,0 +1,48 @@
+//! a.engine world: entities and components (`bevy_ecs`, re-exported),
+//! transform hierarchies, fixed-step time, and drawing a world with
+//! `ae_gpu3d` ([`render`]).
+//!
+//! ```
+//! use ae_world::prelude::*;
+//! use ae_world::glam::Vec3;
+//!
+//! #[derive(Component)]
+//! struct Velocity(Vec3);
+//!
+//! fn movement(time: Res<Time>, mut q: Query<(&mut Transform, &Velocity)>) {
+//!     for (mut t, v) in &mut q {
+//!         t.translation += v.0 * time.delta();
+//!     }
+//! }
+//!
+//! let mut sim = Sim::new();
+//! sim.add_fixed(movement);
+//! let cart = sim.world.spawn((Transform::default(), Velocity(Vec3::X), Interpolated::default())).id();
+//! let lamp = sim.world.spawn((Transform::from_xyz(0.0, 1.0, 0.0), ChildOf(cart))).id();
+//! for _ in 0..30 {
+//!     sim.frame(1.0 / 60.0); // half a second of 60 fps frames
+//! }
+//! let at = sim.world.get::<GlobalTransform>(lamp).unwrap().translation();
+//! assert!((at - Vec3::new(0.5, 1.0, 0.0)).length() < 0.02);
+//! ```
+
+pub mod render;
+mod sim;
+mod time;
+mod transform;
+
+pub use ae_raster::glam;
+pub use bevy_ecs;
+pub use sim::Sim;
+pub use time::Time;
+pub use transform::{GlobalTransform, Interpolated, Transform, propagate, remember_previous, world_transform};
+
+pub mod prelude {
+    // The derive macros (`Component`, `Resource`, `Message`) name the
+    // `bevy_ecs` crate: in scope through the prelude, games need no
+    // dependency of their own.
+    pub use crate::bevy_ecs;
+    pub use crate::render::{Hidden, LightSource, MeshDraw, draw_world};
+    pub use crate::{GlobalTransform, Interpolated, Sim, Time, Transform};
+    pub use bevy_ecs::prelude::*;
+}
