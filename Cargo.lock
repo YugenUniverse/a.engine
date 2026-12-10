@@ -124,7 +124,9 @@ dependencies = [
 name = "ae_world"
 version = "0.1.0"
 dependencies = [
+ "ae_asset",
  "ae_core",
+ "ae_font",
  "ae_gpu3d",
  "ae_raster",
  "ae_render",

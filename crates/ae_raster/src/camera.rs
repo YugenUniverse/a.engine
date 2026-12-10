@@ -233,6 +233,76 @@ impl Orbit {
     }
 }
 
+/// A free-flying camera (editors, inspecting a scene, spectating): moves
+/// along where it looks, turns by mouse. Input-agnostic: give
+/// [`FlyCam::update`] the move axes each frame, [`FlyCam::rotate`] the
+/// mouse motion, then [`FlyCam::apply`] to place a camera.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlyCam {
+    pub position: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    /// Metres per second.
+    pub speed: f32,
+    pub min_speed: f32,
+    pub max_speed: f32,
+    /// Current velocity (eases toward the input, so starts and stops glide).
+    pub velocity: Vec3,
+    /// How fast the velocity follows the input (per second; higher = snappier).
+    pub response: f32,
+}
+
+impl Default for FlyCam {
+    fn default() -> Self {
+        Self {
+            position: Vec3::new(0.0, 1.0, 5.0),
+            yaw: 0.0,
+            pitch: 0.0,
+            speed: 3.0,
+            min_speed: 0.1,
+            max_speed: 100.0,
+            velocity: Vec3::ZERO,
+            response: 12.0,
+        }
+    }
+}
+
+impl FlyCam {
+    /// Start where `cam` is, looking where it looks.
+    pub fn from_camera(cam: &Camera3D) -> Self {
+        Self { position: cam.position, yaw: cam.yaw, pitch: cam.pitch, ..Self::default() }
+    }
+
+    pub fn rotate(&mut self, dyaw: f32, dpitch: f32) {
+        self.yaw += dyaw;
+        self.pitch = (self.pitch + dpitch).clamp(-MAX_PITCH, MAX_PITCH);
+    }
+
+    /// Faster by `factor` (> 1) or slower (< 1).
+    pub fn speed_by(&mut self, factor: f32) {
+        self.speed = (self.speed * factor.max(1e-3)).clamp(self.min_speed, self.max_speed);
+    }
+
+    /// Move for `dt` seconds: `forward` along the view (pitch included),
+    /// `right` sideways, `up` straight up (world Y); each -1..1.
+    pub fn update(&mut self, forward: f32, right: f32, up: f32, dt: f32) {
+        let cam = Camera3D { yaw: self.yaw, pitch: self.pitch, ..Camera3D::default() };
+        let mut wish = cam.forward() * forward + cam.right() * right + Vec3::Y * up;
+        if wish.length_squared() > 1.0 {
+            wish = wish.normalize();
+        }
+        let ease = 1.0 - (-self.response.max(0.0) * dt.max(0.0)).exp();
+        self.velocity += (wish * self.speed - self.velocity) * ease;
+        self.position += self.velocity * dt.max(0.0);
+    }
+
+    pub fn apply(&self, cam: &mut Camera3D) {
+        cam.position = self.position;
+        cam.yaw = self.yaw;
+        cam.pitch = self.pitch;
+    }
+}
+
 /// A camera that follows something moving (a player, a cart, a bird):
 /// an [`Orbit`] whose target, distance and turn ease toward goals, so the
 /// view glides after it instead of being bolted on.
@@ -420,5 +490,35 @@ mod tests {
         cam.projection = Projection::Orthographic { height: 10.0 };
         cam.zoom_by(2.0);
         assert_eq!(cam.projection, Projection::Orthographic { height: 5.0 });
+    }
+}
+
+#[cfg(test)]
+mod fly_tests {
+    use super::*;
+
+    #[test]
+    fn flies_where_it_looks_and_glides_to_a_stop() {
+        let mut f = FlyCam { position: Vec3::ZERO, ..FlyCam::default() };
+        // Looking down -Z (yaw 0): forward moves along -Z.
+        for _ in 0..120 {
+            f.update(1.0, 0.0, 0.0, 1.0 / 60.0);
+        }
+        assert!(f.position.z < -5.0 && f.position.x.abs() < 1e-4, "{}", f.position);
+        // Turned a quarter right, right-strafe moves along +Z... and up is world up.
+        f.rotate(std::f32::consts::FRAC_PI_2, 0.0);
+        let before = f.position;
+        for _ in 0..120 {
+            f.update(0.0, 0.0, 1.0, 1.0 / 60.0);
+        }
+        assert!(f.position.y - before.y > 4.0);
+        // No input: it slows to a stop.
+        for _ in 0..120 {
+            f.update(0.0, 0.0, 0.0, 1.0 / 60.0);
+        }
+        assert!(f.velocity.length() < 1e-3);
+        let mut cam = Camera3D::default();
+        f.apply(&mut cam);
+        assert_eq!(cam.position, f.position);
     }
 }

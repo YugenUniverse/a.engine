@@ -215,7 +215,7 @@ impl MaterialRaw {
         raw.glyph2 = [f.first as f32, f.count as f32, mapping, 0.0];
         raw.glyph_uv = [ku, kv, 0.0, 0.0];
         raw.ink = [sg.ink.x, sg.ink.y, sg.ink.z, 0.0];
-        raw.paper = [sg.paper.x, sg.paper.y, sg.paper.z, 0.0];
+        raw.paper = [sg.paper.x, sg.paper.y, sg.paper.z, if sg.smooth_paper { 1.0 } else { 0.0 }];
         raw
     }
 }

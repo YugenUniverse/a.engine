@@ -197,6 +197,11 @@ pub struct SurfaceGlyphs {
     /// Background between glyphs = lit color × `paper` (black = none;
     /// raise it for fuller, less empty surfaces).
     pub paper: Vec3,
+    /// Light the paper at every pixel, so it shades smoothly across each
+    /// glyph cell. Off (the default), it takes the cell's light like the
+    /// glyph: one tone per cell, faint steps where light falls off fast,
+    /// and the surface is lit once instead of twice (much cheaper).
+    pub smooth_paper: bool,
 }
 
 impl SurfaceGlyphs {
@@ -209,7 +214,13 @@ impl SurfaceGlyphs {
             jitter: 0.0,
             ink: Vec3::splat(1.4),
             paper: Vec3::splat(0.15),
+            smooth_paper: false,
         }
+    }
+
+    /// See [`SurfaceGlyphs::smooth_paper`].
+    pub fn smooth_paper(self, on: bool) -> Self {
+        Self { smooth_paper: on, ..self }
     }
 
     pub fn mapping(self, mapping: GlyphMapping) -> Self {

@@ -37,7 +37,7 @@ struct Mat {
     glyph2: vec4<f32>,    // x = first layer, y = count, z = mapping (0 off, 1 box, 2 along UVs, 3 screen)
     glyph_uv: vec4<f32>,  // xy = glyph cells per UV unit (screen: glyph cell in pixels)
     ink: vec4<f32>,       // rgb glyph color multiplier
-    paper: vec4<f32>,     // rgb background multiplier
+    paper: vec4<f32>,     // rgb background multiplier, w = paper lit per pixel
     surf: vec4<f32>,      // field surfaces: rgb = sky color reflected (water); w = 1: no fog
 };
 
@@ -413,9 +413,10 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
         let uc = i.uv + ux * s.x + uy * s.y;
         nc = normalize(n + nx * s.x + ny * s.y);
         base_c = i.color * textureSampleGrad(tex, samp, uc, ux, uy).rgb;
-        // The paper between glyphs is lit per pixel, so it shades smoothly
-        // with no steps at cell borders.
-        paper_on = any(m.paper.rgb > vec3<f32>(0.0));
+        // Smooth paper: the paper between glyphs is lit per pixel, so it
+        // shades with no steps at cell borders (a second lighting). Else it
+        // takes the cell's light, below.
+        paper_on = m.paper.w > 0.5 && any(m.paper.rgb > vec3<f32>(0.0));
     }
     var lit = vec3<f32>(0.0);
     var paper = vec3<f32>(0.0);
@@ -447,6 +448,11 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
         let pick = b * (count - 1.0) + (hash2(cell) - 0.5) * m.glyph.z;
         let idx = i32(m.glyph2.x + clamp(round(pick), 0.0, count - 1.0));
         let cov = textureSampleGrad(glyph_tex, glyph_samp, fract(gp), idx, gx, gy).r;
+        if (!paper_on) {
+            // The cell's light, with the pixel's own texture color (the
+            // texture keeps its detail under the glyphs).
+            paper = lit * clamp(pixel_base / max(base_c, vec3<f32>(1e-3)), vec3<f32>(0.0), vec3<f32>(4.0));
+        }
         color = mix(paper * m.paper.rgb, lit * m.ink.rgb, cov);
     }
     if (g.fog2.y > 0.5 && m.surf.w < 0.5) {

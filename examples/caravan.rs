@@ -1,32 +1,66 @@
-//! A world of entities (M6): a cart drives round a windmill at night. The
-//! cart, its spoked wheels, the hook its lantern swings from, the lantern
-//! and its light are a hierarchy of entities, each placed relative to its
-//! parent; so are the windmill's sails. Everything moves in fixed steps
-//! (60 Hz by default) and is drawn between steps, so dropping the rate to
-//! 5 Hz still moves smoothly, until interpolation is switched off.
+//! A world of entities (M6): a walker leads a cart round a windmill at
+//! night, through grass that parts under the wheels and the walker's
+//! feet. Everything is an entity drawn by `draw_world`: meshes, the
+//! animated walker (its footsteps arrive as messages and kick up dust),
+//! the lantern swinging from the cart with its flame and light, the
+//! campfire with flames, embers and a flickering light, the ASCII cat by
+//! the fire, fireflies, and the grass field itself.
+//!
+//! The cart, its spoked wheels, the hook, the lantern and its flame are a
+//! hierarchy (each placed relative to its parent); so are the windmill's
+//! sails. Movement runs in fixed steps (60 Hz by default) and is drawn
+//! between steps, so dropping the rate to 5 Hz still moves smoothly, until
+//! interpolation is switched off.
 //!
 //!     cargo run --release --example caravan
 //!
-//! Mouse: drag to orbit, wheel to zoom. f: fixed rate (60 / 20 / 5 Hz) ·
-//! i: interpolation · [ ]: time scale · space: pause · .: one step while
-//! paused · c: follow the cart · h: hide the lantern · q: quit.
+//! Mouse: drag to orbit, wheel to zoom. v: free camera (W A S D or arrows fly, E / Z up and
+//! down, drag to look, wheel sets the speed; works while paused) · f: fixed rate (60 / 20 / 5 Hz) ·
+//! i: interpolation (smoothing between steps) · [ ]: time scale · space: pause · .: one step while
+//! paused · c: follow the cart · h: hide the lantern · g: grass · b: bloom
+//! · o: fog · r: resolution (auto holds 60 fps / 100 / 75 / 50%) · q: quit.
 //!
 //! Needs the GPU window; in a terminal it says so and quits.
 
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::sync::Arc;
 
-use aengine::gpu3d::{Gpu3D, MeshId};
-use aengine::prelude::*;
-use aengine::raster::glam::{Quat, Vec3};
-use aengine::raster::{GlyphSetId, Light, Material, Mesh, Orbit, Shadow, SurfaceGlyphs};
-use aengine::world::prelude::{
-    ChildOf, Component, Entity, GlobalTransform, Hidden, Interpolated, LightSource, MeshDraw, Query, Res, Sim, Time,
-    Transform, With, bevy_ecs, draw_world,
+use aengine::asset::{Humanoid, Play, Player};
+use aengine::gpu3d::{
+    Bloom, DynamicScale, EmitShape, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId,
+    ParticleEmitter, SpriteLod, SpriteStyle, Wind,
 };
+use aengine::prelude::*;
+use aengine::raster::glam::Vec4;
+use aengine::raster::glam::{EulerRot, Quat, Vec2, Vec3};
+use aengine::raster::{
+    FlyCam, Fog, GlyphMapping, GlyphSetId, Light, Material, Mesh, Orbit, Shadow, SurfaceGlyphs, Texture, Vertex,
+};
+use aengine::world::prelude::{
+    AnimationEvent, Animator, AsciiSpriteDraw, ChildOf, Component, Entity, FieldPusher, GlobalTransform, Hidden,
+    Interpolated, LightSource, MeshDraw, MessageReader, ModelDraw, ParticleSource, Query, Res, ResMut, Resource, Sim,
+    SpriteFieldDraw, Time, Transform, With, bevy_ecs, draw_world,
+};
+use aengine::world::render::WorldDraws;
 
 const ROAD: f32 = 5.0;
+/// The ground's radius; grass grows up to it.
+const LAND: f32 = 13.5;
+const BLADES: usize = 120_000;
+const CAMP: Vec3 = Vec3::new(-2.1, 0.0, 1.9);
+/// The cart's size (its parts are modelled at 1).
+const CART_SCALE: f32 = 1.5;
+const WHEEL: f32 = 0.32;
 const RATES: [f32; 3] = [60.0, 20.0, 5.0];
 const SCALES: [f32; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
+/// Render resolutions `r` steps through after auto.
+const RESOLUTIONS: [f32; 3] = [1.0, 0.75, 0.5];
+const CAT: [[&str; 4]; 3] = [
+    [" /\\_/\\   ", "( o.o )  ", " > ^ <  )", "(_____)/ "],
+    [" /\\_/\\   ", "( o.o )  ", " > ^ <   ", "(_____)__"],
+    [" /\\_/\\   ", "( -.- )  ", " > ^ <  )", "(_____)/ "],
+];
+const CAT_SEQ: [usize; 10] = [0, 0, 0, 1, 1, 0, 0, 2, 0, 0];
 
 /// Drives round the road.
 #[derive(Component)]
@@ -35,7 +69,7 @@ struct Cart {
     speed: f32,
 }
 
-/// Turns with the distance its cart covers.
+/// Turns with the distance its cart covers (`radius` in the world).
 #[derive(Component)]
 struct Wheel {
     radius: f32,
@@ -55,13 +89,33 @@ struct Swing {
     rate: f32,
 }
 
+/// A light whose brightness flickers like fire.
+#[derive(Component)]
+struct Flicker {
+    color: Vec3,
+    phase: f32,
+}
+
+/// Walks at the cart's pace: `stride` is the clip's ground speed.
+#[derive(Component)]
+struct Walker {
+    stride: f32,
+}
+
 /// Moved by the fixed step (gets `Interpolated` while interpolation is on).
 #[derive(Component)]
 struct Moving;
 
-/// The swinging lantern (for hiding it).
+/// The hook and the lantern it carries (for hiding them).
 #[derive(Component)]
 struct Lantern;
+
+/// Footstep dust: one-shot particle systems used in turn.
+#[derive(Resource)]
+struct DustPool {
+    puffs: Vec<Entity>,
+    next: usize,
+}
 
 fn drive(time: Res<Time>, mut carts: Query<(&mut Cart, &mut Transform)>) {
     for (mut cart, mut t) in &mut carts {
@@ -88,15 +142,172 @@ fn spin(time: Res<Time>, mut q: Query<(&Spin, &mut Transform)>) {
 
 fn swing(time: Res<Time>, carts: Query<&Cart>, mut q: Query<(&Swing, &mut Transform)>) {
     // Swings wider the faster the cart goes.
-    let pace = carts.iter().next().map_or(1.0, |c| c.speed / 1.4);
-    let t_now = time.elapsed() as f32;
+    let pace = carts.iter().next().map_or(1.0, |c| c.speed / 1.3);
+    let now = time.elapsed() as f32;
     for (s, mut t) in &mut q {
-        t.rotation = Quat::from_rotation_x(s.amplitude * pace * (t_now * s.rate).sin());
+        t.rotation = Quat::from_rotation_x(s.amplitude * pace * (now * s.rate).sin());
     }
+}
+
+/// The walker's steps keep pace with the cart (no sliding feet).
+fn pace(carts: Query<&Cart>, mut walkers: Query<(&Walker, &mut Animator)>) {
+    let Some(cart) = carts.iter().next() else { return };
+    for (w, mut a) in &mut walkers {
+        a.speed = cart.speed / w.stride.max(1e-3);
+    }
+}
+
+fn flicker(time: Res<Time>, mut q: Query<(&Flicker, &mut LightSource)>) {
+    let t = time.elapsed() as f32;
+    for (f, mut light) in &mut q {
+        let p = t + f.phase;
+        // Gentle and slow: brightness picks glyphs, so a fast, deep flicker
+        // would swap the glyphs of every lit surface each frame.
+        let k = 1.0 + 0.05 * (p * 5.0).sin() * (p * 3.1).cos() + 0.025 * (p * 8.7).sin();
+        if let Light::Point { color, .. } = &mut light.0 {
+            *color = f.color * k;
+        }
+    }
+}
+
+/// Each footstep moves the next dust puff to the foot and fires it.
+fn footstep_dust(
+    mut steps: MessageReader<AnimationEvent>,
+    mut pool: ResMut<DustPool>,
+    mut puffs: Query<(&mut Transform, &mut ParticleSource)>,
+) {
+    for step in steps.read() {
+        let Some(at) = step.at.filter(|_| step.event.name == "footstep" && step.event.weight > 0.5) else { continue };
+        if pool.puffs.is_empty() {
+            return;
+        }
+        let e = pool.puffs[pool.next % pool.puffs.len()];
+        pool.next += 1;
+        if let Ok((mut t, mut src)) = puffs.get_mut(e) {
+            t.translation = Vec3::new(at.x, 0.0, at.z);
+            src.burst();
+        }
+    }
+}
+
+/// ASCII art as a grid: `rows` printed in `fg`, spaces left transparent,
+/// with `eyes` (char, color) recolored.
+fn art(rows: &[&str], fg: Rgba, eyes: (char, Rgba)) -> Grid {
+    let w = rows.iter().map(|r| r.chars().count()).max().unwrap_or(0) as i32;
+    let mut g = Grid::new(w, rows.len() as i32);
+    g.fill(g.rect(), Cell::TRANSPARENT);
+    for (y, row) in rows.iter().enumerate() {
+        for (x, c) in row.chars().enumerate() {
+            if c != ' ' {
+                g.set(pt(x as i32, y as i32), Cell::new(c, if c == eyes.0 { eyes.1 } else { fg }, Rgba::TRANSPARENT));
+            }
+        }
+    }
+    g
+}
+
+/// A flat ring from `inner` to `outer` radius, facing up: u runs around it
+/// (0..1), v across it (0 inside, 1 outside).
+fn road_ring(inner: f32, outer: f32, segments: u32) -> Mesh {
+    let mut m = Mesh::default();
+    for i in 0..=segments {
+        let u = i as f32 / segments as f32;
+        let (sin, cos) = (u * TAU).sin_cos();
+        for (v, r) in [(0.0, inner), (1.0, outer)] {
+            m.vertices.push(Vertex::new(Vec3::new(r * cos, 0.0, r * sin), Vec3::Y).with_uv(Vec2::new(u, v)));
+        }
+    }
+    for i in 0..segments {
+        let (a, b, c, d) = (2 * i, 2 * i + 1, 2 * i + 2, 2 * i + 3);
+        m.indices.extend([a, c, b, b, c, d]);
+    }
+    m
+}
+
+/// Smooth noise that tiles over a `size`-pixel texture (sums of waves
+/// with whole periods), about -1..1.
+fn tiling_noise(x: f32, y: f32, size: f32, seed: u32) -> f32 {
+    let mut n = 0.0;
+    for k in 0..6u32 {
+        let fx = (1 + (hash(seed + k * 7) * 5.0) as u32) as f32;
+        let fy = (1 + (hash(seed + k * 7 + 1) * 5.0) as u32) as f32;
+        let sx = if hash(seed + k * 7 + 2) < 0.5 { -1.0 } else { 1.0 };
+        let phase = hash(seed + k * 7 + 3) * TAU;
+        n += ((sx * fx * x + fy * y) / size * TAU + phase).sin() / (1.0 + k as f32 * 0.6);
+    }
+    n / 2.2
+}
+
+/// Soil: olive earth with dry and damp patches, moss, and pebbles.
+fn soil_texture() -> Texture {
+    const N: usize = 128;
+    Texture::from_fn(N, N, |x, y| {
+        let (fx, fy) = (x as f32, y as f32);
+        let patch = tiling_noise(fx, fy, N as f32, 11);
+        let fine = tiling_noise(fx * 4.0, fy * 4.0, N as f32, 29) * 0.5;
+        let moss = (tiling_noise(fx, fy, N as f32, 47) - 0.35).max(0.0) * 2.0;
+        let earth = Vec3::new(0.24, 0.23, 0.14);
+        let dry = Vec3::new(0.36, 0.31, 0.2);
+        let damp = Vec3::new(0.12, 0.11, 0.08);
+        let mut c = if patch > 0.0 { earth.lerp(dry, patch) } else { earth.lerp(damp, -patch) };
+        c = c.lerp(Vec3::new(0.15, 0.3, 0.11), moss.min(1.0));
+        c *= 1.0 + fine * 0.35;
+        // Pebbles: a few cells of an 8-pixel grid hold a pale stone.
+        let (cx, cy) = (x / 8, y / 8);
+        let h = hash((cx * 131 + cy * 17) as u32 + 5);
+        if h > 0.9 {
+            let (px, py) =
+                (cx as f32 * 8.0 + 2.0 + 4.0 * hash(h.to_bits()), cy as f32 * 8.0 + 2.0 + 4.0 * hash(h.to_bits() + 1));
+            if (fx - px).hypot(fy - py) < 1.6 {
+                c = Vec3::new(0.48, 0.47, 0.44);
+            }
+        }
+        c.extend(1.0)
+    })
+}
+
+/// Packed road dirt (u along, v across): paler in the middle, two dark
+/// ruts where the wheels run, grass creeping in at the edges.
+fn road_texture() -> Texture {
+    // Long along the road (repeated only a dozen times round the ring, so
+    // no pattern lines up), short across it.
+    const W: usize = 256;
+    const H: usize = 32;
+    Texture::from_fn(W, H, |x, y| {
+        let (u, v) = (x as f32, y as f32 / (H - 1) as f32);
+        let grain = tiling_noise(u * 8.0, v * 150.0, W as f32, 71) * 0.18;
+        let mut c = Vec3::new(0.34, 0.29, 0.2) * (1.0 + grain);
+        for rut in [0.3, 0.7] {
+            let d = ((v - rut) / 0.07).abs();
+            if d < 1.0 {
+                c = c.lerp(Vec3::new(0.13, 0.11, 0.08), 1.0 - d * d);
+            }
+        }
+        // Darker damp patches along the road, and scattered pebbles.
+        let damp = (tiling_noise(u * 3.0, v * 9.0, W as f32, 83) - 0.3).max(0.0) * 1.4;
+        c = c.lerp(Vec3::new(0.15, 0.13, 0.1), damp.min(0.8));
+        let h = hash((x as u32 / 3) * 977 + (y as u32 / 3) * 131 + 3);
+        if h > 0.93 && x % 3 == 1 && y % 3 == 1 {
+            c = Vec3::new(0.5, 0.48, 0.44);
+        }
+        let edge = (v.min(1.0 - v) / 0.12).min(1.0);
+        c = Vec3::new(0.16, 0.26, 0.11).lerp(c, edge);
+        Vec4::new(c.x, c.y, c.z, 1.0)
+    })
+}
+
+/// A tiny hash for scattering things (0..1).
+fn hash(k: u32) -> f32 {
+    let mut x = k.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B;
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x2C1B_3C6D);
+    x ^= x >> 12;
+    (x & 0xFF_FFFF) as f32 / 16_777_216.0
 }
 
 struct Scene {
     r: Gpu3D,
+    grass: Entity,
 }
 
 struct Caravan {
@@ -110,127 +321,506 @@ struct Caravan {
     interpolate: bool,
     follow: bool,
     lantern_hidden: bool,
+    grass: bool,
+    bloom: bool,
+    fog: bool,
+    /// Automatic resolution (holds 60 fps), or an index into RESOLUTIONS.
+    auto: DynamicScale,
+    resolution: Option<usize>,
+    /// No keys: switched off by the benchmark to measure them.
+    shadows: bool,
+    field: bool,
+    /// The free camera, while it's on (instead of the orbit).
+    fly: Option<FlyCam>,
 }
 
 impl Caravan {
     fn new() -> Self {
         let mut sim = Sim::new();
+        sim.add_animation();
         sim.add_fixed((drive, roll, spin, swing));
+        sim.add_update((pace, flicker, footstep_dust));
         Self {
             scene: None,
             error: None,
             sim,
-            orbit: Orbit { distance: 11.0, yaw: 0.5, pitch: -0.45, ..Orbit::default() },
+            orbit: Orbit { distance: 12.0, yaw: 0.5, pitch: -0.42, ..Orbit::default() },
             drag: None,
             rate: 0,
             scale: 2,
             interpolate: true,
             follow: false,
             lantern_hidden: false,
+            grass: true,
+            bloom: true,
+            fog: true,
+            auto: DynamicScale::new(60.0),
+            resolution: None,
+            shadows: true,
+            field: true,
+            fly: None,
         }
     }
 
-    /// Meshes onto the GPU, then the world's entities.
+    /// Meshes, art and particle systems onto the GPU, then the world's entities.
     fn build(&mut self, mut r: Gpu3D) -> Result<Scene, String> {
         let grain = r.add_glyph_set_weighted(" .:-=+*#%@", 1.4)?;
-        let soil = r.add_glyph_set_weighted(" .,'`:;", 1.0)?;
+        // Soil from bare to full: dots and specks, then clods and stones.
+        let soil = r.add_glyph_set_weighted(" .,'`:;-~=+*o%#", 1.2)?;
+        // Packed dirt: rows of dashes and ruts along the road.
+        let dirt = r.add_glyph_set_weighted(" .,-~=:+*#", 1.2)?;
+        let soil_tex = r.add_texture(&soil_texture());
+        let road_tex = r.add_texture(&road_texture());
+        let road = r.upload(&road_ring(ROAD - 0.55, ROAD + 0.55, 160));
         let leaves = r.add_glyph_set_weighted(" .:*&%@", 1.3)?;
+        let stones = r.add_glyph_set_weighted(" .,:;-=+*%#&$@WMQB8", 1.5)?;
+        let letters = r.add_glyph_set_weighted(" .:-=+*xzcvunroaesdbpq08&$#@", 1.4)?;
+        let blade_set = r.add_glyph_set_ordered("\\|/(|)`!'", 0.4)?;
+        let flame_set = r.add_glyph_set_ordered("*'.^,", 1.2)?;
+        let cooling = r.add_glyph_set_ordered("*+.", 1.0)?;
+        let puffs = r.add_glyph_set_ordered("o:.", 1.0)?;
         let cube = r.upload(&Mesh::cube(1.0));
-        let disc = r.upload(&Mesh::cylinder(1.0, 1.0, 48));
-        let rod = r.upload(&Mesh::cylinder(1.0, 1.0, 12));
+        let disc = r.upload(&Mesh::cylinder(1.0, 1.0, 40));
+        let rod = r.upload(&Mesh::cylinder(1.0, 1.0, 10));
         let ball = r.upload(&Mesh::sphere(1.0, 16, 10));
+        let v = Vec2::new;
+        let tower = r.upload(&Mesh::lathe(&[v(0.0, 0.0), v(0.8, 0.0), v(0.74, 1.2), v(0.58, 3.0), v(0.0, 3.0)], 24));
+        let dome = r.upload(&Mesh::lathe(&[v(0.68, 0.0), v(0.66, 0.2), v(0.5, 0.45), v(0.25, 0.62), v(0.0, 0.68)], 24));
+        let pine = r.upload(&Mesh::lathe(
+            &[v(0.0, 0.0), v(1.0, 0.0), v(0.45, 0.55), v(0.75, 0.55), v(0.3, 1.0), v(0.5, 1.0), v(0.0, 1.6)],
+            14,
+        ));
+        let font = aengine::font::FontSpec::default_px(32.0).load().map_err(|e| e.to_string())?;
+        let fur = Rgba::new(205, 215, 240, 255);
+        let cat_frames: Vec<Grid> = CAT.iter().map(|rows| art(rows, fur, ('o', rgb(120, 255, 140)))).collect();
+        let cat = Arc::new(r.upload_ascii_weighted(&cat_frames, &font, 1.5));
+        let mut walker_model = Humanoid::default().build();
+        let walk = 1;
+        walker_model.mark_footsteps(walk);
+        let stride = walker_model.stride(walk);
+        let walker_model = Arc::new(walker_model);
+        let walker_gpu = r.upload_model(&walker_model);
+
+        // The grass: a field of blades over the land, leaving the road,
+        // the windmill's foot and the campfire's clearing bare.
+        let mut blades = Vec::with_capacity(BLADES);
+        let mut k = 0u32;
+        while blades.len() < BLADES {
+            k += 1;
+            let (a, d) = (hash(k * 3) * TAU, LAND * hash(k * 3 + 1).sqrt());
+            let p = Vec3::new(d * a.cos(), 0.0, d * a.sin());
+            if (d - ROAD).abs() < 0.6 || d < 1.1 || p.distance(CAMP) < 1.3 {
+                continue;
+            }
+            let shade = 0.55 + 0.7 * hash(k * 3 + 2);
+            let dry = (hash(k * 7) - 0.8).max(0.0) * 1.5;
+            blades.push(GlyphSprite {
+                phase: hash(k * 5),
+                glyph: (hash(k * 11) * 3.0) as u32,
+                ..GlyphSprite::new(
+                    p,
+                    0.16 + 0.18 * hash(k * 13),
+                    (Vec3::new(0.14, 0.4, 0.13) * shade + Vec3::new(0.25, 0.12, 0.0) * dry).min(Vec3::ONE),
+                )
+            });
+        }
+        let field = Arc::new(r.upload_sprite_field(&blades, 3.0));
 
         let w = &mut self.sim.world;
         let look = |set: GlyphSetId, size: f32, color: Vec3| Material {
             // A night scene is dim: a high gain still picks dense glyphs.
             glyphs: Some(SurfaceGlyphs {
                 gain: 3.5,
-                ..SurfaceGlyphs::new(set, size).jitter(2.0).colors(Vec3::splat(1.5), Vec3::splat(0.3))
+                ..SurfaceGlyphs::new(set, size).jitter(2.0).colors(Vec3::splat(1.5), Vec3::splat(0.4))
             }),
+            specular: 0.0,
             ..Material::color(color)
         };
-        let wood = look(grain, 0.14, Vec3::new(0.55, 0.36, 0.2));
-        let dark_wood = look(grain, 0.12, Vec3::new(0.32, 0.2, 0.12));
-        let stone = look(grain, 0.3, Vec3::new(0.5, 0.5, 0.55));
-        let cloth = look(grain, 0.2, Vec3::new(0.85, 0.82, 0.7));
+        let wood = look(grain, 0.035, Vec3::new(0.55, 0.36, 0.2));
+        let dark_wood = look(grain, 0.03, Vec3::new(0.32, 0.2, 0.12));
+        // Near the fire: a lower gain keeps the lit side from filling with `@`.
+        let plaster = Material {
+            glyphs: Some(SurfaceGlyphs {
+                gain: 1.6,
+                ..SurfaceGlyphs::new(stones, 0.045).jitter(2.0).colors(Vec3::splat(1.4), Vec3::splat(0.4))
+            }),
+            ..look(stones, 0.045, Vec3::new(0.5, 0.48, 0.46))
+        };
+        let thatch = look(grain, 0.035, Vec3::new(0.5, 0.4, 0.22));
+        // Pale cloth catches the light: a lower gain keeps it from filling with `@`.
+        let cloth = Material {
+            glyphs: look(grain, 0.04, Vec3::ONE).glyphs.map(|g| SurfaceGlyphs { gain: 1.8, ..g }),
+            ..look(grain, 0.04, Vec3::new(0.85, 0.82, 0.7))
+        };
+        let rock = look(stones, 0.025, Vec3::new(0.3, 0.3, 0.33));
+        // The cart's load: canvas sacks, fine weave.
+        let canvas = look(grain, 0.025, Vec3::new(0.42, 0.36, 0.26));
         let iron = Material { specular: 0.6, shininess: 24.0, ..Material::color(Vec3::new(0.25, 0.25, 0.28)) };
-        let mesh = |m: MeshId, mat: Material| MeshDraw::new(m, mat);
+        // Glyphs follow curved meshes along their surface (rows wrap round
+        // a dome or trunk in one direction); boxes keep the box layout,
+        // upright on each face.
+        let mesh = |m: MeshId, mat: Material| {
+            let mapping = if m == cube { GlyphMapping::Box } else { GlyphMapping::Surface };
+            MeshDraw::new(m, Material { glyphs: mat.glyphs.map(|g| g.mapping(mapping)), ..mat })
+        };
         let scaled = |x: f32, y: f32, z: f32, s: Vec3| Transform::from_xyz(x, y, z).with_scale(s);
 
-        // The ground, the moon, trees round the edge (one instanced draw).
+        // The land, the moon, the grass and the fireflies over it.
         w.spawn((
-            scaled(0.0, -0.05, 0.0, Vec3::new(14.0, 0.1, 14.0)),
-            mesh(disc, Material { specular: 0.0, ..look(soil, 0.3, Vec3::new(0.2, 0.28, 0.14)) }),
+            scaled(0.0, -0.05, 0.0, Vec3::new(LAND + 0.5, 0.1, LAND + 0.5)),
+            // Flat: the box layout lays glyphs evenly over the top. The
+            // texture varies the soil cell by cell (dry, damp, moss, pebbles):
+            // color and, through brightness, which glyph.
+            MeshDraw::new(
+                disc,
+                Material {
+                    field_lit: true,
+                    texture: Some(soil_tex),
+                    uv_scale: Vec2::splat(LAND / 2.0),
+                    glyphs: look(soil, 0.055, Vec3::ONE).glyphs.map(|g| SurfaceGlyphs {
+                        gain: 3.0,
+                        jitter: 3.5,
+                        paper: Vec3::splat(0.5),
+                        ..g
+                    }),
+                    ..look(soil, 0.055, Vec3::ONE)
+                },
+            ),
+        ));
+        // The road: a ring of packed dirt just above the ground, its glyph
+        // rows running along it (surface layout), two darker wheel ruts.
+        w.spawn((
+            Transform::from_xyz(0.0, 0.01, 0.0),
+            MeshDraw::new(
+                road,
+                Material {
+                    field_lit: true,
+                    texture: Some(road_tex),
+                    uv_scale: Vec2::new(12.0, 1.0),
+                    glyphs: look(dirt, 0.045, Vec3::ONE).glyphs.map(|g| SurfaceGlyphs {
+                        gain: 3.0,
+                        jitter: 4.5,
+                        paper: Vec3::splat(0.5),
+                        mapping: GlyphMapping::Surface,
+                        ..g
+                    }),
+                    ..look(dirt, 0.045, Vec3::ONE)
+                },
+            ),
         ));
         w.spawn((
             Transform::default(),
             LightSource(Light::Directional {
                 dir: Vec3::new(0.4, -0.7, 0.55).normalize(),
-                color: Vec3::new(0.55, 0.62, 0.85),
+                color: Vec3::new(0.5, 0.58, 0.82),
             }),
         ));
-        let crown = look(leaves, 0.25, Vec3::new(0.12, 0.3, 0.12));
-        for k in 0..18 {
-            let a = k as f32 / 18.0 * TAU + 0.2 * (k as f32 * 2.3).sin();
-            let d = 9.0 + 2.5 * (k as f32 * 1.7).sin().abs();
-            let tree = w.spawn(Transform::from_xyz(d * a.cos(), 0.0, d * a.sin())).id();
-            w.spawn((scaled(0.0, 0.6, 0.0, Vec3::new(0.15, 1.2, 0.15)), mesh(rod, dark_wood), ChildOf(tree)));
-            w.spawn((scaled(0.0, 1.7, 0.0, Vec3::splat(0.9)), mesh(ball, crown), ChildOf(tree)));
+        let grass_style = SpriteStyle { lod: Some(SpriteLod::default()), ..SpriteStyle::grass(blade_set, 3) };
+        let grass = w.spawn(SpriteFieldDraw { field, style: grass_style }).id();
+        w.spawn((
+            Transform::from_xyz(0.0, 0.9, 0.0),
+            ParticleSource::add(
+                &mut r,
+                ParticleEmitter { count: 160, ..ParticleEmitter::fireflies(Vec3::ZERO, Vec3::new(10.0, 0.7, 10.0)) },
+                SpriteStyle::glow(cooling),
+            ),
+        ));
+
+        // Trees round the edge: round ones and pines (each kind one
+        // instanced draw per part), and stones in the grass.
+        let crown = look(leaves, 0.06, Vec3::new(0.12, 0.3, 0.12));
+        let needles = look(leaves, 0.05, Vec3::new(0.08, 0.24, 0.12));
+        for k in 0..26u32 {
+            let a = k as f32 / 26.0 * TAU + 0.15 * (k as f32 * 2.3).sin();
+            let d = 9.5 + 3.0 * hash(k * 17);
+            let size = 0.8 + 0.5 * hash(k * 19);
+            let at = Transform::from_xyz(d * a.cos(), 0.0, d * a.sin())
+                .with_scale(Vec3::splat(size))
+                .with_rotation(Quat::from_rotation_y(a * 3.0));
+            let tree = w.spawn(at).id();
+            w.spawn((scaled(0.0, 0.7, 0.0, Vec3::new(0.14, 1.4, 0.14)), mesh(rod, dark_wood), ChildOf(tree)));
+            if k % 3 == 0 {
+                w.spawn((scaled(0.0, 0.5, 0.0, Vec3::new(1.0, 2.2, 1.0)), mesh(pine, needles), ChildOf(tree)));
+            } else {
+                for (x, y, z, s) in
+                    [(0.0, 1.8, 0.0, 0.85), (0.45, 1.5, 0.2, 0.55), (-0.35, 1.45, -0.3, 0.6), (0.05, 2.35, 0.1, 0.5)]
+                {
+                    w.spawn((scaled(x, y, z, Vec3::splat(s)), mesh(ball, crown), ChildOf(tree)));
+                }
+            }
+        }
+        for k in 0..40u32 {
+            let (a, d) = (hash(k * 23) * TAU, 1.5 + 11.0 * hash(k * 29));
+            let s = 0.1 + 0.2 * hash(k * 31);
+            w.spawn((
+                // Half sunk in the ground.
+                Transform::from_xyz(d * a.cos(), s * 0.15, d * a.sin())
+                    .with_rotation(Quat::from_euler(EulerRot::YXZ, a * 5.0, 0.3, 0.2))
+                    .with_scale(Vec3::new(s * 1.4, s, s * 1.1)),
+                mesh(cube, rock),
+            ));
         }
 
-        // The windmill: tower, cap, and a hub whose four arms carry the sails.
+        // The windmill: a tapered tower with a door and a lit window, a
+        // domed cap, and a hub whose four arms carry spars, crossbars and
+        // sails.
         let mill = w.spawn(Transform::default()).id();
-        w.spawn((scaled(0.0, 1.5, 0.0, Vec3::new(0.9, 3.0, 0.9)), mesh(disc, stone), ChildOf(mill)));
-        w.spawn((scaled(0.0, 3.2, 0.1, Vec3::new(1.1, 0.5, 1.3)), mesh(cube, dark_wood), ChildOf(mill)));
+        w.spawn((Transform::default(), mesh(tower, plaster), ChildOf(mill)));
+        w.spawn((scaled(0.0, 0.45, 0.76, Vec3::new(0.45, 0.9, 0.1)), mesh(cube, dark_wood), ChildOf(mill)));
+        w.spawn((
+            scaled(0.0, 2.0, 0.64, Vec3::new(0.22, 0.3, 0.06)),
+            mesh(cube, Material { emissive: Vec3::new(0.9, 0.55, 0.2), ..Material::color(Vec3::new(0.6, 0.4, 0.2)) }),
+            ChildOf(mill),
+        ));
+        w.spawn((Transform::from_xyz(0.0, 2.95, 0.0), mesh(dome, thatch), ChildOf(mill)));
         let hub = w
-            .spawn((Transform::from_xyz(0.0, 3.2, 0.8), Spin { axis: Vec3::Z, rate: 0.9 }, Moving, ChildOf(mill)))
+            .spawn((Transform::from_xyz(0.0, 3.1, 0.75), Spin { axis: Vec3::Z, rate: 0.9 }, Moving, ChildOf(mill)))
             .id();
         w.spawn((
-            Transform::from_rotation(Quat::from_rotation_x(FRAC_PI_2)).with_scale(Vec3::new(0.12, 0.2, 0.12)),
+            Transform::from_rotation(Quat::from_rotation_x(FRAC_PI_2)).with_scale(Vec3::new(0.12, 0.25, 0.12)),
             mesh(rod, iron),
             ChildOf(hub),
         ));
         for k in 0..4 {
             let arm =
                 w.spawn((Transform::from_rotation(Quat::from_rotation_z(k as f32 * FRAC_PI_2)), ChildOf(hub))).id();
-            w.spawn((scaled(0.0, 1.1, 0.0, Vec3::new(0.06, 2.2, 0.06)), mesh(cube, wood), ChildOf(arm)));
-            w.spawn((scaled(0.22, 1.35, 0.02, Vec3::new(0.38, 1.6, 0.02)), mesh(cube, cloth), ChildOf(arm)));
-        }
-
-        // The cart: a body, four axles turning their spoked wheels, a post
-        // with a hook, the lantern swinging from it, and the lantern's light.
-        let cart = w.spawn((Transform::from_xyz(ROAD, 0.0, 0.0), Cart { angle: 0.0, speed: 1.4 }, Moving)).id();
-        w.spawn((scaled(0.0, 0.55, 0.0, Vec3::new(0.8, 0.3, 1.3)), mesh(cube, wood), ChildOf(cart)));
-        w.spawn((scaled(0.38, 0.85, 0.0, Vec3::new(0.05, 0.3, 1.3)), mesh(cube, dark_wood), ChildOf(cart)));
-        w.spawn((scaled(-0.38, 0.85, 0.0, Vec3::new(0.05, 0.3, 1.3)), mesh(cube, dark_wood), ChildOf(cart)));
-        let radius = 0.32;
-        for (x, z) in [(0.48, 0.42), (-0.48, 0.42), (0.48, -0.42), (-0.48, -0.42)] {
-            let axle = w.spawn((Transform::from_xyz(x, radius, z), Wheel { radius }, Moving, ChildOf(cart))).id();
-            // Cylinders stand along Y: lie the wheel along the axle (X).
-            let rim =
-                Transform::from_rotation(Quat::from_rotation_z(FRAC_PI_2)).with_scale(Vec3::new(radius, 0.06, radius));
-            w.spawn((rim, mesh(disc, dark_wood), ChildOf(axle)));
-            for s in [Vec3::new(0.08, radius * 2.1, 0.06), Vec3::new(0.08, 0.06, radius * 2.1)] {
-                w.spawn((Transform::from_scale(s), mesh(cube, wood), ChildOf(axle)));
+            w.spawn((scaled(0.0, 1.2, 0.0, Vec3::new(0.07, 2.4, 0.07)), mesh(cube, wood), ChildOf(arm)));
+            w.spawn((scaled(0.26, 1.45, 0.03, Vec3::new(0.4, 1.7, 0.02)), mesh(cube, cloth), ChildOf(arm)));
+            for b in 0..5 {
+                let y = 0.65 + b as f32 * 0.4;
+                w.spawn((scaled(0.24, y, 0.05, Vec3::new(0.5, 0.03, 0.03)), mesh(cube, dark_wood), ChildOf(arm)));
             }
         }
-        w.spawn((scaled(0.0, 1.2, 0.55, Vec3::new(0.04, 1.1, 0.04)), mesh(rod, dark_wood), ChildOf(cart)));
-        w.spawn((scaled(0.0, 1.72, 0.4, Vec3::new(0.04, 0.04, 0.34)), mesh(cube, dark_wood), ChildOf(cart)));
-        let hook = w
-            .spawn((Transform::from_xyz(0.0, 1.72, 0.25), Swing { amplitude: 0.5, rate: 3.1 }, Moving, ChildOf(cart)))
-            .id();
-        w.spawn((scaled(0.0, -0.12, 0.0, Vec3::new(0.01, 0.24, 0.01)), mesh(rod, iron), ChildOf(hook)));
-        let glow = Material { emissive: Vec3::new(1.6, 0.9, 0.35), ..Material::color(Vec3::new(1.0, 0.8, 0.4)) };
+
+        // The campfire: logs, a ring of stones, flames, embers and a
+        // flickering light, and a cat beside it turning to the camera.
+        let camp = w.spawn(Transform::from_translation(CAMP)).id();
+        for a in [0.4, 2.0] {
+            w.spawn((
+                Transform::from_xyz(0.0, 0.07, 0.0)
+                    .with_rotation(Quat::from_rotation_y(a) * Quat::from_rotation_z(FRAC_PI_2))
+                    .with_scale(Vec3::new(0.07, 0.6, 0.07)),
+                mesh(rod, dark_wood),
+                ChildOf(camp),
+            ));
+        }
+        for k in 0..9 {
+            let a = k as f32 / 9.0 * TAU;
+            w.spawn((
+                Transform::from_xyz(0.45 * a.cos(), 0.06, 0.45 * a.sin())
+                    .with_rotation(Quat::from_rotation_y(a * 1.7))
+                    .with_scale(Vec3::new(0.2, 0.14, 0.16)),
+                mesh(cube, rock),
+                ChildOf(camp),
+            ));
+        }
         w.spawn((
-            scaled(0.0, -0.3, 0.0, Vec3::splat(0.09)),
-            mesh(ball, glow),
-            LightSource(Light::Point { pos: Vec3::ZERO, color: Vec3::new(2.2, 1.2, 0.45), range: 6.0 }),
-            Lantern,
+            Transform::from_xyz(0.0, 0.05, 0.0),
+            ParticleSource::add(&mut r, ParticleEmitter::flame(Vec3::ZERO), SpriteStyle::glow(flame_set)),
+            ChildOf(camp),
+        ));
+        let embers = ParticleEmitter { count: 200, ..ParticleEmitter::embers(Vec3::ZERO) };
+        w.spawn((
+            Transform::from_xyz(0.0, 0.3, 0.0),
+            ParticleSource::add(&mut r, embers, SpriteStyle::glow(cooling)),
+            ChildOf(camp),
+        ));
+        let fire_light = Vec3::new(2.4, 1.1, 0.4);
+        w.spawn((
+            Transform::from_xyz(0.0, 0.5, 0.0),
+            LightSource(Light::Point { pos: Vec3::ZERO, color: fire_light, range: 7.0 }),
+            Flicker { color: fire_light, phase: 0.0 },
+            ChildOf(camp),
+        ));
+        w.spawn((
+            Transform::from_xyz(0.85, 0.0, 0.55),
+            AsciiSpriteDraw::new(cat, 0.5).animated(3.0, &CAT_SEQ).material(Material {
+                specular: 0.0,
+                emissive: Vec3::splat(0.25),
+                ..Material::default()
+            }),
+            ChildOf(camp),
+        ));
+
+        // The cart: a body with side boards and a load, shafts reaching
+        // forward to the walker, four axles turning spoked wheels (each
+        // pushing the grass aside), a post and arm with a hook, and the
+        // lantern swinging from it with its flame and light.
+        let cart = w
+            .spawn((
+                Transform::from_xyz(ROAD, 0.0, 0.0).with_scale(Vec3::splat(CART_SCALE)),
+                Cart { angle: 0.0, speed: 1.3 },
+                Moving,
+            ))
+            .id();
+        w.spawn((scaled(0.0, 0.5, 0.0, Vec3::new(0.8, 0.12, 1.3)), mesh(cube, wood), ChildOf(cart)));
+        for x in [0.38, -0.38] {
+            w.spawn((scaled(x, 0.68, 0.0, Vec3::new(0.05, 0.26, 1.3)), mesh(cube, dark_wood), ChildOf(cart)));
+        }
+        w.spawn((scaled(0.0, 0.68, 0.64, Vec3::new(0.8, 0.26, 0.05)), mesh(cube, dark_wood), ChildOf(cart)));
+        for (k, (x, z)) in [(0.12, 0.25), (-0.15, 0.3), (0.0, -0.2), (0.15, -0.35)].into_iter().enumerate() {
+            let s = 0.22 + 0.06 * hash(k as u32 * 37);
+            w.spawn((
+                Transform::from_xyz(x, 0.56 + s * 0.5, z)
+                    .with_rotation(Quat::from_rotation_y(k as f32))
+                    .with_scale(Vec3::new(s, s, s * 1.2)),
+                mesh(cube, canvas),
+                ChildOf(cart),
+            ));
+        }
+        for x in [0.3, -0.3] {
+            w.spawn((
+                Transform::from_xyz(x, 0.45, -1.05)
+                    .with_rotation(Quat::from_rotation_x(FRAC_PI_2 - 0.12))
+                    .with_scale(Vec3::new(0.03, 0.9, 0.03)),
+                mesh(rod, dark_wood),
+                ChildOf(cart),
+            ));
+        }
+        for (x, z) in [(0.48, 0.42), (-0.48, 0.42), (0.48, -0.42), (-0.48, -0.42)] {
+            let axle = w
+                .spawn((
+                    Transform::from_xyz(x, WHEEL, z),
+                    Wheel { radius: WHEEL * CART_SCALE },
+                    FieldPusher(FieldPush::radial(Vec2::ZERO, 0.3, 4.0).on(FieldLayers::GRASS)),
+                    Moving,
+                    ChildOf(cart),
+                ))
+                .id();
+            // Cylinders stand along Y: lie the rim along the axle (X).
+            let rim =
+                Transform::from_rotation(Quat::from_rotation_z(FRAC_PI_2)).with_scale(Vec3::new(WHEEL, 0.05, WHEEL));
+            w.spawn((rim, mesh(disc, dark_wood), ChildOf(axle)));
+            for k in 0..3 {
+                let spoke = Transform::from_rotation(Quat::from_rotation_x(k as f32 * PI / 3.0)).with_scale(Vec3::new(
+                    0.07,
+                    WHEEL * 2.05,
+                    0.04,
+                ));
+                w.spawn((spoke, mesh(cube, wood), ChildOf(axle)));
+            }
+            w.spawn((
+                Transform::from_rotation(Quat::from_rotation_z(FRAC_PI_2)).with_scale(Vec3::new(0.05, 0.08, 0.05)),
+                mesh(rod, iron),
+                ChildOf(axle),
+            ));
+        }
+        w.spawn((scaled(0.0, 1.15, 0.55, Vec3::new(0.035, 1.0, 0.035)), mesh(rod, dark_wood), ChildOf(cart)));
+        w.spawn((scaled(0.0, 1.62, 0.4, Vec3::new(0.035, 0.035, 0.34)), mesh(cube, dark_wood), ChildOf(cart)));
+        let hook = w
+            .spawn((
+                Transform::from_xyz(0.0, 1.62, 0.25),
+                Swing { amplitude: 0.45, rate: 3.1 },
+                Moving,
+                Lantern,
+                ChildOf(cart),
+            ))
+            .id();
+        w.spawn((scaled(0.0, -0.1, 0.0, Vec3::new(0.008, 0.2, 0.008)), mesh(rod, iron), ChildOf(hook)));
+        w.spawn((scaled(0.0, -0.21, 0.0, Vec3::new(0.08, 0.025, 0.08)), mesh(cube, iron), ChildOf(hook)));
+        w.spawn((scaled(0.0, -0.38, 0.0, Vec3::new(0.09, 0.02, 0.09)), mesh(cube, iron), ChildOf(hook)));
+        let glass = Material { emissive: Vec3::new(1.4, 0.8, 0.3), ..Material::color(Vec3::new(1.0, 0.8, 0.4)) };
+        let lamp_light = Vec3::new(1.5, 0.85, 0.35);
+        w.spawn((
+            scaled(0.0, -0.3, 0.0, Vec3::new(0.06, 0.08, 0.06)),
+            mesh(ball, glass),
+            LightSource(Light::Point { pos: Vec3::ZERO, color: lamp_light, range: 5.5 }),
+            Flicker { color: lamp_light, phase: 3.7 },
             ChildOf(hook),
         ));
+        let lamp_flame = ParticleEmitter {
+            count: 50,
+            shape: EmitShape::Disc(0.01),
+            speed: (0.05, 0.15),
+            life: (0.15, 0.3),
+            gravity: Vec3::Y * 0.8,
+            turbulence: 0.6,
+            wind: 0.1,
+            size: (0.05, 0.015),
+            ..ParticleEmitter::flame(Vec3::ZERO)
+        };
+        w.spawn((
+            Transform::from_xyz(0.0, -0.33, 0.0),
+            ParticleSource::add(&mut r, lamp_flame, SpriteStyle::glow(flame_set)),
+            ChildOf(hook),
+        ));
+
+        // The walker between the shafts, facing the way the cart goes (the
+        // figure faces +Z, the cart -Z), walking at its pace in the glyph
+        // look, parting the grass where it treads. The cart's scale is
+        // undone so the figure keeps its own size.
+        let mut player = Player::new();
+        player.play(&walker_model, 0, walk, Play::default());
+        w.spawn((
+            Transform::from_xyz(0.0, -stride.ground / CART_SCALE, -1.75)
+                .with_rotation(Quat::from_rotation_y(PI))
+                .with_scale(Vec3::splat(1.0 / CART_SCALE)),
+            ModelDraw::new(walker_gpu, walker_model.clone()).with_glyphs(SurfaceGlyphs {
+                gain: 2.5,
+                ..SurfaceGlyphs::new(letters, 7.0)
+                    .mapping(GlyphMapping::Screen)
+                    .jitter(1.5)
+                    .colors(Vec3::splat(1.8), Vec3::splat(0.2))
+            }),
+            Animator::new(player),
+            Walker { stride: stride.speed },
+            FieldPusher(FieldPush::radial(Vec2::ZERO, 0.4, 4.0).on(FieldLayers::GRASS)),
+            ChildOf(cart),
+        ));
+
+        // Footstep dust: a pool of one-shot puffs.
+        let pool: Vec<Entity> = (0..8)
+            .map(|_| {
+                let src = ParticleSource::add(&mut r, ParticleEmitter::dust(Vec3::ZERO), SpriteStyle::glow(puffs));
+                w.spawn((Transform::default(), src)).id()
+            })
+            .collect();
+        w.insert_resource(DustPool { puffs: pool, next: 0 });
+
         self.set_interpolation(true);
         self.sim.propagate();
-        Ok(Scene { r })
+        Ok(Scene { r, grass })
+    }
+
+    /// The 3D scene into a layer of `px` pixels covering `view` (also run
+    /// headless by the benchmark in `tests/caravan_bench.rs`).
+    fn render(&mut self, view: Rect, px: (u32, u32)) -> Option<(aengine::gpu3d::Layer, WorldDraws)> {
+        let follow = self.follow.then(|| self.cart_position()).flatten();
+        let sc = self.scene.as_mut()?;
+        let r = &mut sc.r;
+        match &self.fly {
+            Some(fly) => fly.apply(&mut r.camera),
+            None => self.orbit.apply(&mut r.camera),
+        }
+        r.render_scale = match self.resolution {
+            None => self.auto.scale(),
+            Some(i) => RESOLUTIONS[i],
+        };
+        r.fit_pixels(view, px);
+        r.time = self.sim.time().elapsed() as f32;
+        r.ambient = Vec3::new(0.08, 0.09, 0.15);
+        r.winds = vec![Wind { strength: 0.2, ..Wind::default() }];
+        r.bloom = self.bloom.then_some(Bloom { threshold: 0.55, radius: 0.045, strength: 2.0 });
+        r.fog = self.fog.then_some(Fog { color: Vec3::new(0.02, 0.025, 0.06), density: 0.045, start: 8.0 });
+        r.shadow = self.shadows.then(|| Shadow {
+            center: follow.unwrap_or(Vec3::ZERO),
+            radius: 9.0,
+            resolution: 1024,
+            ..Shadow::default()
+        });
+        r.field = self.field.then(|| GroundField {
+            center: Vec2::ZERO,
+            // Over the whole land: all the ground and grass take their
+            // point light from the field (one texel, not a loop over lights).
+            size: 2.0 * LAND + 1.0,
+            resolution: 320,
+            grass: GrassLayer { recovery: 0.2, ..GrassLayer::default() },
+            ..GroundField::default()
+        });
+        r.lights.clear();
+        r.begin(Vec3::new(0.01, 0.012, 0.03));
+        let drawn = draw_world(&mut self.sim.world, r);
+        Some((r.render_layer(), drawn))
     }
 
     fn set_interpolation(&mut self, on: bool) {
@@ -245,16 +835,18 @@ impl Caravan {
         }
     }
 
-    fn set_lantern_hidden(&mut self, hidden: bool) {
-        let w = &mut self.sim.world;
-        let lanterns: Vec<Entity> = w.query_filtered::<Entity, With<Lantern>>().iter(w).collect();
-        for e in lanterns {
-            if hidden {
-                w.entity_mut(e).insert(Hidden);
-            } else {
-                w.entity_mut(e).remove::<Hidden>();
-            }
+    fn set_hidden(&mut self, e: Entity, hidden: bool) {
+        let mut e = self.sim.world.entity_mut(e);
+        if hidden {
+            e.insert(Hidden);
+        } else {
+            e.remove::<Hidden>();
         }
+    }
+
+    fn lantern(&mut self) -> Option<Entity> {
+        let w = &mut self.sim.world;
+        w.query_filtered::<Entity, With<Lantern>>().iter(w).next()
     }
 
     fn cart_position(&mut self) -> Option<Vec3> {
@@ -300,14 +892,54 @@ impl Game for Caravan {
         if ctx.pressed(Key::Char('.')) {
             self.sim.time_mut().step_once();
         }
-        if ctx.pressed(Key::Char('c')) {
+        if ctx.pressed(Key::Char('v')) {
+            self.fly = match self.fly {
+                Some(_) => None,
+                // Start from wherever the view is now.
+                None => self.scene.as_ref().map(|sc| FlyCam::from_camera(&sc.r.camera)),
+            };
+        }
+        if let Some(fly) = &mut self.fly {
+            let axis = |plus: &[Key], minus: &[Key]| {
+                let held = |keys: &[Key]| keys.iter().any(|k| ctx.down(*k));
+                held(plus) as i32 as f32 - held(minus) as i32 as f32
+            };
+            let forward = axis(&[Key::Char('w'), Key::Up], &[Key::Char('s'), Key::Down]);
+            let right = axis(&[Key::Char('d'), Key::Right], &[Key::Char('a'), Key::Left]);
+            let up = axis(&[Key::Char('e')], &[Key::Char('z')]);
+            // Real time: flies while the world is paused.
+            fly.update(forward, right, up, ctx.dt());
+        }
+        if self.fly.is_none() && ctx.pressed(Key::Char('c')) {
             self.follow = !self.follow;
-            self.orbit.distance = if self.follow { 5.0 } else { 11.0 };
+            self.orbit.distance = if self.follow { 6.0 } else { 12.0 };
         }
         if ctx.pressed(Key::Char('h')) {
             self.lantern_hidden = !self.lantern_hidden;
-            self.set_lantern_hidden(self.lantern_hidden);
+            if let Some(e) = self.lantern() {
+                self.set_hidden(e, self.lantern_hidden);
+            }
         }
+        if ctx.pressed(Key::Char('g')) {
+            self.grass = !self.grass;
+            if let Some(e) = self.scene.as_ref().map(|s| s.grass) {
+                self.set_hidden(e, !self.grass);
+            }
+        }
+        if ctx.pressed(Key::Char('b')) {
+            self.bloom = !self.bloom;
+        }
+        if ctx.pressed(Key::Char('o')) {
+            self.fog = !self.fog;
+        }
+        if ctx.pressed(Key::Char('r')) {
+            self.resolution = match self.resolution {
+                None => Some(0),
+                Some(i) if i + 1 < RESOLUTIONS.len() => Some(i + 1),
+                Some(_) => None,
+            };
+        }
+        self.auto.update(ctx.dt());
         for e in ctx.events() {
             let Event::Mouse(m) = e else { continue };
             match m.kind {
@@ -315,13 +947,22 @@ impl Game for Caravan {
                 MouseKind::Drag(MouseButton::Left) => {
                     if let Some(last) = self.drag {
                         let d = m.pos - last;
-                        self.orbit.rotate(d.x as f32 * 0.03, -d.y as f32 * 0.05);
+                        match &mut self.fly {
+                            Some(fly) => fly.rotate(d.x as f32 * 0.02, -d.y as f32 * 0.035),
+                            None => self.orbit.rotate(d.x as f32 * 0.03, -d.y as f32 * 0.05),
+                        }
                     }
                     self.drag = Some(m.pos);
                 }
                 MouseKind::Up(_) => self.drag = None,
-                MouseKind::ScrollUp => self.orbit.zoom_by(1.12),
-                MouseKind::ScrollDown => self.orbit.zoom_by(1.0 / 1.12),
+                MouseKind::ScrollUp => match &mut self.fly {
+                    Some(fly) => fly.speed_by(1.25),
+                    None => self.orbit.zoom_by(1.12),
+                },
+                MouseKind::ScrollDown => match &mut self.fly {
+                    Some(fly) => fly.speed_by(0.8),
+                    None => self.orbit.zoom_by(1.0 / 1.12),
+                },
                 _ => {}
             }
         }
@@ -332,7 +973,7 @@ impl Game for Caravan {
         }
         // The camera follows what's drawn (interpolated), so it's as smooth.
         self.orbit.target = match self.follow.then(|| self.cart_position()).flatten() {
-            Some(p) => p + Vec3::Y * 0.8,
+            Some(p) => p + Vec3::Y * 1.0,
             None => Vec3::Y * 1.0,
         };
     }
@@ -344,41 +985,58 @@ impl Game for Caravan {
             return;
         }
         let Some(px) = ctx.layer_px() else { return };
-        let Some(sc) = self.scene.as_mut() else { return };
-        let r = &mut sc.r;
-        self.orbit.apply(&mut r.camera);
-        r.fit_pixels(s.rect(), px);
-        r.time = self.sim.time().elapsed() as f32;
-        r.ambient = Vec3::new(0.1, 0.11, 0.17);
-        r.shadow = Some(Shadow { center: Vec3::ZERO, radius: 9.0, resolution: 1024, ..Shadow::default() });
-        r.lights.clear();
-        r.begin(Vec3::new(0.01, 0.012, 0.03));
-        let drawn = draw_world(&mut self.sim.world, r);
-        ctx.set_backdrop(Some(r.render_layer()));
+        let Some((layer, drawn)) = self.render(s.rect(), px) else { return };
+        ctx.set_backdrop(Some(layer));
 
+        // Two lines: what's happening, then the keys with their settings.
         let time = self.sim.time();
-        let on = |b: bool| if b { "on" } else { "off" };
-        let hud = format!(
-            " caravan · [#fff]{}[/] fps · {} entities, {} meshes, {} lights · fixed step [#8cf]{} Hz[/] ([#fff]f[/]) · \
-             interpolation [#8cf]{}[/] ([#fff]i[/]) · time [#8cf]×{}[/] ([#fff][ ][/]) · {} ([#fff]space[/], [#fff].[/] step) · \
-             [#fff]c[/] follow [#8cf]{}[/] · [#fff]h[/] lantern · [#fff]q[/] quit ",
+        let on = |b: bool| if b { "[#8cf]on[/]" } else { "[#678]off[/]" };
+        let resolution = match self.resolution {
+            None => format!("auto {}%", (self.auto.scale() * 100.0).round()),
+            Some(i) => format!("{}%", RESOLUTIONS[i] * 100.0),
+        };
+        let clock = if time.paused {
+            format!("[#f84]paused[/] at step {}", time.ticks())
+        } else {
+            format!("step {}", time.ticks())
+        };
+        let status = format!(
+            " caravan · [#fff]{}[/] fps at [#8cf]{resolution}[/] · {} entities: {} meshes, {} models, {} particle systems, \
+             {} lights · {clock} ",
             ctx.fps().round(),
             self.sim.world.entities().len(),
             drawn.meshes,
+            drawn.models,
+            drawn.particles,
             drawn.lights,
+        );
+        let keys = format!(
+            " [#fff]f[/] rate [#8cf]{} Hz[/] · [#fff]i[/] smoothing {} · [#fff][ ][/] time [#8cf]×{}[/] · \
+             [#fff]space[/] pause · [#fff].[/] step · [#fff]c[/] follow {} · [#fff]h[/] lantern {} · [#fff]g[/] grass {} · \
+             [#fff]b[/] bloom {} · [#fff]o[/] fog {} · [#fff]r[/] resolution · [#fff]v[/] free cam · [#fff]q[/] quit ",
             RATES[self.rate],
             on(self.interpolate),
             SCALES[self.scale],
-            if time.paused {
-                format!("[#f84]paused[/], step {}", time.ticks())
-            } else {
-                format!("step {}", time.ticks())
-            },
             on(self.follow),
+            on(!self.lantern_hidden),
+            on(self.grass),
+            on(self.bloom),
+            on(self.fog),
         );
-        let bar = Rect::new(0, 0, s.width(), 1);
+        // In free cam the second line shows its own keys.
+        let keys = match &self.fly {
+            Some(fly) => format!(
+                " [#fc8]free cam[/] · [#fff]W A S D[/] / [#fff]arrows[/] fly · [#fff]E Z[/] up, down · [#fff]drag[/] look · \
+                 [#fff]wheel[/] speed [#8cf]{:.1} m/s[/] · [#fff]v[/] back to orbit · [#fff]space[/] pause · [#fff].[/] step · \
+                 [#fff]g[/] grass · [#fff]h[/] lantern · [#fff]q[/] quit ",
+                fly.speed
+            ),
+            None => keys,
+        };
+        let bar = Rect::new(0, 0, s.width(), 2);
         s.fill(bar, Cell::new(' ', Rgba::WHITE, Rgba::new(0, 0, 0, 160)));
-        s.print_markup(pt(1, 0), &hud, rgb(170, 180, 200), Rgba::TRANSPARENT);
+        s.print_markup(pt(1, 0), &status, rgb(170, 180, 200), Rgba::TRANSPARENT);
+        s.print_markup(pt(1, 1), &keys, rgb(140, 150, 170), Rgba::TRANSPARENT);
     }
 }
 
@@ -386,4 +1044,116 @@ fn main() -> std::io::Result<()> {
     let config =
         Config { title: "a.engine · caravan".into(), cols: 160, rows: 50, fit_window: true, ..Default::default() };
     aengine::run(config, Caravan::new())
+}
+
+/// Where the frame goes: the scene headless at 1080p, the camera circling,
+/// frames pipelined as in the app (the next prepared while the GPU draws),
+/// each part switched off in turn.
+///
+///     cargo test --release --example caravan -- --ignored --nocapture
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use std::time::Instant;
+
+    fn hide_all<C: Component>(c: &mut Caravan) {
+        let w = &mut c.sim.world;
+        let all: Vec<Entity> = w.query_filtered::<Entity, With<C>>().iter(w).collect();
+        for e in all {
+            c.set_hidden(e, true);
+        }
+    }
+
+    fn scene() -> Option<Caravan> {
+        let ctx = match aengine::render::gpu::headless_context() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping caravan benchmark: {e}");
+                return None;
+            }
+        };
+        let mut c = Caravan::new();
+        let r = Gpu3D::with_context(&ctx).unwrap();
+        let scene = c.build(r).unwrap();
+        c.scene = Some(scene);
+        c.resolution = Some(0);
+        Some(c)
+    }
+
+    /// Milliseconds a frame over 120 pipelined frames, and the CPU's part.
+    fn time(c: &mut Caravan) -> (f64, f64) {
+        let frames = 120;
+        let mut start = Instant::now();
+        let mut cpu = 0.0;
+        for f in 0..frames + 10 {
+            if f == 10 {
+                c.scene.as_ref().unwrap().r.wait();
+                start = Instant::now();
+            }
+            let t = Instant::now();
+            c.orbit.yaw += 0.01;
+            c.sim.frame(1.0 / 60.0);
+            c.render(Rect::new(0, 0, 240, 68), (1920, 1080));
+            if f >= 10 {
+                cpu += t.elapsed().as_secs_f64() * 1e3;
+            }
+        }
+        c.scene.as_ref().unwrap().r.wait();
+        (start.elapsed().as_secs_f64() * 1e3 / frames as f64, cpu / frames as f64)
+    }
+
+    #[test]
+    #[ignore]
+    fn where_the_frame_goes() {
+        type Change = fn(&mut Caravan);
+        let variants: [(&str, Change); 12] = [
+            ("everything", |_| {}),
+            ("at 75%", |c| c.resolution = Some(1)),
+            ("no grass", |c| hide_all::<SpriteFieldDraw>(c)),
+            ("no particles", |c| hide_all::<ParticleSource>(c)),
+            ("no walker", |c| hide_all::<ModelDraw>(c)),
+            ("no shadows", |c| c.shadows = false),
+            ("no ground field", |c| c.field = false),
+            ("no bloom", |c| c.bloom = false),
+            ("no fog", |c| c.fog = false),
+            ("no point lights", |c| hide_all::<Flicker>(c)),
+            ("no surface glyphs", |c| {
+                let w = &mut c.sim.world;
+                for mut d in w.query::<&mut MeshDraw>().iter_mut(w) {
+                    d.material.glyphs = None;
+                }
+            }),
+            ("only the ground", |c| {
+                hide_all::<SpriteFieldDraw>(c);
+                hide_all::<ParticleSource>(c);
+                hide_all::<ModelDraw>(c);
+                let w = &mut c.sim.world;
+                // The ground: the one mesh wider than 10 m.
+                let ground = w
+                    .query::<(Entity, &MeshDraw, &Transform)>()
+                    .iter(w)
+                    .find(|(_, _, t)| t.scale.x > 10.0)
+                    .map(|(e, ..)| e);
+                let meshes: Vec<Entity> = w.query_filtered::<Entity, With<MeshDraw>>().iter(w).collect();
+                for e in meshes.into_iter().filter(|e| Some(*e) != ground) {
+                    c.set_hidden(e, true);
+                }
+                c.shadows = false;
+                c.field = false;
+                c.bloom = false;
+                c.fog = false;
+            }),
+        ];
+        let mut base = 0.0;
+        let only = std::env::var("AE_BENCH_ONLY").unwrap_or_default();
+        for (name, change) in variants.into_iter().filter(|(n, _)| n.contains(only.as_str())) {
+            let Some(mut c) = scene() else { return };
+            change(&mut c);
+            let (ms, cpu) = time(&mut c);
+            if base == 0.0 {
+                base = ms;
+            }
+            eprintln!("{name:20} {ms:5.1} ms ({:3.0} fps)  {:+5.1} ms   cpu {cpu:4.1} ms", 1000.0 / ms, ms - base);
+        }
+    }
 }

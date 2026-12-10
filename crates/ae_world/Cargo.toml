@@ -8,7 +8,9 @@ edition.workspace = true
 ae_raster = { path = "../ae_raster" }
 bevy_ecs = { version = "0.20", default-features = false, features = ["std"] }
 ae_gpu3d = { path = "../ae_gpu3d" }
+ae_asset = { path = "../ae_asset" }
 
 [dev-dependencies]
 ae_core = { path = "../ae_core" }
 ae_render = { path = "../ae_render" }
+ae_font = { path = "../ae_font" }

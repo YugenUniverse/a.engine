@@ -18,7 +18,7 @@ pub mod terrain;
 pub mod texture;
 
 pub use ascii::{Background, ColorStyle, Glow, GlyphSet, History, Mode, Stability, Style};
-pub use camera::{Camera3D, Follow, Orbit, Projection, Ray};
+pub use camera::{Camera3D, FlyCam, Follow, Orbit, Projection, Ray};
 pub use glam;
 pub use lighting::{Fog, Shadow, ShadowMap};
 pub use mesh::{Mesh, Vertex};

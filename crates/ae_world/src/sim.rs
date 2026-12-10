@@ -84,6 +84,15 @@ impl Sim {
         self
     }
 
+    /// Play [`crate::render::Animator`]s each frame (the
+    /// [`crate::render::animate`] system) and deliver their clip events as
+    /// [`crate::render::AnimationEvent`] messages.
+    pub fn add_animation(&mut self) -> &mut Self {
+        self.add_message::<crate::render::AnimationEvent>();
+        self.update.add_systems(crate::render::animate);
+        self
+    }
+
     pub fn time(&self) -> &Time {
         self.world.resource::<Time>()
     }

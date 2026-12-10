@@ -1,13 +1,28 @@
-//! Drawing a world with `ae_gpu3d`: entities with a [`MeshDraw`] are
-//! drawn where their [`GlobalTransform`] puts them, entities with a
-//! [`LightSource`] light the scene from there.
+//! Drawing a world with `ae_gpu3d`. Each component below is drawn by
+//! [`draw_world`] where the entity's [`GlobalTransform`] puts it:
+//!
+//! - [`MeshDraw`]: a mesh in a material;
+//! - [`ModelDraw`]: a model (glTF or built), posed by an [`Animator`] if
+//!   it has one, whose clip events arrive as [`AnimationEvent`] messages;
+//! - [`AsciiSpriteDraw`]: ASCII art, turned to the camera or placed;
+//! - [`ParticleSource`]: a GPU particle system emitting from the entity;
+//! - [`SpriteFieldDraw`]: a field of glyph sprites (grass) in world space;
+//! - [`LightSource`]: a light carried by the entity;
+//! - [`FieldPusher`]: pushes the ground field (grass, water) where it goes.
+//!
+//! [`Hidden`] hides an entity and everything under it.
 
-use ae_gpu3d::{Gpu3D, MeshId};
-use ae_raster::glam::Mat4;
-use ae_raster::{Light, Material};
+use std::sync::Arc;
+
+use ae_asset::{FiredEvent, Model, Player};
+use ae_gpu3d::{
+    AsciiSprite, Facing, FieldPush, Gpu3D, GpuModel, MeshId, ParticleEmitter, Particles, SpriteField, SpriteStyle,
+};
+use ae_raster::glam::{Mat4, Vec2, Vec3};
+use ae_raster::{Light, Material, SurfaceGlyphs};
 use bevy_ecs::prelude::*;
 
-use crate::{GlobalTransform, Transform};
+use crate::{GlobalTransform, Time, Transform};
 
 /// A mesh drawn at the entity, in a material.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
@@ -30,6 +45,172 @@ impl MeshDraw {
 #[require(Transform)]
 pub struct LightSource(pub Light);
 
+/// A model drawn at the entity: at rest, or posed by the entity's
+/// [`Animator`]. `glyphs` replaces every material's surface glyphs (the
+/// glyph look on a whole character).
+#[derive(Component, Clone, Debug)]
+#[require(Transform)]
+pub struct ModelDraw {
+    pub gpu: GpuModel,
+    pub model: Arc<Model>,
+    pub glyphs: Option<SurfaceGlyphs>,
+}
+
+impl ModelDraw {
+    pub fn new(gpu: GpuModel, model: Arc<Model>) -> Self {
+        Self { gpu, model, glyphs: None }
+    }
+
+    pub fn with_glyphs(self, glyphs: SurfaceGlyphs) -> Self {
+        Self { glyphs: Some(glyphs), ..self }
+    }
+}
+
+/// Plays the clips of the entity's [`ModelDraw`] (see [`animate`]):
+/// `speed` scales the game time it advances by. With root motion the
+/// entity's `Transform` moves by the clip's steps.
+#[derive(Component, Clone, Debug)]
+pub struct Animator {
+    pub player: Player,
+    pub speed: f32,
+}
+
+impl Animator {
+    pub fn new(player: Player) -> Self {
+        Self { player, speed: 1.0 }
+    }
+}
+
+/// A clip event an [`Animator`] played past (a footstep, a sword's
+/// swing), with where its node was in the world.
+#[derive(Message, Clone, Debug, PartialEq)]
+pub struct AnimationEvent {
+    pub entity: Entity,
+    pub event: FiredEvent,
+    /// The event node's world position (the foot that landed), if it has
+    /// a node.
+    pub at: Option<Vec3>,
+}
+
+/// Advance every [`Animator`] by the frame's game time: poses for
+/// drawing, root motion into the `Transform`, events as
+/// [`AnimationEvent`] messages. `Sim::add_animation` adds it.
+pub fn animate(
+    time: Res<Time>,
+    mut q: Query<(Entity, &ModelDraw, &mut Animator, &mut Transform, &GlobalTransform)>,
+    mut events: MessageWriter<AnimationEvent>,
+) {
+    for (e, draw, mut anim, mut t, global) in &mut q {
+        let dt = time.delta() * anim.speed;
+        let step = anim.player.update(&draw.model, dt);
+        if step.motion != Vec3::ZERO {
+            let by = t.rotation * (t.scale * step.motion);
+            t.translation += by;
+        }
+        if step.events.is_empty() {
+            continue;
+        }
+        let world =
+            step.events.iter().any(|ev| ev.node.is_some()).then(|| anim.player.pose(&draw.model).world(&draw.model));
+        for ev in step.events {
+            let at = ev.node.zip(world.as_ref()).map(|(n, w)| global.transform_point(w[n].w_axis.truncate()));
+            events.write(AnimationEvent { entity: e, event: ev, at });
+        }
+    }
+}
+
+/// ASCII art (from [`Gpu3D::upload_ascii`]) drawn at the entity,
+/// `height` tall: turned to the camera by `facing`, or with `facing`
+/// `None` placed by the entity's own orientation (its -Z faces the
+/// viewer side, +X is the art's right). Frames play at `fps`, in
+/// `sequence` order if given.
+#[derive(Component, Clone, Debug)]
+#[require(Transform)]
+pub struct AsciiSpriteDraw {
+    pub sprite: Arc<AsciiSprite>,
+    pub height: f32,
+    pub facing: Option<Facing>,
+    pub fps: f32,
+    pub sequence: Vec<usize>,
+    pub material: Material,
+}
+
+impl AsciiSpriteDraw {
+    /// Turned upright to the camera, one frame.
+    pub fn new(sprite: Arc<AsciiSprite>, height: f32) -> Self {
+        Self {
+            sprite,
+            height,
+            facing: Some(Facing::Upright),
+            fps: 0.0,
+            sequence: Vec::new(),
+            material: Material::default(),
+        }
+    }
+
+    pub fn animated(self, fps: f32, sequence: &[usize]) -> Self {
+        Self { fps, sequence: sequence.to_vec(), ..self }
+    }
+
+    pub fn placed(self) -> Self {
+        Self { facing: None, ..self }
+    }
+
+    pub fn material(self, material: Material) -> Self {
+        Self { material, ..self }
+    }
+
+    /// The frame shown at `time` seconds.
+    pub fn frame_at(&self, time: f32) -> usize {
+        if self.sequence.is_empty() {
+            return self.sprite.frame_at(time, self.fps);
+        }
+        let k = (time * self.fps).max(0.0) as usize % self.sequence.len();
+        self.sequence[k]
+    }
+}
+
+/// A GPU particle system (from [`Gpu3D::add_particles`]) emitting from
+/// the entity: the emitter's `pos` is an offset and its `dir` a
+/// direction in the entity's frame. [`ParticleSource::burst`] fires
+/// every particle at the next draw.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[require(Transform)]
+pub struct ParticleSource {
+    pub system: Particles,
+    pub emitter: ParticleEmitter,
+    pub style: SpriteStyle,
+    burst: bool,
+}
+
+impl ParticleSource {
+    /// Make the system on the GPU (`emitter.pos` relative to the entity).
+    pub fn add(g: &mut Gpu3D, emitter: ParticleEmitter, style: SpriteStyle) -> Self {
+        Self { system: g.add_particles(&emitter), emitter, style, burst: false }
+    }
+
+    pub fn burst(&mut self) {
+        self.burst = true;
+    }
+}
+
+/// A field of glyph sprites (from [`Gpu3D::upload_sprite_field`]): the
+/// sprites keep their world positions (the entity places nothing; it
+/// can hide them).
+#[derive(Component, Clone, Debug)]
+#[require(Transform)]
+pub struct SpriteFieldDraw {
+    pub field: Arc<SpriteField>,
+    pub style: SpriteStyle,
+}
+
+/// Pushes the ground field (`Gpu3D::field`: grass, water, soft ground)
+/// where the entity is, every frame: the push's `at` is an xz offset in
+/// the entity's frame.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[require(Transform)]
+pub struct FieldPusher(pub FieldPush);
+
 /// Not drawn, nor anything under it (its children, theirs…); its lights
 /// are off.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,14 +220,21 @@ pub struct Hidden;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorldDraws {
     pub meshes: usize,
+    pub models: usize,
+    pub ascii: usize,
+    pub particles: usize,
+    pub fields: usize,
     pub lights: usize,
+    pub pushes: usize,
 }
 
-/// Queue every visible [`MeshDraw`] into `g`, and add every visible
-/// [`LightSource`] to `g.lights` (after what's there: set the scene's
-/// own lights first). Meshes with the same mesh and material go in one
-/// instanced draw. Call between `g.begin` and rendering, after the
-/// world's transforms are propagated (`Sim::frame` does it).
+/// Queue everything visible into `g` (see the [module](self)), and add
+/// every visible [`LightSource`] to `g.lights` (after what's there: set
+/// the scene's own lights first). Meshes with the same mesh and material
+/// go in one instanced draw. Call between `g.begin` and rendering, after
+/// the world's transforms are propagated (`Sim::frame` does it), with
+/// `g.camera` and `g.time` set (sprites turn to the camera, frames and
+/// particles go by the time).
 pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
     let mut visible = Vec::new();
     let mut roots = world.query_filtered::<Entity, (With<Transform>, Without<ChildOf>, Without<Hidden>)>();
@@ -71,6 +259,44 @@ pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
             }
             out.meshes += 1;
         }
+        if let Some(d) = world.get::<ModelDraw>(e) {
+            let restyle = |m: &Material| match d.glyphs {
+                Some(glyphs) => Material { glyphs: Some(glyphs), ..*m },
+                None => *m,
+            };
+            match world.get::<Animator>(e) {
+                Some(a) => {
+                    let pose = a.player.pose(&d.model);
+                    g.draw_model_posed(&d.gpu, &d.model, &pose, global.0, restyle);
+                }
+                None => g.draw_model_with(&d.gpu, global.0, restyle),
+            }
+            out.models += 1;
+        }
+        if let Some(d) = world.get::<AsciiSpriteDraw>(e) {
+            let at = global.translation();
+            let frame = d.frame_at(g.time);
+            let place = match d.facing {
+                Some(facing) => d.sprite.billboard(&g.camera, at, d.height, facing),
+                None => d.sprite.placed(
+                    at,
+                    -global.transform_vector(Vec3::NEG_Z),
+                    global.transform_vector(Vec3::X),
+                    d.height,
+                ),
+            };
+            g.draw_ascii(&d.sprite, frame, place, &d.material);
+            out.ascii += 1;
+        }
+        if let Some(d) = world.get::<SpriteFieldDraw>(e) {
+            g.draw_sprite_field(&d.field, &d.style);
+            out.fields += 1;
+        }
+        if let Some(FieldPusher(push)) = world.get::<FieldPusher>(e) {
+            let at = global.transform_point(Vec3::new(push.at.x, 0.0, push.at.y));
+            g.push_field(FieldPush { at: Vec2::new(at.x, at.z), ..*push });
+            out.pushes += 1;
+        }
         if let Some(LightSource(light)) = world.get::<LightSource>(e) {
             g.lights.push(match *light {
                 Light::Point { pos, color, range } => Light::Point { pos: global.transform_point(pos), color, range },
@@ -80,6 +306,20 @@ pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
             });
             out.lights += 1;
         }
+    }
+    // Particles last: bursts are consumed (a mutable borrow per entity).
+    for &e in &visible {
+        let Some(global) = world.get::<GlobalTransform>(e).copied() else { continue };
+        let Some(mut src) = world.get_mut::<ParticleSource>(e) else { continue };
+        let mut emitter = src.emitter;
+        emitter.pos = global.transform_point(emitter.pos);
+        emitter.dir = global.transform_vector(emitter.dir).normalize_or(emitter.dir);
+        g.set_particles(src.system, &emitter);
+        if std::mem::take(&mut src.burst) {
+            g.burst_particles(src.system);
+        }
+        g.draw_particles(src.system, &src.style);
+        out.particles += 1;
     }
     for (mesh, material, at) in &groups {
         g.draw_instanced(*mesh, at, material);

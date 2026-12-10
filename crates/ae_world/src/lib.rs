@@ -42,7 +42,10 @@ pub mod prelude {
     // `bevy_ecs` crate: in scope through the prelude, games need no
     // dependency of their own.
     pub use crate::bevy_ecs;
-    pub use crate::render::{Hidden, LightSource, MeshDraw, draw_world};
+    pub use crate::render::{
+        AnimationEvent, Animator, AsciiSpriteDraw, FieldPusher, Hidden, LightSource, MeshDraw, ModelDraw,
+        ParticleSource, SpriteFieldDraw, draw_world,
+    };
     pub use crate::{GlobalTransform, Interpolated, Sim, Time, Transform};
     pub use bevy_ecs::prelude::*;
 }
