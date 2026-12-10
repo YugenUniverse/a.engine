@@ -63,6 +63,19 @@ pub const MAX_LIGHTS: usize = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MeshId(u32);
 
+ae_raster::named_id!(MeshId, "mesh");
+
+impl MeshId {
+    /// The registry number (for name tables in saved files).
+    pub fn index(self) -> u32 {
+        self.0
+    }
+
+    pub fn from_index(i: u32) -> Self {
+        Self(i)
+    }
+}
+
 /// Counts of what's on the GPU (see [`Gpu3D::resources`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Resources {

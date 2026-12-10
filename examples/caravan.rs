@@ -18,7 +18,9 @@
 //! down, drag to look, wheel sets the speed; works while paused) · f: fixed rate (60 / 20 / 5 Hz) ·
 //! i: interpolation (smoothing between steps) · [ ]: time scale · space: pause · .: one step while
 //! paused · c: follow the cart · h: hide the lantern · g: grass · b: bloom
-//! · o: fog · r: resolution (auto holds 60 fps / 100 / 75 / 50%) · q: quit.
+//! · o: fog · r: resolution (auto holds 60 fps / 100 / 75 / 50%) · p: save the scene as RON
+//! (target/caravan.scene.ron) · l: reload it and the waymarker prefab after editing them · q: quit. The waymarkers come from
+//! assets/prefabs/waymarker.ron, a hand-written prefab.
 //!
 //! Needs the GPU window; in a terminal it says so and quits.
 
@@ -41,7 +43,10 @@ use aengine::world::prelude::{
     Interpolated, LightSource, MeshDraw, MessageReader, ModelDraw, ParticleSource, Query, Res, ResMut, Resource, Sim,
     SpriteFieldDraw, Time, Transform, With, bevy_ecs, draw_world,
 };
+use aengine::world::prelude::{Children, Without, World};
 use aengine::world::render::WorldDraws;
+use aengine::world::serde::{Deserialize, Serialize};
+use aengine::world::{Prefab, SceneRegistry};
 
 const ROAD: f32 = 5.0;
 /// The ground's radius; grass grows up to it.
@@ -75,15 +80,18 @@ struct Wheel {
     radius: f32,
 }
 
-/// Turns steadily around a local axis.
-#[derive(Component)]
+/// Turns steadily around a local axis (saved in scenes: the sails).
+#[derive(Component, Clone, Serialize, Deserialize)]
+#[serde(crate = "aengine::world::serde")]
 struct Spin {
     axis: Vec3,
     rate: f32,
 }
 
-/// Swings like a pendulum around local X.
-#[derive(Component)]
+/// Swings like a pendulum around local X. Saved in scenes (the
+/// waymarker prefab uses it).
+#[derive(Component, Clone, Serialize, Deserialize)]
+#[serde(crate = "aengine::world::serde")]
 struct Swing {
     amplitude: f32,
     rate: f32,
@@ -105,6 +113,51 @@ struct Walker {
 /// Moved by the fixed step (gets `Interpolated` while interpolation is on).
 #[derive(Component)]
 struct Moving;
+
+/// A waymarker from the prefab file (reloaded from it by `l`, so not
+/// saved in the scene).
+#[derive(Component)]
+struct Waymarker;
+
+/// Where the scene is saved (`p`) and reloaded from (`l`).
+const SCENE_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/caravan.scene.ron");
+const WAYMARKER_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/prefabs/waymarker.ron");
+
+/// Spawn the waymarkers from their prefab file, by the road.
+fn spawn_waymarkers(w: &mut World, registry: &SceneRegistry) -> Result<(), String> {
+    let waymarker: Prefab = registry.load_file(WAYMARKER_FILE).map_err(|e| e.to_string())?;
+    for a in [0.35f32, 2.25, 4.15] {
+        let at = Vec3::new(a.cos(), 0.0, a.sin()) * (ROAD + 0.8);
+        // Facing the road (the prefab's -Z), toward the middle.
+        for e in waymarker.spawn_at(w, Transform::from_translation(at).looking_at(Vec3::ZERO, Vec3::Y)) {
+            w.entity_mut(e).insert(Waymarker);
+        }
+    }
+    Ok(())
+}
+
+/// The roots the scene file holds: those whose whole tree saves (meshes,
+/// lights, the windmill's sails). Trees with what scenes can't hold yet
+/// (characters, ASCII sprites, particles, grass; the cart) stay as built,
+/// and so do the waymarkers, which have their own file.
+fn saved_roots(w: &mut World) -> Vec<Entity> {
+    fn saves(w: &World, e: Entity) -> bool {
+        let Ok(r) = w.get_entity(e) else { return false };
+        let unsaved = r.contains::<ModelDraw>()
+            || r.contains::<AsciiSpriteDraw>()
+            || r.contains::<ParticleSource>()
+            || r.contains::<SpriteFieldDraw>()
+            || r.contains::<Cart>()
+            || r.contains::<Flicker>()
+            || r.contains::<Waymarker>();
+        !unsaved && r.get::<Children>().is_none_or(|c| c.iter().all(|&child| saves(w, child)))
+    }
+    let mut q = w.query_filtered::<Entity, (With<Transform>, Without<ChildOf>)>();
+    let mut roots: Vec<Entity> = q.iter(w).collect();
+    roots.sort_by_key(|e| e.index());
+    roots.retain(|&e| saves(w, e));
+    roots
+}
 
 /// The hook and the lantern it carries (for hiding them).
 #[derive(Component)]
@@ -308,6 +361,9 @@ fn hash(k: u32) -> f32 {
 struct Scene {
     r: Gpu3D,
     grass: Entity,
+    /// What saves and loads: components and the names of meshes, glyph
+    /// sets and textures.
+    registry: SceneRegistry,
 }
 
 struct Caravan {
@@ -332,6 +388,8 @@ struct Caravan {
     field: bool,
     /// The free camera, while it's on (instead of the orbit).
     fly: Option<FlyCam>,
+    /// A line for the status bar (after saving).
+    notice: Option<String>,
 }
 
 impl Caravan {
@@ -359,6 +417,7 @@ impl Caravan {
             shadows: true,
             field: true,
             fly: None,
+            notice: None,
         }
     }
 
@@ -560,6 +619,35 @@ impl Caravan {
                 mesh(cube, rock),
             ));
         }
+
+        // Waymarkers by the road, from a hand-written prefab file. The
+        // registry names what the file refers to.
+        let mut registry = SceneRegistry::new();
+        registry.register::<Swing>("Swing").register::<Spin>("Spin");
+        for (id, name) in [
+            (cube, "cube"),
+            (disc, "disc"),
+            (rod, "rod"),
+            (ball, "ball"),
+            (tower, "tower"),
+            (dome, "dome"),
+            (pine, "pine"),
+            (road, "road"),
+        ] {
+            registry.name_mesh(id, name);
+        }
+        for (id, name) in [
+            (grain, "grain"),
+            (soil, "soil"),
+            (dirt, "dirt"),
+            (leaves, "leaves"),
+            (stones, "stones"),
+            (letters, "letters"),
+        ] {
+            registry.name_glyph_set(id, name);
+        }
+        registry.name_texture(soil_tex, "soil").name_texture(road_tex, "road");
+        spawn_waymarkers(w, &registry)?;
 
         // The windmill: a tapered tower with a door and a lit window, a
         // domed cap, and a hub whose four arms carry spars, crossbars and
@@ -779,7 +867,7 @@ impl Caravan {
 
         self.set_interpolation(true);
         self.sim.propagate();
-        Ok(Scene { r, grass })
+        Ok(Scene { r, grass, registry })
     }
 
     /// The 3D scene into a layer of `px` pixels covering `view` (also run
@@ -841,6 +929,56 @@ impl Caravan {
             e.insert(Hidden);
         } else {
             e.remove::<Hidden>();
+        }
+    }
+
+    /// Save what scenes can hold (see `saved_roots`) to SCENE_FILE.
+    fn save_scene(&mut self) -> String {
+        let Some(sc) = &self.scene else { return "no scene".into() };
+        let roots = saved_roots(&mut self.sim.world);
+        let scene = sc.registry.capture(&self.sim.world, &roots);
+        match sc.registry.save_file(&scene, SCENE_FILE) {
+            Ok(()) => format!("saved {} entities to target/caravan.scene.ron · edit it, then l", scene.len()),
+            Err(e) => format!("save failed: {e}"),
+        }
+    }
+
+    /// Replace the saved part of the world with SCENE_FILE (if saved) and
+    /// the waymarkers with their prefab file: edit either, press `l`. A
+    /// file with a mistake changes nothing and says where it is.
+    fn reload_scene(&mut self) -> String {
+        let Some(sc) = &self.scene else { return "no scene".into() };
+        let scene = match std::path::Path::new(SCENE_FILE).exists() {
+            true => match sc.registry.load_file(SCENE_FILE) {
+                Ok(s) => Some(s),
+                Err(e) => return format!("[#f88]{e}[/]"),
+            },
+            false => None,
+        };
+        // Check the prefab before changing anything.
+        if let Err(e) = sc.registry.load_file(WAYMARKER_FILE) {
+            return format!("[#f88]{e}[/]");
+        }
+        let w = &mut self.sim.world;
+        let mut note = String::new();
+        if let Some(scene) = &scene {
+            for e in saved_roots(w) {
+                w.despawn(e); // children go with it
+            }
+            scene.spawn(w);
+            note = format!("reloaded {} entities from the scene · ", scene.len());
+        }
+        let old: Vec<Entity> = w.query_filtered::<Entity, With<Waymarker>>().iter(w).collect();
+        for e in old {
+            w.despawn(e);
+        }
+        if let Err(e) = spawn_waymarkers(w, &sc.registry) {
+            return format!("[#f88]{e}[/]");
+        }
+        self.sim.propagate();
+        match scene {
+            Some(_) => format!("{note}waymarkers from their file"),
+            None => "reloaded the waymarkers (p saves the scene to reload it too)".into(),
         }
     }
 
@@ -913,6 +1051,12 @@ impl Game for Caravan {
         if self.fly.is_none() && ctx.pressed(Key::Char('c')) {
             self.follow = !self.follow;
             self.orbit.distance = if self.follow { 6.0 } else { 12.0 };
+        }
+        if ctx.pressed(Key::Char('p')) {
+            self.notice = Some(self.save_scene());
+        }
+        if ctx.pressed(Key::Char('l')) {
+            self.notice = Some(self.reload_scene());
         }
         if ctx.pressed(Key::Char('h')) {
             self.lantern_hidden = !self.lantern_hidden;
@@ -1010,10 +1154,14 @@ impl Game for Caravan {
             drawn.particles,
             drawn.lights,
         );
+        let status = match &self.notice {
+            Some(n) => format!("{status}· [#fc8]{n}[/] "),
+            None => status,
+        };
         let keys = format!(
             " [#fff]f[/] rate [#8cf]{} Hz[/] · [#fff]i[/] smoothing {} · [#fff][ ][/] time [#8cf]×{}[/] · \
              [#fff]space[/] pause · [#fff].[/] step · [#fff]c[/] follow {} · [#fff]h[/] lantern {} · [#fff]g[/] grass {} · \
-             [#fff]b[/] bloom {} · [#fff]o[/] fog {} · [#fff]r[/] resolution · [#fff]v[/] free cam · [#fff]q[/] quit ",
+             [#fff]b[/] bloom {} · [#fff]o[/] fog {} · [#fff]r[/] resolution · [#fff]v[/] free cam · [#fff]p[/] save · [#fff]l[/] reload scene · [#fff]q[/] quit ",
             RATES[self.rate],
             on(self.interpolate),
             SCALES[self.scale],
@@ -1078,6 +1226,32 @@ mod bench {
         c.scene = Some(scene);
         c.resolution = Some(0);
         Some(c)
+    }
+
+    /// The waymarkers came from their prefab file; the saved part of the
+    /// scene saves and loads back the same; `l` puts back exactly what was
+    /// there.
+    #[test]
+    fn the_scene_saves_and_reloads() {
+        let Some(mut c) = scene() else { return };
+        let count = |w: &mut World| (w.query::<&MeshDraw>().iter(w).count(), w.entities().len());
+        let w = &mut c.sim.world;
+        assert_eq!(w.query_filtered::<Entity, With<Waymarker>>().iter(w).count(), 3);
+        let before = count(&mut c.sim.world);
+        let sc = c.scene.as_ref().unwrap();
+        let roots = saved_roots(&mut c.sim.world);
+        let saved = sc.registry.capture(&c.sim.world, &roots);
+        let text = sc.registry.save(&saved).unwrap();
+        assert_eq!(sc.registry.save(&sc.registry.load(&text).unwrap()).unwrap(), text);
+        eprintln!("{} entities saved, {} KB of RON", saved.len(), text.len() / 1024);
+        // Save, reload: same world.
+        assert!(c.save_scene().starts_with("saved"), "{}", c.save_scene());
+        let note = c.reload_scene();
+        assert!(note.starts_with("reloaded"), "{note}");
+        assert_eq!(count(&mut c.sim.world), before);
+        // The sails still turn after a reload (Spin is saved).
+        let w = &mut c.sim.world;
+        assert!(w.query::<&Spin>().iter(w).count() > 0);
     }
 
     /// Milliseconds a frame over 120 pipelined frames, and the CPU's part.

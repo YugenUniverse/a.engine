@@ -13,6 +13,8 @@ use glam::{Vec2, Vec4};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TextureId(pub u32);
 
+crate::named_id!(TextureId, "texture");
+
 /// An RGBA8 image. UVs repeat outside 0..1; v = 0 is the top row.
 #[derive(Clone, PartialEq)]
 pub struct Texture {

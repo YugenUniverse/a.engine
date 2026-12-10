@@ -86,6 +86,7 @@ dependencies = [
  "bytemuck",
  "naga",
  "pollster",
+ "serde",
  "wgpu",
 ]
 
@@ -97,6 +98,7 @@ dependencies = [
  "ae_font",
  "glam 0.34.3",
  "image",
+ "serde",
 ]
 
 [[package]]
@@ -131,6 +133,9 @@ dependencies = [
  "ae_raster",
  "ae_render",
  "bevy_ecs",
+ "erased-serde",
+ "ron",
+ "serde",
 ]
 
 [[package]]
@@ -1033,6 +1038,9 @@ name = "glam"
 version = "0.34.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "glow"
@@ -2141,6 +2149,19 @@ name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
+
+[[package]]
+name = "ron"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97b3fe97c18ff24299ea56f802c5693eb34266fb0bc8317f4e101debc8a3ceaf"
+dependencies = [
+ "bitflags 2.13.2",
+ "serde",
+ "serde_derive",
+ "typeid",
+ "unicode-ident",
+]
 
 [[package]]
 name = "rustc-hash"

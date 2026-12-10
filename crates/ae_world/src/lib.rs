@@ -27,12 +27,15 @@
 //! ```
 
 pub mod render;
+pub mod scene;
 mod sim;
 mod time;
 mod transform;
 
 pub use ae_raster::glam;
+pub use ae_raster::serde;
 pub use bevy_ecs;
+pub use scene::{Prefab, SceneError, SceneRegistry};
 pub use sim::Sim;
 pub use time::Time;
 pub use transform::{GlobalTransform, Interpolated, Transform, propagate, remember_previous, world_transform};
@@ -46,6 +49,7 @@ pub mod prelude {
         AnimationEvent, Animator, AsciiSpriteDraw, FieldPusher, Hidden, LightSource, MeshDraw, ModelDraw,
         ParticleSource, SpriteFieldDraw, draw_world,
     };
+    pub use crate::scene::{Prefab, SceneRegistry};
     pub use crate::{GlobalTransform, Interpolated, Sim, Time, Transform};
     pub use bevy_ecs::prelude::*;
 }

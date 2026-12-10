@@ -27,3 +27,13 @@ edition = "2024"
 [workspace.dependencies]
 bitflags = "2"
 crossterm = "0.29"
+
+# Debug builds: every example and test is its own binary holding the whole
+# engine (wgpu, naga, bevy_ecs), ~200 MB each with full debug info. Line
+# tables keep file:line in backtraces at a fraction of the size; dependencies
+# carry none. Set `debug = true` locally to step through with a debugger.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

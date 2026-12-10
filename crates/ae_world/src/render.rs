@@ -25,7 +25,7 @@ use bevy_ecs::prelude::*;
 use crate::{GlobalTransform, Time, Transform};
 
 /// A mesh drawn at the entity, in a material.
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[require(Transform)]
 pub struct MeshDraw {
     pub mesh: MeshId,
@@ -41,7 +41,7 @@ impl MeshDraw {
 /// A light carried by the entity: a point light sits at the entity
 /// (its `pos` is an offset in the entity's frame), a directional one
 /// turns with it (its `dir` is in the entity's frame).
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[require(Transform)]
 pub struct LightSource(pub Light);
 
@@ -207,13 +207,13 @@ pub struct SpriteFieldDraw {
 /// Pushes the ground field (`Gpu3D::field`: grass, water, soft ground)
 /// where the entity is, every frame: the push's `at` is an xz offset in
 /// the entity's frame.
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[require(Transform)]
 pub struct FieldPusher(pub FieldPush);
 
 /// Not drawn, nor anything under it (its children, theirs…); its lights
 /// are off.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Hidden;
 
 /// What [`draw_world`] queued.

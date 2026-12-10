@@ -34,7 +34,7 @@ impl GlyphSprite {
 }
 
 /// How sprites turn.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Facing {
     /// Stand up (world +Y) and turn around it to face the camera: grass,
     /// flowers, signs. Lit as if facing up.
@@ -45,7 +45,8 @@ pub enum Facing {
 }
 
 /// How a batch of sprites looks and moves.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SpriteStyle {
     pub set: GlyphSetId,
     pub facing: Facing,
@@ -95,7 +96,8 @@ pub struct SpriteStyle {
 /// beyond `far`. Which sprites stay is stable (no flicker as the camera
 /// moves), and the kept ones widen (up to `widen` times) to cover for
 /// the dropped.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SpriteLod {
     pub full: f32,
     pub far: f32,
@@ -124,6 +126,13 @@ pub fn sprite_rank(pos: Vec3) -> f32 {
     h = (h ^ (h >> 15)).wrapping_mul(0x846CA68B);
     h ^= h >> 16;
     (h >> 8) as f32 / 16_777_216.0
+}
+
+/// For files that leave fields out (the set must be named).
+impl Default for SpriteStyle {
+    fn default() -> Self {
+        Self::new(GlyphSetId(0))
+    }
 }
 
 impl SpriteStyle {

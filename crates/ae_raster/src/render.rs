@@ -101,7 +101,7 @@ impl Raster {
 }
 
 /// A light. Colors may exceed 1 for strong lights.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Light {
     /// Parallel light travelling along `dir` (e.g. sunlight).
     Directional { dir: Vec3, color: Vec3 },
@@ -110,40 +110,54 @@ pub enum Light {
 }
 
 /// How a surface reacts to light.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Material {
+    #[serde(skip_serializing_if = "unchanged::material_color")]
     pub color: Vec3,
     /// Light added regardless of lights (glow).
+    #[serde(skip_serializing_if = "unchanged::material_emissive")]
     pub emissive: Vec3,
     /// Shininess highlight strength (0 = matte) and sharpness.
+    #[serde(skip_serializing_if = "unchanged::material_specular")]
     pub specular: f32,
+    #[serde(skip_serializing_if = "unchanged::material_shininess")]
     pub shininess: f32,
     /// Ignore lights: draw `color` as is.
+    #[serde(skip_serializing_if = "unchanged::material_unlit")]
     pub unlit: bool,
     /// Draw back faces too (thin objects, open meshes).
+    #[serde(skip_serializing_if = "unchanged::material_double_sided")]
     pub double_sided: bool,
     /// Texture multiplied into `color` (see `Renderer3D::add_texture`).
+    #[serde(skip_serializing_if = "unchanged::material_texture")]
     pub texture: Option<TextureId>,
     /// UV multiplier, to repeat a texture across a surface.
+    #[serde(skip_serializing_if = "unchanged::material_uv_scale")]
     pub uv_scale: Vec2,
     /// Pixels whose texture alpha is below this are not drawn (leaves,
     /// grass, fences). 0 = off.
+    #[serde(skip_serializing_if = "unchanged::material_alpha_cutoff")]
     pub alpha_cutoff: f32,
     /// Glyphs painted on the surface (world-anchored ASCII). Only the GPU
     /// pixel output draws them (`Gpu3D::render_layer`); the screen-grid
     /// paths and the CPU renderer shade the surface plainly.
+    #[serde(skip_serializing_if = "unchanged::material_glyphs")]
     pub glyphs: Option<SurfaceGlyphs>,
     /// GPU (`ae_gpu3d`): take point lights from the ground field's light
     /// map instead of trying each light per pixel: one texture read however
     /// many small lights there are. For ground at the field's height, or
     /// on the terrain given to `Gpu3D::set_terrain`. The CPU renderer lights it as usual.
+    #[serde(skip_serializing_if = "unchanged::material_field_lit")]
     pub field_lit: bool,
     /// GPU (`ae_gpu3d`): whether the surface moves with the ground field
     /// (water waves, dents in snow or sand). Use an upward-facing, finely
     /// divided mesh. The CPU renderer draws it flat.
+    #[serde(skip_serializing_if = "unchanged::material_field_surface")]
     pub field_surface: FieldSurface,
     /// Fades into the fog with distance. Off for the sky (a moon, stars,
     /// far mountains painted on a dome), which the fog doesn't reach.
+    #[serde(skip_serializing_if = "unchanged::material_fog")]
     pub fog: bool,
 }
 
@@ -151,8 +165,10 @@ pub struct Material {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GlyphSetId(pub u32);
 
+crate::named_id!(GlyphSetId, "glyph set");
+
 /// How glyph cells are laid out on a surface.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum GlyphMapping {
     /// From the object's own position, projected along the axis the
     /// surface faces most (x, y or z), upright on walls. Glyphs move and
@@ -179,29 +195,43 @@ pub enum GlyphMapping {
 /// bright), drawn in `ink` over `paper`, both multiplied by the lit color
 /// there (so a texture colors glyphs one by one). Far away, glyphs fade
 /// into their average tone.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SurfaceGlyphs {
     pub set: GlyphSetId,
     /// Glyph height in world units (`Box`, `Surface`), UV units (`Uv`) or
     /// output pixels (`Screen`); the width
     /// follows the font's cell shape.
     pub size: f32,
+    #[serde(skip_serializing_if = "unchanged::glyphs_mapping")]
     pub mapping: GlyphMapping,
     /// Brightness to density: higher fills dim areas with denser glyphs.
+    #[serde(skip_serializing_if = "unchanged::glyphs_gain")]
     pub gain: f32,
     /// Random spread of the pick, in glyphs. 0 = a strict ramp; 2–6 gives
     /// varied "inscribed text" with the same overall density.
+    #[serde(skip_serializing_if = "unchanged::glyphs_jitter")]
     pub jitter: f32,
     /// Glyph color = lit color × `ink` (per channel: tint glyphs).
+    #[serde(skip_serializing_if = "unchanged::glyphs_ink")]
     pub ink: Vec3,
     /// Background between glyphs = lit color × `paper` (black = none;
     /// raise it for fuller, less empty surfaces).
+    #[serde(skip_serializing_if = "unchanged::glyphs_paper")]
     pub paper: Vec3,
     /// Light the paper at every pixel, so it shades smoothly across each
     /// glyph cell. Off (the default), it takes the cell's light like the
     /// glyph: one tone per cell, faint steps where light falls off fast,
     /// and the surface is lit once instead of twice (much cheaper).
+    #[serde(skip_serializing_if = "unchanged::glyphs_smooth_paper")]
     pub smooth_paper: bool,
+}
+
+/// For files that leave fields out (the set must be named).
+impl Default for SurfaceGlyphs {
+    fn default() -> Self {
+        Self::new(GlyphSetId(0), 0.1)
+    }
 }
 
 impl SurfaceGlyphs {
@@ -238,7 +268,7 @@ impl SurfaceGlyphs {
 }
 
 /// How a surface follows the GPU ground field (see `ae_gpu3d::GroundField`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FieldSurface {
     /// Stays as modelled.
     #[default]
@@ -895,4 +925,87 @@ mod tests {
         let far = r.raster().color[r.raster().index(20, 16)];
         assert!((far - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-4, "{far}");
     }
+}
+
+/// Saved files leave out what's at its default (see `Material` and
+/// `SurfaceGlyphs`): a hand-edited material reads as what sets it apart.
+mod unchanged {
+    use super::*;
+
+    pub fn material_color(v: &Vec3) -> bool {
+        *v == Material::default().color
+    }
+
+    pub fn material_emissive(v: &Vec3) -> bool {
+        *v == Material::default().emissive
+    }
+
+    pub fn material_specular(v: &f32) -> bool {
+        *v == Material::default().specular
+    }
+
+    pub fn material_shininess(v: &f32) -> bool {
+        *v == Material::default().shininess
+    }
+
+    pub fn material_unlit(v: &bool) -> bool {
+        *v == Material::default().unlit
+    }
+
+    pub fn material_double_sided(v: &bool) -> bool {
+        *v == Material::default().double_sided
+    }
+
+    pub fn material_texture(v: &Option<TextureId>) -> bool {
+        *v == Material::default().texture
+    }
+
+    pub fn material_uv_scale(v: &Vec2) -> bool {
+        *v == Material::default().uv_scale
+    }
+
+    pub fn material_alpha_cutoff(v: &f32) -> bool {
+        *v == Material::default().alpha_cutoff
+    }
+
+    pub fn material_glyphs(v: &Option<SurfaceGlyphs>) -> bool {
+        *v == Material::default().glyphs
+    }
+
+    pub fn material_field_lit(v: &bool) -> bool {
+        *v == Material::default().field_lit
+    }
+
+    pub fn material_field_surface(v: &FieldSurface) -> bool {
+        *v == Material::default().field_surface
+    }
+
+    pub fn material_fog(v: &bool) -> bool {
+        *v == Material::default().fog
+    }
+
+    pub fn glyphs_mapping(v: &GlyphMapping) -> bool {
+        *v == SurfaceGlyphs::default().mapping
+    }
+
+    pub fn glyphs_gain(v: &f32) -> bool {
+        *v == SurfaceGlyphs::default().gain
+    }
+
+    pub fn glyphs_jitter(v: &f32) -> bool {
+        *v == SurfaceGlyphs::default().jitter
+    }
+
+    pub fn glyphs_ink(v: &Vec3) -> bool {
+        *v == SurfaceGlyphs::default().ink
+    }
+
+    pub fn glyphs_paper(v: &Vec3) -> bool {
+        *v == SurfaceGlyphs::default().paper
+    }
+
+    pub fn glyphs_smooth_paper(v: &bool) -> bool {
+        *v == SurfaceGlyphs::default().smooth_paper
+    }
+
 }

@@ -1,0 +1,94 @@
+// A waymarker by the road: a stone post with a cap, a wooden sign that
+// swings from an arm, and a little cairn at its foot.
+//
+// Loaded by examples/caravan.rs, which names the meshes ("cube", "rod")
+// and glyph sets ("grain", "stones") and registers "Swing". The origin is
+// the post's foot; -Z faces the road.
+(entities: [
+    (
+        name: "waymarker",
+        children: [
+            // The post: a stone cylinder, its glyphs following the curve.
+            (
+                transform: (translation: (0.0, 0.6, 0.0), scale: (0.07, 1.2, 0.07)),
+                components: {
+                    "MeshDraw": (mesh: "rod", material: (
+                        color: (0.34, 0.33, 0.35), specular: 0.0,
+                        glyphs: (set: "stones", size: 0.02, mapping: Surface, gain: 3.5, jitter: 2.0,
+                                 ink: (1.5, 1.5, 1.5), paper: (0.4, 0.4, 0.4)),
+                    )),
+                },
+            ),
+            // Its cap.
+            (
+                transform: (translation: (0.0, 1.24, 0.0), scale: (0.12, 0.06, 0.12)),
+                components: {
+                    "MeshDraw": (mesh: "cube", material: (
+                        color: (0.3, 0.3, 0.32), specular: 0.0,
+                        glyphs: (set: "stones", size: 0.018, gain: 3.5, jitter: 2.0,
+                                 ink: (1.5, 1.5, 1.5), paper: (0.4, 0.4, 0.4)),
+                    )),
+                },
+            ),
+            // The arm, reaching out over the road.
+            (
+                transform: (translation: (0.0, 1.08, -0.18), scale: (0.04, 0.04, 0.36)),
+                components: {
+                    "MeshDraw": (mesh: "cube", material: (
+                        color: (0.32, 0.2, 0.12), specular: 0.0,
+                        glyphs: (set: "grain", size: 0.015, gain: 3.5, jitter: 2.0,
+                                 ink: (1.5, 1.5, 1.5), paper: (0.4, 0.4, 0.4)),
+                    )),
+                },
+            ),
+            // The sign hangs from a pivot at the arm's end and swings.
+            (
+                transform: (translation: (0.0, 1.06, -0.3)),
+                components: { "Swing": (amplitude: 0.12, rate: 1.7) },
+                children: [
+                    (
+                        transform: (translation: (0.0, -0.13, 0.0), scale: (0.03, 0.2, 0.3)),
+                        components: {
+                            "MeshDraw": (mesh: "cube", material: (
+                                color: (0.55, 0.36, 0.2), specular: 0.0,
+                                glyphs: (set: "grain", size: 0.018, gain: 3.5, jitter: 2.0,
+                                         ink: (1.5, 1.5, 1.5), paper: (0.4, 0.4, 0.4)),
+                            )),
+                        },
+                    ),
+                ],
+            ),
+            // The cairn: three stones piled at the foot.
+            (
+                transform: (translation: (0.12, 0.05, 0.08), rotation: (0.0, 0.38, 0.0, 0.92), scale: (0.16, 0.1, 0.13)),
+                components: {
+                    "MeshDraw": (mesh: "cube", material: (
+                        color: (0.3, 0.3, 0.33), specular: 0.0,
+                        glyphs: (set: "stones", size: 0.02, gain: 3.5, jitter: 2.0,
+                                 ink: (1.5, 1.5, 1.5), paper: (0.4, 0.4, 0.4)),
+                    )),
+                },
+            ),
+            (
+                transform: (translation: (-0.1, 0.04, 0.1), rotation: (0.1, -0.3, 0.05, 0.95), scale: (0.12, 0.08, 0.11)),
+                components: {
+                    "MeshDraw": (mesh: "cube", material: (
+                        color: (0.27, 0.27, 0.3), specular: 0.0,
+                        glyphs: (set: "stones", size: 0.02, gain: 3.5, jitter: 2.0,
+                                 ink: (1.5, 1.5, 1.5), paper: (0.4, 0.4, 0.4)),
+                    )),
+                },
+            ),
+            (
+                transform: (translation: (0.02, 0.12, 0.1), rotation: (0.0, 0.7, 0.1, 0.7), scale: (0.09, 0.06, 0.08)),
+                components: {
+                    "MeshDraw": (mesh: "cube", material: (
+                        color: (0.33, 0.32, 0.34), specular: 0.0,
+                        glyphs: (set: "stones", size: 0.018, gain: 3.5, jitter: 2.0,
+                                 ink: (1.5, 1.5, 1.5), paper: (0.4, 0.4, 0.4)),
+                    )),
+                },
+            ),
+        ],
+    ),
+])

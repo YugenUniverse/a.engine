@@ -8,12 +8,29 @@ use bevy_ecs::prelude::*;
 /// Position, rotation and scale relative to the parent (or the world,
 /// for an entity without a `ChildOf`). Adding one adds a
 /// [`GlobalTransform`] too.
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[require(GlobalTransform)]
+#[serde(default)]
 pub struct Transform {
+    // Saved files leave out the parts at their defaults.
+    #[serde(skip_serializing_if = "is_zero")]
     pub translation: Vec3,
+    #[serde(skip_serializing_if = "is_identity")]
     pub rotation: Quat,
+    #[serde(skip_serializing_if = "is_one")]
     pub scale: Vec3,
+}
+
+fn is_zero(v: &Vec3) -> bool {
+    *v == Vec3::ZERO
+}
+
+fn is_identity(q: &Quat) -> bool {
+    *q == Quat::IDENTITY
+}
+
+fn is_one(v: &Vec3) -> bool {
+    *v == Vec3::ONE
 }
 
 impl Default for Transform {

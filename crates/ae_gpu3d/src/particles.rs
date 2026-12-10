@@ -20,7 +20,7 @@ use crate::sprites::SpriteSource;
 use crate::{GlyphSprite, Gpu3D, SpriteBatch, SpriteStyle};
 
 /// Where particles are born.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum EmitShape {
     Point,
     /// Anywhere in a ball of this radius.
@@ -33,7 +33,8 @@ pub enum EmitShape {
 
 /// How a particle system emits and moves. Ranges are (min, max), picked
 /// per particle; colors and sizes go from birth to death.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ParticleEmitter {
     /// Particles alive at once (fixed when the system is made). With
     /// `looping`, each slot is reborn as it dies: about `count / life`

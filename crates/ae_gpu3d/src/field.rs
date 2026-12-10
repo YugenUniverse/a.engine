@@ -152,7 +152,7 @@ impl GroundField {
 }
 
 /// Which field layers a push acts on (combine with `|`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FieldLayers(pub u32);
 
 impl FieldLayers {
@@ -170,7 +170,7 @@ impl std::ops::BitOr for FieldLayers {
 }
 
 /// A push on the ground field for one frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FieldPush {
     /// World xz of the push.
     pub at: Vec2,

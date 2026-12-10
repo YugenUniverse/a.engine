@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+ron = "0.12"
+erased-serde = "0.4"
 ae_raster = { path = "../ae_raster" }
 bevy_ecs = { version = "0.20", default-features = false, features = ["std"] }
 ae_gpu3d = { path = "../ae_gpu3d" }
