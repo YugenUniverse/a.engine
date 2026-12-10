@@ -29,7 +29,15 @@ pub struct Shadow {
 
 impl Default for Shadow {
     fn default() -> Self {
-        Self { center: Vec3::ZERO, radius: 12.0, resolution: 1024, bias: 0.05, normal_offset: 1.5, strength: 1.0, fade: 0.25 }
+        Self {
+            center: Vec3::ZERO,
+            radius: 12.0,
+            resolution: 1024,
+            bias: 0.05,
+            normal_offset: 1.5,
+            strength: 1.0,
+            fade: 0.25,
+        }
     }
 }
 

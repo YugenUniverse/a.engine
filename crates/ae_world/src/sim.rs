@@ -15,6 +15,9 @@ use crate::{Time, transform};
 /// 3. `update`, once (input, cameras, anything per frame);
 /// 4. transforms propagated, messages rotated.
 ///
+/// Turn-based games also have `turn`, run by [`Sim::turn`] when a turn
+/// passes (the player acted), not by the clock.
+///
 /// Messages (`Sim::add_message`) last two frames, so readers in either
 /// schedule see every one once.
 pub struct Sim {
@@ -22,6 +25,7 @@ pub struct Sim {
     pub startup: Schedule,
     pub fixed: Schedule,
     pub update: Schedule,
+    pub turn: Schedule,
     post: Schedule,
     remember: Schedule,
     messages: Vec<fn(&mut World)>,
@@ -52,6 +56,7 @@ impl Sim {
             startup: Schedule::default(),
             fixed: Schedule::default(),
             update: Schedule::default(),
+            turn: Schedule::default(),
             post,
             remember,
             messages: Vec::new(),
@@ -71,6 +76,34 @@ impl Sim {
 
     pub fn add_update<M>(&mut self, systems: impl IntoScheduleConfigs<ScheduleSystem, M>) -> &mut Self {
         self.update.add_systems(systems);
+        self
+    }
+
+    pub fn add_turn<M>(&mut self, systems: impl IntoScheduleConfigs<ScheduleSystem, M>) -> &mut Self {
+        self.turn.add_systems(systems);
+        self
+    }
+
+    /// Run one turn (the `turn` schedule), then bring positions, the grid
+    /// index, views and light up to date, so the next turn's rules and
+    /// the next frame see its result.
+    pub fn turn(&mut self) {
+        self.turn.run(&mut self.world);
+        self.post.run(&mut self.world);
+    }
+
+    /// A grid game over tiles of type `T` ([`crate::grid`]): keeps the
+    /// [`crate::grid::GridIndex`], views, light, particles and placement
+    /// in 3D. Insert a `GridMap<T>` (and `GridLighting`, `GridParticles`,
+    /// `GridSpace` as wanted).
+    pub fn add_grid<T: crate::grid::Tile>(&mut self) -> &mut Self {
+        use crate::grid;
+        self.world.init_resource::<grid::GridIndex>();
+        self.post.add_systems(
+            (grid::index_grid, grid::see::<T>, grid::light::<T>).chain().after(crate::ground::stand_on_ground),
+        );
+        self.post.add_systems(grid::place_in_space.before(transform::propagate));
+        self.update.add_systems((grid::advance_particles, crate::grid_art::animate_sprites));
         self
     }
 

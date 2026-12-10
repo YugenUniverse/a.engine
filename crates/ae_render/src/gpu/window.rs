@@ -459,6 +459,34 @@ impl Backend for GpuBackend {
         true
     }
 
+    fn screenshot(&mut self, grid: &Grid) -> Option<Result<ae_font::software::Image, String>> {
+        let g = self.app.gfx.as_mut()?;
+        let (w, h) = (g.config.width, g.config.height);
+        let target = g.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ae screenshot"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: g.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = target.create_view(&Default::default());
+        let mut enc = g.device.create_command_encoder(&Default::default());
+        let t = self.start.elapsed().as_secs_f32();
+        g.renderer.render(&g.device, &g.queue, &mut enc, grid, &view, self.app.viewport, self.fx, t);
+        g.queue.submit([enc.finish()]);
+        let bgra = matches!(g.config.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+        Some(super::read_texture(&g.device, &g.queue, &target).map(|mut img| {
+            if bgra {
+                img.rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+            }
+            img
+        }))
+    }
+
     fn set_post_fx(&mut self, fx: PostFx) {
         self.fx = fx;
     }

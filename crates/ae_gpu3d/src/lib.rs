@@ -22,21 +22,23 @@ pub use ae_render::{GpuContext, Layer};
 use bytemuck::{Pod, Zeroable};
 
 mod ascii_pass;
+mod ascii_sprite;
 mod clusters;
 mod dynamic_scale;
 mod field;
 mod gbuffer;
 mod glyphs;
 mod layer_pass;
+mod letters_pass;
 mod model;
 mod particles;
 mod shaders;
-mod ascii_sprite;
 mod skin;
 mod sprite_field;
 mod sprites;
 
 use ascii_pass::AsciiPass;
+pub use ascii_sprite::{AsciiSprite, bake_ascii};
 pub use dynamic_scale::DynamicScale;
 pub use field::{FieldLayers, FieldPush, GrassLayer, GroundField, MAX_FIELD_PUSHES, SoftLayer, WaterLayer};
 use gbuffer::Targets;
@@ -44,8 +46,8 @@ use glyphs::GlyphAtlas;
 pub use glyphs::MAX_SURFACE_GLYPHS;
 pub use layer_pass::Bloom;
 use layer_pass::LayerPass;
+use letters_pass::LettersPass;
 pub use model::GpuModel;
-pub use ascii_sprite::{AsciiSprite, bake_ascii};
 pub use particles::{EmitShape, ParticleEmitter, Particles};
 pub use sprite_field::SpriteField;
 pub use sprites::{Facing, GlyphSprite, SpriteBatch, SpriteLod, SpriteStyle, Wind, sprite_rank};
@@ -116,7 +118,9 @@ struct InstanceRaw {
     model: [[f32; 4]; 4],
     normal: [[f32; 4]; 3],
     material: u32,
-    _pad: [u32; 3],
+    /// `GlyphMapping::Object`: glyph height and the grid's anchor (the
+    /// object's center), in G-buffer pixels. 0 otherwise.
+    letters: [f32; 3],
 }
 
 #[repr(C)]
@@ -222,6 +226,8 @@ impl MaterialRaw {
             splat_g: [0.0; 4],
         };
         raw.surf[3] = if m.fog { 0.0 } else { 1.0 };
+        // w: painted (dimmed in a hybrid frame).
+        raw.glyph_uv[3] = if m.painted { 1.0 } else { 0.0 };
         if let Some(splat) = &m.splat {
             for (k, layer) in splat.layers.iter().enumerate() {
                 let color = layer.map_or(Vec3::ONE, |l| l.color);
@@ -238,6 +244,8 @@ impl MaterialRaw {
         let cell = (size * f.aspect, size);
         let (mapping, ku, kv) = match sg.mapping {
             GlyphMapping::Box => (1.0, 0.0, 0.0),
+            // Box's projection, from world space (flagged in glyph_uv.z).
+            GlyphMapping::World => (1.0, 0.0, 0.0),
             // Whole glyphs per raw UV unit, so wrapped UVs meet cleanly.
             GlyphMapping::Surface => {
                 let nu = (f.uv_world.x / cell.0).round().max(1.0);
@@ -247,10 +255,14 @@ impl MaterialRaw {
             GlyphMapping::Uv => (2.0, 1.0 / cell.0, 1.0 / cell.1),
             // Glyph cells in G-buffer pixels.
             GlyphMapping::Screen => (3.0, cell.0 * f.px_scale, cell.1 * f.px_scale),
+            // Sized per instance; here the glyph's width per height.
+            GlyphMapping::Object => (4.0, f.aspect, 0.0),
         };
         raw.glyph = [cell.0, cell.1, sg.jitter, sg.gain];
-        raw.glyph2 = [f.first as f32, f.count as f32, mapping, 0.0];
-        raw.glyph_uv = [ku, kv, 0.0, 0.0];
+        // w: drawn with glyphs in a hybrid frame (letters behind the cells).
+        let letters = if sg.mapping == GlyphMapping::Object { 1.0 } else { 0.0 };
+        raw.glyph2 = [f.first as f32, f.count as f32, mapping, letters];
+        raw.glyph_uv = [ku, kv, if sg.mapping == GlyphMapping::World { 1.0 } else { 0.0 }, raw.glyph_uv[3]];
         raw.ink = [sg.ink.x, sg.ink.y, sg.ink.z, 0.0];
         raw.paper = [sg.paper.x, sg.paper.y, sg.paper.z, if sg.smooth_paper { 1.0 } else { 0.0 }];
         raw
@@ -274,12 +286,50 @@ fn vertex_raw(v: &ae_raster::Vertex) -> VertexRaw {
     VertexRaw { pos: v.pos.to_array(), normal: v.normal.to_array(), color: v.color.to_array(), uv: v.uv.to_array() }
 }
 
+/// Places one object's letters (`GlyphMapping::Object`) on the screen.
+struct LetterSizer {
+    view_proj: Mat4,
+    /// The projection's vertical scale (clip y per view unit at w = 1).
+    y_scale: f32,
+    /// G-buffer size in pixels.
+    size: (f32, f32),
+    proportion: f32,
+    /// Glyph height limits, G-buffer pixels.
+    range: (f32, f32),
+}
+
+impl LetterSizer {
+    /// Glyph height and anchor (G-buffer pixels) for an object whose
+    /// bounding sphere is `center`, `radius` (world).
+    fn place(&self, center: Vec3, radius: f32) -> [f32; 3] {
+        let c = self.view_proj * center.extend(1.0);
+        if c.w <= 1e-4 {
+            return [self.range.1, 0.0, 0.0];
+        }
+        // The sphere's height on screen, in pixels.
+        let height = 2.0 * radius * self.y_scale / c.w * self.size.1 * 0.5;
+        let glyph = (height * self.proportion).clamp(self.range.0, self.range.1);
+        let x = (c.x / c.w * 0.5 + 0.5) * self.size.0;
+        let y = (0.5 - c.y / c.w * 0.5) * self.size.1;
+        [glyph, x, y]
+    }
+}
+
 struct DrawCmd {
     mesh: MeshId,
     first_instance: u32,
     count: u32,
     double_sided: bool,
     texture: Option<TextureId>,
+    painted: bool,
+}
+
+/// Which draws a main pass issues.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Main {
+    All,
+    Solids,
+    Sprites,
 }
 
 /// GPU scene renderer. One per view; it owns its own device so it also
@@ -325,6 +375,9 @@ pub struct Gpu3D {
     targets: Option<Targets>,
     pipe_cull: wgpu::RenderPipeline,
     pipe_double: wgpu::RenderPipeline,
+    /// Depth only: painted surfaces in a hybrid frame's letters pass.
+    pipe_depth_cull: wgpu::RenderPipeline,
+    pipe_depth_double: wgpu::RenderPipeline,
     bind_layout: wgpu::BindGroupLayout,
     globals: wgpu::Buffer,
     lights_buf: wgpu::Buffer,
@@ -365,6 +418,32 @@ pub struct Gpu3D {
     glyph_atlas: GlyphAtlas,
     /// Draw surface glyphs in this frame's scene pass (pixel output only).
     glyph_pass: bool,
+    /// Uploading a hybrid frame: `GlyphMapping::Object` surfaces get
+    /// their glyphs.
+    hybrid_pass: bool,
+    /// `GlyphMapping::Object` glyph heights are kept within this range,
+    /// in output pixels (legible, and not one glyph over a whole wall).
+    pub letter_px: (f32, f32),
+    /// Brightness of painted surfaces (`Material::painted`) in a hybrid
+    /// frame: low keeps the ground dark under the strokes, as in the
+    /// reference look (letters and grass on near-black). 1 = as lit.
+    pub painted_light: f32,
+    /// Letters across each grid cell (and down it) in a hybrid frame
+    /// (set before `fit_hybrid`): 1 = the converter writes the grid's own
+    /// cells; 2 or more = it works on a finer grid whose letters are drawn
+    /// into the layer (the grid's cells are left as they are), so surfaces
+    /// and models get more letters. The finer letters keep the grid's
+    /// cell shape; the render is at least 2×4 pixels per letter.
+    pub fine_letters: u32,
+    /// The finer letter grid of this fit (columns, rows), when on.
+    fine_grid: Option<(u32, u32)>,
+    letters_pass: LettersPass,
+    /// The style's glyphs in the atlas: (glyph set pointer, first layer,
+    /// characters).
+    letter_glyphs: Option<(usize, u32, Vec<char>)>,
+    /// The picture's rectangle in the layer (`fit_hybrid_in`); `None` =
+    /// the whole layer.
+    place: Option<[f32; 4]>,
     /// Bumped whenever the G-buffer is rebuilt; the layer pass's bind
     /// groups follow it.
     targets_gen: u64,
@@ -552,9 +631,16 @@ impl Gpu3D {
         let vertex_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2];
         let instance_attrs = wgpu::vertex_attr_array![
             4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4,
-            8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Uint32
+            8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Uint32, 12 => Float32x3
         ];
-        let make = |cull: Option<wgpu::Face>| {
+        // `color`: false for the occluder twin (painted surfaces and
+        // surfaces with their own letters, in the letters pass of a hybrid
+        // frame): it writes only its depth, marked negative, so the letters
+        // behind it are hidden and the converter outlines it.
+        let make_with = |cull: Option<wgpu::Face>, color: bool| {
+            let writes = wgpu::ColorWrites::ALL;
+            let target =
+                |format: wgpu::TextureFormat| Some(wgpu::ColorTargetState { format, blend: None, write_mask: writes });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("ae scene"),
                 layout: Some(&layout),
@@ -577,9 +663,9 @@ impl Gpu3D {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs"),
+                    entry_point: Some(if color { "fs" } else { "fs_occluder" }),
                     compilation_options: Default::default(),
-                    targets: &[Some(gbuffer::COLOR_FORMAT.into()), Some(gbuffer::NORMAL_FORMAT.into())],
+                    targets: &[target(gbuffer::COLOR_FORMAT), target(gbuffer::NORMAL_FORMAT)],
                 }),
                 primitive: wgpu::PrimitiveState {
                     front_face: wgpu::FrontFace::Ccw,
@@ -589,7 +675,9 @@ impl Gpu3D {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: gbuffer::DEPTH_FORMAT,
                     depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    // Equal passes: painted surfaces are drawn again over
+                    // their own depth.
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -598,8 +686,11 @@ impl Gpu3D {
                 cache: None,
             })
         };
+        let make = |cull| make_with(cull, true);
         let pipe_cull = make(Some(wgpu::Face::Back));
         let pipe_double = make(None);
+        let pipe_depth_cull = make_with(Some(wgpu::Face::Back), false);
+        let pipe_depth_double = make_with(None, false);
         let (pipe_sprite, sprite_layout) = sprite_pipeline(&device, &bind_layout, &shadow_layout, &glyph_atlas.layout);
         let sprite_style_align = (device.limits().min_uniform_buffer_offset_alignment as u64)
             .max(std::mem::size_of::<SpriteStyleRaw>() as u64);
@@ -693,6 +784,7 @@ impl Gpu3D {
         let field_pass = field::FieldPass::new(&device, &queue, &light_globals_layout);
         let ascii = AsciiPass::new(&device);
         let layer_pass = LayerPass::new(&device);
+        let letters_pass = LettersPass::new(&device, &glyph_atlas.layout);
         let white = make_texture(&device, &queue, &tex_layout, &sampler, &Texture::solid(ae_raster::glam::Vec4::ONE));
         Self {
             device,
@@ -713,6 +805,8 @@ impl Gpu3D {
             targets: None,
             pipe_cull,
             pipe_double,
+            pipe_depth_cull,
+            pipe_depth_double,
             bind_layout,
             globals,
             lights_buf,
@@ -744,9 +838,17 @@ impl Gpu3D {
             winds: vec![Wind::default()],
             time: 0.0,
             layer_pass,
+            letters_pass,
             layer: None,
             glyph_atlas,
             glyph_pass: false,
+            hybrid_pass: false,
+            letter_px: (10.0, 72.0),
+            painted_light: 0.35,
+            place: None,
+            fine_letters: 1,
+            fine_grid: None,
+            letter_glyphs: None,
             targets_gen: 0,
             pipe_sprite,
             sprite_layout,
@@ -915,11 +1017,14 @@ impl Gpu3D {
     fn take_pipelines(&mut self, fresh: Gpu3D) {
         self.pipe_cull = fresh.pipe_cull;
         self.pipe_double = fresh.pipe_double;
+        self.pipe_depth_cull = fresh.pipe_depth_cull;
+        self.pipe_depth_double = fresh.pipe_depth_double;
         self.pipe_shadow = fresh.pipe_shadow;
         self.pipe_sprite = fresh.pipe_sprite;
         self.pipe_sprite_light = fresh.pipe_sprite_light;
         self.ascii.take_pipelines(fresh.ascii);
         self.layer_pass.take_pipelines(fresh.layer_pass);
+        self.letters_pass.take_pipelines(fresh.letters_pass);
         self.field_pass.take_pipelines(fresh.field_pass);
     }
 
@@ -953,6 +1058,8 @@ impl Gpu3D {
     /// [`Gpu3D::world_to_cell`]). For [`Gpu3D::render_layer`]: pass
     /// `Ctx::layer_px` and the whole screen rectangle.
     pub fn fit_pixels(&mut self, view: Rect, size: (u32, u32)) {
+        self.place = None;
+        self.fine_grid = None;
         self.out_size = (size.0.max(1), size.1.max(1));
         let scale = if self.render_scale.is_finite() { self.render_scale.clamp(0.25, 1.0) } else { 1.0 };
         let size = (
@@ -969,8 +1076,81 @@ impl Gpu3D {
         }
     }
 
+    /// Size for [`Gpu3D::render_hybrid`]: grid rectangle `view` shown over
+    /// `size` screen pixels. The render is a whole number of pixels per
+    /// cell (so the cells' letters and the strokes line up exactly), about
+    /// `render_scale` of the screen's; the layer stretches it back.
+    pub fn fit_hybrid(&mut self, view: Rect, size: (u32, u32)) {
+        self.place = None;
+        self.fit_hybrid_area(view, size);
+    }
+
+    /// [`Gpu3D::fit_hybrid`] for a `view` that is only part of a grid of
+    /// `grid` cells (a map area beside a sidebar) shown over `size` screen
+    /// pixels: the picture goes in the view's own rectangle of the layer,
+    /// under its cells, and the rest of the layer stays black.
+    pub fn fit_hybrid_in(&mut self, view: Rect, grid: (i32, i32), size: (u32, u32)) {
+        let (cw, ch) = (size.0 as f32 / grid.0.max(1) as f32, size.1 as f32 / grid.1.max(1) as f32);
+        let r = [view.x as f32 * cw, view.y as f32 * ch, view.w as f32 * cw, view.h as f32 * ch];
+        let area = ((r[2].round() as u32).max(1), (r[3].round() as u32).max(1));
+        self.fit_hybrid_area(view, area);
+        self.out_size = (size.0.max(1), size.1.max(1));
+        self.place = Some(r);
+    }
+
+    fn fit_hybrid_area(&mut self, view: Rect, size: (u32, u32)) {
+        self.out_size = (size.0.max(1), size.1.max(1));
+        let scale = if self.render_scale.is_finite() { self.render_scale.clamp(0.25, 1.0) } else { 1.0 };
+        let k = self.fine_letters.max(1);
+        let (cols, rows) = (view.w.max(1) as u32 * k, view.h.max(1) as u32 * k);
+        self.fine_grid = (k > 1).then_some((cols, rows));
+        // Fine letters follow the render scale too, down to 2 × 4 pixels
+        // a letter (the shape match then reads some pixels twice).
+        let least = if k > 1 { (2, 4) } else { (1, 1) };
+        let sx = ((self.out_size.0 as f32 * scale / cols as f32).round() as u32).max(least.0);
+        let sy = ((self.out_size.1 as f32 * scale / rows as f32).round() as u32).max(least.1);
+        let size = (cols * sx, rows * sy);
+        self.view = view;
+        self.sub = (sx, sy);
+        // A render pixel's width over its height on screen.
+        self.pixel_aspect = (self.out_size.0 as f32 / size.0 as f32) / (self.out_size.1 as f32 / size.1 as f32);
+        if size != self.size || self.targets.is_none() {
+            self.size = size;
+            self.targets = Some(Targets::new(&self.device, size));
+            self.targets_gen += 1;
+        }
+    }
+
     pub fn view(&self) -> Rect {
         self.view
+    }
+
+    /// The glyphs of `style` in the atlas (first layer, characters), added
+    /// the first time a style's set is seen. `None` if the atlas is full.
+    fn letter_glyphs(&mut self, style: &Style) -> Option<(u32, Vec<char>)> {
+        let (key, chars): (usize, Vec<char>) = match &style.glyphs {
+            Some(set) if style.mode == ae_raster::ascii::Mode::Shapes => {
+                (std::sync::Arc::as_ptr(set) as usize, set.entries().map(|e| e.0).filter(|&c| c != ' ').collect())
+            }
+            _ => (style.ramp.as_ptr() as usize, style.ramp.iter().copied().filter(|&c| c != ' ').collect()),
+        };
+        if let Some((k, first, c)) = &self.letter_glyphs
+            && *k == key
+            && *c == chars
+        {
+            return Some((*first, c.clone()));
+        }
+        let text: String = chars.iter().take(letters_pass::MAX_LETTERS).collect();
+        let id = self.glyph_atlas.add_set(&self.queue, &text, 0.0, false).ok()?;
+        let first = self.glyph_atlas.range(id)?.0;
+        let chars: Vec<char> = text.chars().collect();
+        self.letter_glyphs = Some((key, first, chars.clone()));
+        Some((first, chars))
+    }
+
+    /// Where the picture goes in the layer (x, y, w, h pixels).
+    fn place_px(&self) -> [f32; 4] {
+        self.place.unwrap_or([0.0, 0.0, self.out_size.0 as f32, self.out_size.1 as f32])
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -1050,6 +1230,20 @@ impl Gpu3D {
         self.sprite_lit_total += count;
     }
 
+    /// Sizes letters for `GlyphMapping::Object` this frame (`proportion`:
+    /// the material's glyph size).
+    fn letter_sizer(&self, proportion: f32) -> LetterSizer {
+        let aspect = self.aspect();
+        let px_scale = self.size.1 as f32 / self.place_px()[3].max(1.0);
+        LetterSizer {
+            view_proj: self.camera.view_proj(aspect),
+            y_scale: self.camera.projection(aspect).y_axis.y,
+            size: (self.size.0 as f32, self.size.1 as f32),
+            proportion,
+            range: (self.letter_px.0 * px_scale, self.letter_px.1.max(self.letter_px.0) * px_scale),
+        }
+    }
+
     /// Queue a mesh with a model transform.
     pub fn draw(&mut self, mesh: MeshId, model: Mat4, material: &Material) {
         self.draw_instanced(mesh, &[model], material);
@@ -1076,7 +1270,7 @@ impl Gpu3D {
                 }
             };
             let uv_world = uv_scale * ae_raster::glam::Vec2::new(stretch(uv_axes.0), stretch(uv_axes.1));
-            let px_scale = self.size.1 as f32 / self.out_size.1.max(1) as f32;
+            let px_scale = self.size.1 as f32 / self.place_px()[3].max(1.0);
             GlyphFit { first, count, aspect, uv_world, px_scale }
         });
         let layers = material.splat.map_or([None; 4], |s| {
@@ -1116,14 +1310,17 @@ impl Gpu3D {
         };
         self.materials.push(MaterialRaw::from(material, fit, layers));
         let first = self.instances.len() as u32;
+        let letters = material.glyphs.filter(|g| g.mapping == GlyphMapping::Object).map(|g| self.letter_sizer(g.size));
+        let (lo, hi) = ((bounds.0 + bounds.1) * 0.5, (bounds.1 - bounds.0).length() * 0.5);
         for m in models {
             let n = Mat3::from_mat4(*m).inverse().transpose();
             let c = |v: Vec3| [v.x, v.y, v.z, 0.0];
+            let scale = m.x_axis.length().max(m.y_axis.length()).max(m.z_axis.length());
             self.instances.push(InstanceRaw {
                 model: m.to_cols_array_2d(),
                 normal: [c(n.x_axis), c(n.y_axis), c(n.z_axis)],
                 material: mat,
-                _pad: [0; 3],
+                letters: letters.as_ref().map_or([0.0; 3], |l| l.place(m.transform_point3(lo), hi * scale)),
             });
         }
         self.stats.draws += 1;
@@ -1135,6 +1332,9 @@ impl Gpu3D {
             count: models.len() as u32,
             double_sided: material.double_sided,
             texture: material.texture,
+            // Behind the cells in a hybrid frame: painted, or letters of
+            // their own size.
+            painted: material.painted || material.glyphs.is_some_and(|g| g.mapping == GlyphMapping::Object),
         });
     }
 
@@ -1188,7 +1388,11 @@ impl Gpu3D {
                     self.rebuild_env();
                 }
                 let off = s.normal_offset * s.texel_world();
-                (s.view_proj(dir), [1.0, s.depth_bias(), off, s.strength], [i as f32, size as f32, s.fade.clamp(0.0, 1.0), 0.0])
+                (
+                    s.view_proj(dir),
+                    [1.0, s.depth_bias(), off, s.strength],
+                    [i as f32, size as f32, s.fade.clamp(0.0, 1.0), 0.0],
+                )
             }
             _ => (Mat4::IDENTITY, [0.0; 4], [0.0; 4]),
         };
@@ -1222,7 +1426,12 @@ impl Gpu3D {
             shadow2,
             fog,
             fog2,
-            glyph: [if self.glyph_pass { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            glyph: [
+                if self.glyph_pass { 1.0 } else { 0.0 },
+                if self.hybrid_pass { 1.0 } else { 0.0 },
+                if self.hybrid_pass { self.painted_light } else { 1.0 },
+                0.0,
+            ],
             time: [self.time, self.winds.len().min(MAX_WINDS) as f32, 0.0, 0.0],
             cluster,
             cluster2: [cluster2[0], cluster2[1], 0.0, 0.0],
@@ -1373,7 +1582,98 @@ impl Gpu3D {
             self.encode_shadow(encoder);
         }
         self.encode_sprite_light(encoder);
-        self.encode_main(encoder);
+        self.encode_main(encoder, Main::All);
+    }
+
+    /// Everything before the main pass: skinning, the field, particles,
+    /// shadows, sprite light.
+    fn encode_prep(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if let Some(pass) = &self.skin_pass {
+            pass.encode(encoder);
+        }
+        if self.field.is_some() {
+            self.field_pass.encode(encoder, &self.light_globals_bind);
+        }
+        if let Some(p) = &self.particle_pass {
+            p.encode(encoder);
+        }
+        if self.shadow.is_some() && self.shadow_target.0 > 1 {
+            self.encode_shadow(encoder);
+        }
+        self.encode_sprite_light(encoder);
+    }
+
+    /// Render the queued scene in two parts: the solids (meshes and models)
+    /// become glyphs in `grid`'s fitted view, one per cell, picked by shape
+    /// and light (`style`, as [`Gpu3D::render_ascii`]); the sprites (grass
+    /// fields, particles, glyph sprites) stay free strokes in the returned
+    /// layer, drawn behind the grid, hidden where a solid stands in front
+    /// of them. Fit with [`Gpu3D::fit_hybrid`]. Leave the view's cells
+    /// transparent (`Background::Keep`) so the strokes show between
+    /// letters; where a solid is, the layer is dark under its letters.
+    pub fn render_hybrid(&mut self, grid: &mut Grid, style: &Style) -> Result<Layer, String> {
+        self.hybrid_pass = true;
+        self.upload_frame();
+        self.hybrid_pass = false;
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.encode_prep(&mut encoder);
+        self.encode_main(&mut encoder, Main::Solids);
+        let letters_view = match self.fine_grid {
+            Some((c, r)) => Rect::new(0, 0, c as i32, r as i32),
+            None => self.view,
+        };
+        let fine = self.fine_grid.is_some().then(|| self.letter_glyphs(style)).flatten();
+        self.ascii.read_back = self.fine_grid.is_none();
+        let t = self.targets.as_ref().expect("fit_hybrid before rendering");
+        let n = self.ascii.encode(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &t.color_view,
+            &t.normal_view,
+            self.size,
+            self.pixel_aspect,
+            letters_view,
+            style,
+            true,
+        );
+        self.ascii.read_back = true;
+        self.encode_main(&mut encoder, Main::Sprites);
+        if self.layer.as_ref().is_none_or(|l| l.1.size != self.out_size) {
+            self.layer = Some(Layer::create(&self.device, self.out_size));
+        }
+        let (_, layer) = self.layer.as_ref().unwrap();
+        let t = self.targets.as_ref().unwrap();
+        self.layer_pass.encode(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &t.color_view,
+            (self.targets_gen, self.size),
+            &layer.view,
+            self.out_size,
+            self.place_px(),
+            self.bloom,
+        );
+        if let (Some(grid_size), Some((first, chars))) = (self.fine_grid, fine.as_ref()) {
+            self.letters_pass.encode(
+                &self.queue,
+                &mut encoder,
+                &layer.view,
+                self.out_size,
+                self.place_px(),
+                grid_size,
+                self.ascii.cells(),
+                &self.glyph_atlas.bind,
+                (*first, chars),
+            );
+        }
+        let layer = layer.clone();
+        self.queue.submit([encoder.finish()]);
+        if self.fine_grid.is_none() {
+            self.ascii.apply(&self.device, n, grid, self.view, style)?;
+        }
+        Ok(layer)
     }
 
     /// Light every sprite of the frame once (they need the shadow map).
@@ -1479,19 +1779,32 @@ impl Gpu3D {
         });
         pass.set_pipeline(&self.pipe_shadow);
         pass.set_bind_group(0, &self.bind, &[]);
-        self.draw_all(&mut pass, false);
+        self.draw_all(&mut pass, None);
     }
 
     /// Issue every queued draw (`main`: pick the cull pipeline per draw).
-    fn draw_all(&self, pass: &mut wgpu::RenderPass<'_>, main: bool) {
+    /// Every draw, in a main pass (`what`) or the shadow pass (`None`, its
+    /// pipeline already set).
+    fn draw_all(&self, pass: &mut wgpu::RenderPass<'_>, what: Option<Main>) {
         let stride = std::mem::size_of::<InstanceRaw>() as u64;
         for d in &self.draws {
             let Some(mesh) = self.mesh_ref(d.mesh) else { continue };
             if mesh.index_count == 0 {
                 continue;
             }
-            if main {
-                pass.set_pipeline(if d.double_sided { &self.pipe_double } else { &self.pipe_cull });
+            if let Some(what) = what {
+                // A hybrid frame: painted surfaces only hide in the letters
+                // pass, and show in the sprites pass (alone among solids).
+                let depth_only = what == Main::Solids && d.painted;
+                if what == Main::Sprites && !d.painted {
+                    continue;
+                }
+                pass.set_pipeline(match (depth_only, d.double_sided) {
+                    (false, false) => &self.pipe_cull,
+                    (false, true) => &self.pipe_double,
+                    (true, false) => &self.pipe_depth_cull,
+                    (true, true) => &self.pipe_depth_double,
+                });
             }
             let tex = d.texture.and_then(|t| self.textures.get(t.0 as usize)?.as_ref()).unwrap_or(&self.white);
             pass.set_bind_group(1, tex, &[]);
@@ -1503,9 +1816,12 @@ impl Gpu3D {
         }
     }
 
-    fn encode_main(&self, encoder: &mut wgpu::CommandEncoder) {
+    fn encode_main(&self, encoder: &mut wgpu::CommandEncoder, what: Main) {
         let t = self.targets.as_ref().expect("fit() before rendering");
         let c = self.clear;
+        // The sprites of a hybrid frame go over the solids' depth (kept) on
+        // a fresh color target (the solids became glyphs).
+        let keep = what == Main::Sprites;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ae scene"),
             color_attachments: &[
@@ -1523,14 +1839,17 @@ impl Gpu3D {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load: if keep { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) },
                         store: wgpu::StoreOp::Store,
                     },
                 }),
             ],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &t.depth_view,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                depth_ops: Some(wgpu::Operations {
+                    load: if keep { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(1.0) },
+                    store: wgpu::StoreOp::Store,
+                }),
                 stencil_ops: None,
             }),
             timestamp_writes: None,
@@ -1542,8 +1861,10 @@ impl Gpu3D {
         pass.set_bind_group(3, &self.glyph_atlas.bind, &[]);
         // Sprites first: grass is cheap to shade (lit per vertex) and hides
         // much of the ground, which the depth test then skips shading.
-        self.draw_sprites_pass(&mut pass);
-        self.draw_all(&mut pass, true);
+        if what != Main::Solids {
+            self.draw_sprites_pass(&mut pass);
+        }
+        self.draw_all(&mut pass, Some(what));
     }
 
     /// Render the queued scene and read the G-buffer back as a [`Raster`]
@@ -1582,6 +1903,7 @@ impl Gpu3D {
             (self.targets_gen, self.size),
             &layer.view,
             self.out_size,
+            self.place_px(),
             self.bloom,
         );
         self.queue.submit([encoder.finish()]);

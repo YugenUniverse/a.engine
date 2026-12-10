@@ -1,7 +1,7 @@
 //! Particles: short-lived glyphs that fly, fade and change shape.
 
 use std::f32::consts::TAU;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use ae_core::{Grid, Point, Rgba, Rng, pt};
 
@@ -104,7 +104,7 @@ struct Particle {
     vel: (f32, f32),
     age: f32,
     life: f32,
-    spec: Rc<ParticleSpec>,
+    spec: Arc<ParticleSpec>,
 }
 
 fn sample<T: Copy>(items: &[T], t: f32) -> Option<T> {
@@ -159,7 +159,7 @@ impl Particles {
 
     /// Emit `count` particles from the center of cell `at`.
     pub fn burst(&mut self, at: Point, count: usize, spec: &ParticleSpec, rng: &mut Rng) {
-        let spec = Rc::new(spec.clone());
+        let spec = Arc::new(spec.clone());
         for _ in 0..count {
             let a = rng.range_f32(spec.angle.0, spec.angle.1);
             let s = rng.range_f32(spec.speed.0, spec.speed.1);

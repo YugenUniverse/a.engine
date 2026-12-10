@@ -470,6 +470,13 @@ struct Scene {
 }
 
 struct Caravan {
+    /// Solids as letters, one per cell (the converter picks them by
+    /// shape and light), strokes and particles free behind them
+    /// (`y`: the painted look instead).
+    letters: bool,
+    /// Letters across each grid cell when `letters` is on (1 or 2).
+    fine: u32,
+    style: aengine::raster::Style,
     scene: Option<Scene>,
     error: Option<String>,
     sim: Sim,
@@ -502,6 +509,9 @@ impl Caravan {
         sim.add_fixed(((drive, lead).chain(), roll, spin, swing));
         sim.add_update((pace, flicker, footstep_dust));
         Self {
+            letters: true,
+            fine: 2,
+            style: aengine::raster::Style { exposure: 4.0, ..aengine::raster::Style::letters() },
             scene: None,
             error: None,
             sim,
@@ -654,6 +664,7 @@ impl Caravan {
                 ground,
                 Material {
                     field_lit: true,
+                    painted: true,
                     texture: Some(soil_tex),
                     uv_scale: Vec2::splat(LAND / 2.0),
                     splat: Some(terrain_layers),
@@ -674,6 +685,7 @@ impl Caravan {
                 road,
                 Material {
                     field_lit: true,
+                    painted: true,
                     texture: Some(road_tex),
                     uv_scale: Vec2::new(12.0, 1.0),
                     glyphs: look(dirt, 0.045, Vec3::ONE).glyphs.map(|g| SurfaceGlyphs {
@@ -1043,7 +1055,8 @@ impl Caravan {
 
     /// The 3D scene into a layer of `px` pixels covering `view` (also run
     /// headless by the benchmark in `tests/caravan_bench.rs`).
-    fn render(&mut self, view: Rect, px: (u32, u32)) -> Option<(aengine::gpu3d::Layer, WorldDraws)> {
+    fn render(&mut self, s: &mut Grid, view: Rect, px: (u32, u32)) -> Option<(aengine::gpu3d::Layer, WorldDraws)> {
+        let (letters, ascii) = (self.letters, self.style.clone());
         let follow = self.follow.then(|| self.cart_position()).flatten();
         let sc = self.scene.as_mut()?;
         let r = &mut sc.r;
@@ -1055,7 +1068,12 @@ impl Caravan {
             None => self.auto.scale(),
             Some(i) => RESOLUTIONS[i],
         };
-        r.fit_pixels(view, px);
+        if letters {
+            r.fine_letters = self.fine;
+            r.fit_hybrid(view, px);
+        } else {
+            r.fit_pixels(view, px);
+        }
         r.time = self.sim.time().elapsed() as f32;
         r.ambient = Vec3::new(0.08, 0.09, 0.15);
         r.winds = vec![Wind { strength: 0.2, ..Wind::default() }];
@@ -1079,7 +1097,7 @@ impl Caravan {
         r.lights.clear();
         r.begin(Vec3::new(0.01, 0.012, 0.03));
         let drawn = draw_world(&mut self.sim.world, r);
-        Some((r.render_layer(), drawn))
+        Some(((if letters { r.render_hybrid(s, &ascii).ok()? } else { r.render_layer() }), drawn))
     }
 
     fn set_interpolation(&mut self, on: bool) {
@@ -1247,6 +1265,14 @@ impl Game for Caravan {
         if ctx.pressed(Key::Char('o')) {
             self.fog = !self.fog;
         }
+        if ctx.pressed(Key::Char('y')) {
+            // Fine letters, then grid letters, then the painted look.
+            (self.letters, self.fine) = match (self.letters, self.fine) {
+                (true, 2) => (true, 1),
+                (true, _) => (false, 1),
+                _ => (true, 2),
+            };
+        }
         if ctx.pressed(Key::Char('r')) {
             self.resolution = match self.resolution {
                 None => Some(0),
@@ -1300,7 +1326,8 @@ impl Game for Caravan {
             return;
         }
         let Some(px) = ctx.layer_px() else { return };
-        let Some((layer, drawn)) = self.render(s.rect(), px) else { return };
+        let view = s.rect();
+        let Some((layer, drawn)) = self.render(s, view, px) else { return };
         ctx.set_backdrop(Some(layer));
 
         // Two lines: what's happening, then the keys with their settings.
@@ -1455,7 +1482,7 @@ mod bench {
             let t = Instant::now();
             c.orbit.yaw += 0.01;
             c.sim.frame(1.0 / 60.0);
-            c.render(Rect::new(0, 0, 240, 68), (1920, 1080));
+            c.render(&mut Grid::new(240, 68), Rect::new(0, 0, 240, 68), (1920, 1080));
             if f >= 10 {
                 cpu += t.elapsed().as_secs_f64() * 1e3;
             }

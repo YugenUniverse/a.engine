@@ -1,6 +1,8 @@
 //! A humanoid made in code: a rigged figure (hips, spine, chest, neck,
-//! head, arms, legs, feet) in a long striped robe, with idle, walk and run
-//! clips written as functions. A ready character for prototypes and
+//! head, arms, legs, feet) in a long striped robe, with idle, walk, run and
+//! attack clips written as functions. Proportions (head, ears, build) and
+//! a held weapon make other folk from the same rig: a goblin is a short,
+//! stocky one with a big head, long pointed ears and a club. A ready character for prototypes and
 //! examples, and a test of the rig pipeline on our own data.
 //!
 //! It faces +z, stands on y = 0, and is `height` tall. Walking keeps the
@@ -22,12 +24,58 @@ pub struct Humanoid {
     /// Height in world units (metres).
     pub height: f32,
     pub skin: Vec3,
-    pub hair: Vec3,
+    /// Hair (`None`: bald).
+    pub hair: Option<Vec3>,
+    pub eyes: Vec3,
     pub shirt: Vec3,
     /// The robe's two stripe colors (`None`: no robe).
     pub robe: Option<(Vec3, Vec3)>,
     pub trousers: Vec3,
     pub shoes: Vec3,
+    /// Head size (1 = human).
+    pub head: f32,
+    /// Pointed ears this long (in heights; 0 = none showing).
+    pub ears: f32,
+    /// Girth of body and limbs (1 = slim human, 1.3 = stocky).
+    pub build: f32,
+    /// In the right hand.
+    pub held: Option<Held>,
+}
+
+/// Something a [`Humanoid`] holds in its right hand, pointing forward.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Held {
+    Sword { blade: Vec3, hilt: Vec3 },
+    Club(Vec3),
+}
+
+/// Clip indices of a built [`Humanoid`].
+pub mod clips {
+    pub const IDLE: usize = 0;
+    pub const WALK: usize = 1;
+    pub const RUN: usize = 2;
+    /// A swing of the right arm (and what it holds), played once.
+    pub const ATTACK: usize = 3;
+}
+
+impl Humanoid {
+    /// A goblin: short, stocky, big-headed, long-eared, green, with a club.
+    pub fn goblin() -> Self {
+        Self {
+            height: 1.0,
+            skin: Vec3::new(0.38, 0.58, 0.25),
+            hair: None,
+            eyes: Vec3::new(0.95, 0.85, 0.2),
+            shirt: Vec3::new(0.42, 0.3, 0.18),
+            robe: None,
+            trousers: Vec3::new(0.3, 0.24, 0.16),
+            shoes: Vec3::new(0.2, 0.15, 0.1),
+            head: 1.45,
+            ears: 0.17,
+            build: 1.3,
+            held: Some(Held::Club(Vec3::new(0.45, 0.32, 0.2))),
+        }
+    }
 }
 
 impl Default for Humanoid {
@@ -35,11 +83,16 @@ impl Default for Humanoid {
         Self {
             height: 1.7,
             skin: Vec3::new(0.85, 0.68, 0.56),
-            hair: Vec3::new(0.85, 0.85, 0.82),
+            hair: Some(Vec3::new(0.85, 0.85, 0.82)),
+            eyes: Vec3::new(0.12, 0.1, 0.1),
             shirt: Vec3::new(0.62, 0.58, 0.66),
             robe: Some((Vec3::new(0.75, 0.42, 0.38), Vec3::new(0.86, 0.8, 0.72))),
             trousers: Vec3::new(0.3, 0.28, 0.34),
             shoes: Vec3::new(0.25, 0.18, 0.14),
+            head: 1.0,
+            ears: 0.0,
+            build: 1.0,
+            held: None,
         }
     }
 }
@@ -129,8 +182,10 @@ const RUN: Gait = Gait {
 };
 
 impl Humanoid {
-    /// The rigged figure with its clips: "Idle", "Walk", "Run".
+    /// The rigged figure with its clips: "Idle", "Walk", "Run", "Attack"
+    /// (see [`clips`]).
     pub fn build(&self) -> Model {
+        let g = self.build.max(0.3);
         let h = self.height.max(1e-3);
         let mut rig = Rig::new();
         let p = |x: f32, y: f32, z: f32| Vec3::new(x, y, z) * h;
@@ -202,7 +257,7 @@ impl Humanoid {
             .map(|v| v * h),
             20,
         );
-        torso.transform(Mat4::from_scale(Vec3::new(1.0, 1.0, 0.62)));
+        torso.transform(Mat4::from_scale(Vec3::new(g, 1.0, 0.62 * g)));
         rig.part("torso", paint(torso, self.shirt), cloth, &[hips, spine, chest, neck], 0.07 * h);
         rig.part(
             "neck",
@@ -211,23 +266,56 @@ impl Humanoid {
             &[chest, neck, head],
             0.03 * h,
         );
-        let mut skull = Mesh::sphere(0.062 * h, 16, 12);
-        skull.transform(Mat4::from_translation(p(0.0, 0.935, 0.006)) * Mat4::from_scale(Vec3::new(0.92, 1.12, 1.0)));
+        // A bigger head grows up from the neck, not into it.
+        let hs = self.head.max(0.3);
+        let head_at = |y: f32, z: f32| p(0.0, 0.88 + (y - 0.88) * hs, z * hs);
+        let mut skull = Mesh::sphere(0.062 * h * hs, 16, 12);
+        skull.transform(Mat4::from_translation(head_at(0.935, 0.006)) * Mat4::from_scale(Vec3::new(0.92, 1.12, 1.0)));
         rig.part_rigid("head", paint(skull, self.skin), cloth, head);
         // Hair: a cap set back over the crown, the face left bare.
-        let mut hair = Mesh::sphere(0.066 * h, 16, 12);
-        hair.transform(Mat4::from_translation(p(0.0, 0.952, -0.012)) * Mat4::from_scale(Vec3::new(0.97, 1.05, 1.0)));
-        rig.part_rigid("hair", paint(hair, self.hair), cloth, head);
+        if let Some(color) = self.hair {
+            let mut hair = Mesh::sphere(0.066 * h * hs, 16, 12);
+            hair.transform(
+                Mat4::from_translation(head_at(0.952, -0.012)) * Mat4::from_scale(Vec3::new(0.97, 1.05, 1.0)),
+            );
+            rig.part_rigid("hair", paint(hair, color), cloth, head);
+        }
+        // Eyes: two glossy beads on the face.
+        let glossy = Material { specular: 0.9, shininess: 50.0, ..cloth };
+        for s in [1.0, -1.0] {
+            let mut eye = Mesh::sphere(0.011 * h * hs, 8, 6);
+            eye.transform(Mat4::from_translation(head_at(0.945, 0.0) + Vec3::new(0.022 * s, 0.0, 0.056) * h * hs));
+            rig.part_rigid("eye", paint(eye, self.eyes), glossy, head);
+        }
+        if self.ears > 0.0 {
+            // Pointed ears: cones out to the sides, tipped up and back.
+            for s in [1.0, -1.0] {
+                let len = self.ears * h;
+                let mut ear =
+                    Mesh::lathe(&[Vec2::new(0.0, 0.0), Vec2::new(0.028 * h * hs, 0.0), Vec2::new(0.0, len)], 8);
+                ear.transform(Mat4::from_scale(Vec3::new(1.0, 1.0, 0.45)));
+                let out = Quat::from_rotation_arc(Vec3::Y, Vec3::new(s, 0.45, -0.35).normalize());
+                let at = head_at(0.94, -0.005) + Vec3::X * s * 0.052 * h * hs;
+                ear.transform(Mat4::from_translation(at) * Mat4::from_quat(out));
+                rig.part_rigid("ear", paint(ear, self.skin), cloth, head);
+            }
+        }
         for side in 0..2 {
             let s = if side == 0 { 1.0 } else { -1.0 };
-            let arm = limb(p(0.125 * s, 0.83, 0.0), p(0.16 * s, 0.455, 0.0), &[0.036, 0.03, 0.026, 0.022], h);
+            let arm =
+                limb(p(0.125 * s, 0.83, 0.0), p(0.16 * s, 0.455, 0.0), &[0.036, 0.03, 0.026, 0.022].map(|r| r * g), h);
             rig.part("arm", paint(arm, self.shirt), cloth, &[chest, k.upper_arm[side], k.forearm[side]], 0.035 * h);
             let mut hand = Mesh::sphere(0.024 * h, 10, 8);
             hand.transform(
                 Mat4::from_translation(p(0.163 * s, 0.425, 0.0)) * Mat4::from_scale(Vec3::new(0.7, 1.35, 1.0)),
             );
             rig.part_rigid("hand", paint(hand, self.skin), cloth, k.hand[side]);
-            let leg = limb(p(0.05 * s, 0.5, 0.0), p(0.06 * s, 0.04, 0.0), &[0.052, 0.047, 0.04, 0.035, 0.03], h);
+            let leg = limb(
+                p(0.05 * s, 0.5, 0.0),
+                p(0.06 * s, 0.04, 0.0),
+                &[0.052, 0.047, 0.04, 0.035, 0.03].map(|r| r * g),
+                h,
+            );
             rig.part("leg", paint(leg, self.trousers), cloth, &[hips, k.thigh[side], k.shin[side]], 0.05 * h);
             let foot = limb(p(0.06 * s, 0.03, -0.025), p(0.06 * s, 0.02, 0.11), &[0.03, 0.034, 0.028], h);
             rig.part("foot", paint(foot, self.shoes), cloth, &[k.shin[side], k.foot[side]], 0.02 * h);
@@ -261,11 +349,33 @@ impl Humanoid {
             rig.part("robe", robe, robe_mat, &[hips, k.thigh[0], k.thigh[1]], 0.09 * h);
         }
 
+        // What the right hand holds, pointing forward from the fist.
+        let fist = p(-0.163, 0.425, 0.0);
+        match self.held {
+            Some(Held::Sword { blade, hilt }) => {
+                let mut b = Mesh::cube(1.0);
+                b.transform(Mat4::from_translation(fist + p(0.0, 0.0, 0.27)) * Mat4::from_scale(p(0.008, 0.035, 0.42)));
+                let metal = Material { specular: 0.8, shininess: 40.0, ..cloth };
+                rig.part_rigid("blade", paint(b, blade), metal, k.hand[1]);
+                let mut guard = Mesh::cube(1.0);
+                guard.transform(
+                    Mat4::from_translation(fist + p(0.0, 0.0, 0.05)) * Mat4::from_scale(p(0.02, 0.1, 0.018)),
+                );
+                rig.part_rigid("guard", paint(guard, hilt), cloth, k.hand[1]);
+            }
+            Some(Held::Club(wood)) => {
+                let club = limb(fist + p(0.0, -0.01, 0.0), fist + p(0.0, 0.05, 0.36), &[0.016, 0.024, 0.04, 0.045], h);
+                rig.part_rigid("club", paint(club, wood), cloth, k.hand[1]);
+            }
+            None => {}
+        }
+
         let mut model = rig.build();
         let idle = model.clip("Idle", 4.0, 20.0, |t, pose| idle(pose, &k, t / 4.0));
         let walk = model.clip("Walk", WALK.cycle, 30.0, |t, pose| gait(pose, &model, &k, &WALK, t / WALK.cycle, h));
         let run = model.clip("Run", RUN.cycle, 40.0, |t, pose| gait(pose, &model, &k, &RUN, t / RUN.cycle, h));
-        model.animations = vec![idle, walk, run];
+        let attack = model.clip("Attack", 0.55, 40.0, |t, pose| attack(pose, &k, t / 0.55));
+        model.animations = vec![idle, walk, run, attack];
         model
     }
 }
@@ -273,7 +383,7 @@ impl Humanoid {
 /// A rounded tube from `a` to `b`, its radius (in heights) going through
 /// `radii` along the way, with rings every few centimetres so it bends
 /// smoothly.
-fn limb(a: Vec3, b: Vec3, radii: &[f32], h: f32) -> Mesh {
+pub(crate) fn limb(a: Vec3, b: Vec3, radii: &[f32], h: f32) -> Mesh {
     let len = a.distance(b);
     let rings = ((len / (0.02 * h)).ceil() as usize).max(2);
     let radius = |t: f32| {
@@ -327,6 +437,32 @@ fn idle(pose: &mut Pose, k: &Skeleton, u: f32) {
         );
         pose.rotate(k.forearm[side].0, x(-0.2));
     }
+}
+
+/// A swing of the right arm: wind up over the shoulder, strike down and
+/// forward, the chest turning into it, then back.
+fn attack(pose: &mut Pose, k: &Skeleton, u: f32) {
+    let ease = |x: f32| x * x * (3.0 - 2.0 * x);
+    // How far up the arm is (1 = raised high), and how far into the strike.
+    let (raise, strike) = if u < 0.35 {
+        (ease(u / 0.35), 0.0)
+    } else if u < 0.55 {
+        let v = ease((u - 0.35) / 0.2);
+        (1.0 - v, v)
+    } else {
+        (0.0, 1.0 - ease((u - 0.55) / 0.45))
+    };
+    let r = 1;
+    pose.rotate(k.upper_arm[r].0, x(-2.5 * raise - 1.0 * strike) * Quat::from_rotation_z(-0.25 * raise));
+    pose.rotate(k.forearm[r].0, x(-0.9 * raise - 0.2 * strike));
+    pose.rotate(k.chest.0, Quat::from_rotation_y(0.35 * raise - 0.3 * strike));
+    pose.rotate(k.spine.0, x(-0.06 * raise + 0.18 * strike));
+    pose.rotate(k.head.0, x(0.1 * strike));
+    // The left arm balances.
+    pose.rotate(k.upper_arm[0].0, x(0.3 * strike - 0.2 * raise) * Quat::from_rotation_z(0.2 * (raise + strike)));
+    // Step into it.
+    pose.rotate(k.thigh[1].0, x(-0.3 * strike));
+    pose.rotate(k.shin[1].0, x(0.2 * strike));
 }
 
 /// One leg at phase `p` (0..1) of the cycle: (thigh swing forward, knee
@@ -406,9 +542,9 @@ mod tests {
         let f = Humanoid::default();
         let m = f.build();
         assert_eq!(m.nodes.len(), BONES.len() + 1);
-        // Parts sharing a material are one primitive (one draw): the body
-        // and the two-sided robe.
-        assert_eq!(m.meshes[0].primitives.len(), 2);
+        // Parts sharing a material are one primitive (one draw): the body,
+        // the glossy eyes and the two-sided robe.
+        assert_eq!(m.meshes[0].primitives.len(), 3);
         for b in BONES {
             assert!(m.node(b).is_some(), "{b}");
         }
@@ -421,7 +557,7 @@ mod tests {
         let (back, front) = feet.iter().fold((f32::MAX, f32::MIN), |(l, h), &z| (l.min(z), h.max(z)));
         assert!(front > 0.15 && back > -0.12, "feet from z {back} to {front}");
         let names: Vec<&str> = m.animations.iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(names, ["Idle", "Walk", "Run"]);
+        assert_eq!(names, ["Idle", "Walk", "Run", "Attack"]);
     }
 
     #[test]

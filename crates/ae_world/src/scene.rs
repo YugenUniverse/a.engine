@@ -100,6 +100,12 @@ impl SceneRegistry {
         r.register::<FieldPusher>("FieldPusher");
         r.register::<Hidden>("Hidden");
         r.register::<crate::ground::OnGround>("OnGround");
+        r.register::<crate::grid::GridPos>("GridPos");
+        r.register::<crate::grid::GridGlyph>("GridGlyph");
+        r.register::<crate::grid::BlocksMove>("BlocksMove");
+        r.register::<crate::grid::BlocksSight>("BlocksSight");
+        r.register::<crate::grid::GridLight>("GridLight");
+        r.register::<crate::grid::Viewer>("Viewer");
         r
     }
 

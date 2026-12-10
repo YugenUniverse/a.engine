@@ -4,7 +4,8 @@
 // conversion).
 
 struct Params {
-    p: vec4<f32>,   // x = bloom strength (0 = off), yz = output size
+    p: vec4<f32>,      // x = bloom strength (0 = off), yz = output size
+    place: vec4<f32>,  // the picture's rectangle in the layer (x, y, w, h px)
 };
 
 @group(0) @binding(0) var src: texture_2d<f32>;
@@ -23,7 +24,10 @@ fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // At the same size this lands on texel centers: an exact copy.
-    let uv = pos.xy / u.p.yz;
+    let uv = (pos.xy - u.place.xy) / u.place.zw;
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
     var c = textureSampleLevel(src, samp, uv, 0.0).rgb;
     if (u.p.x > 0.0) {
         c = c + textureSampleLevel(bloom, samp, uv, 0.0).rgb * u.p.x;

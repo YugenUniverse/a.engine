@@ -106,7 +106,12 @@ fn main() {
     let sc = scene(0.0);
     let ids: Vec<_> = sc.iter().map(|(m, _, _)| gpu.upload(m)).collect();
     let set = gpu.add_glyph_set(" .:-=+*#%@").unwrap();
-    let cases = [((960, 540), false, false), ((1920, 1080), false, false), ((1920, 1080), true, false), ((1920, 1080), true, true)];
+    let cases = [
+        ((960, 540), false, false),
+        ((1920, 1080), false, false),
+        ((1920, 1080), true, false),
+        ((1920, 1080), true, true),
+    ];
     for ((w, h), glyphs, bloom) in cases {
         gpu.fit_pixels(Rect::new(0, 0, 240, 135), (w, h));
         gpu.bloom = bloom.then(ae_gpu3d::Bloom::default);

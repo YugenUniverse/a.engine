@@ -11,12 +11,14 @@ pub mod assets;
 pub mod humanoid;
 pub mod model;
 pub mod player;
+pub mod quadruped;
 pub mod rig;
 
 pub use anim::{Pose, Stride, skin_mesh};
 pub use assets::{Asset, AssetEvent, AssetEventKind, AssetId, Assets, Handle, LoadState};
-pub use humanoid::Humanoid;
+pub use humanoid::{Held, Humanoid};
 pub use player::{FiredEvent, Mask, Play, Player};
+pub use quadruped::{Ears, Quadruped};
 pub use rig::{Bone, Rig};
 
 pub use model::{

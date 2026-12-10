@@ -81,6 +81,13 @@ struct Scene {
 }
 
 struct Viewer {
+    /// Solids as letters, one per cell (the converter picks them by
+    /// shape and light), strokes and particles free behind them
+    /// (`y`: the painted look instead).
+    letters: bool,
+    /// Letters across each grid cell when `letters` is on (1 or 2).
+    fine: u32,
+    style: aengine::raster::Style,
     path: String,
     model: Option<Model>,
     /// The model file, loading in the background and reloading when it
@@ -139,6 +146,9 @@ impl Viewer {
         let mut camera = Follow::new(orbit);
         camera.lag = 0.25;
         let mut v = Self {
+            letters: true,
+            fine: 2,
+            style: aengine::raster::Style { exposure: 4.5, ..aengine::raster::Style::letters() },
             path,
             model: None,
             assets: Assets::new(".").hot_reload(true),
@@ -365,6 +375,14 @@ impl Game for Viewer {
         if ctx.pressed(Key::Tab) && clips > 0 {
             self.set_clip((self.clip + 1) % clips);
         }
+        if ctx.pressed(Key::Char('y')) {
+            // Fine letters, then grid letters, then the painted look.
+            (self.letters, self.fine) = match (self.letters, self.fine) {
+                (true, 2) => (true, 1),
+                (true, _) => (false, 1),
+                _ => (true, 2),
+            };
+        }
         if ctx.pressed(Key::Char('r')) {
             self.scale_pick = match self.scale_pick {
                 None => Some(0),
@@ -480,7 +498,8 @@ impl Game for Viewer {
             return;
         }
         let Some(px) = ctx.layer_px() else { return };
-        let Some(layer) = self.render(s.rect(), px) else { return };
+        let view = s.rect();
+        let Some(layer) = self.render(s, view, px) else { return };
         ctx.set_backdrop(Some(layer));
         let Some(m) = &self.model else { return };
         let clips: Vec<String> = m
@@ -536,7 +555,8 @@ impl Game for Viewer {
 }
 
 impl Viewer {
-    fn render(&mut self, view: Rect, px: (u32, u32)) -> Option<aengine::gpu3d::Layer> {
+    fn render(&mut self, s: &mut Grid, view: Rect, px: (u32, u32)) -> Option<aengine::gpu3d::Layer> {
+        let (letters, ascii) = (self.letters, self.style.clone());
         let model = self.model.as_ref()?;
         let foxes = PACKS[self.pack];
         let poses: Vec<(Pose, (Vec3, Vec3))> =
@@ -561,7 +581,12 @@ impl Viewer {
             None => self.auto.scale(),
             Some(i) => SCALES[i],
         };
-        r.fit_pixels(view, px);
+        if letters {
+            r.fine_letters = self.fine;
+            r.fit_hybrid(view, px);
+        } else {
+            r.fit_pixels(view, px);
+        }
         r.time = self.t;
         r.winds = vec![Wind { strength: 0.25, ..Wind::default() }];
         r.lights =
@@ -591,6 +616,7 @@ impl Viewer {
             &Material {
                 specular: 0.0,
                 field_lit: true,
+                painted: true,
                 glyphs: Some(sg(sc.soil, 0.1).jitter(1.5).colors(Vec3::splat(1.3), Vec3::splat(0.35))),
                 ..Material::color(Vec3::new(0.16, 0.24, 0.12))
             },
@@ -629,7 +655,7 @@ impl Viewer {
         r.draw_particles(flame, &SpriteStyle::glow(sc.sparks));
         r.draw_particles(embers, &SpriteStyle::glow(sc.sparks));
         r.draw_particles(flies, &SpriteStyle::glow(sc.motes));
-        Some(r.render_layer())
+        Some(if letters { r.render_hybrid(s, &ascii).ok()? } else { r.render_layer() })
     }
 }
 

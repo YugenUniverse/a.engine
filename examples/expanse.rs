@@ -201,6 +201,13 @@ struct Scene {
 }
 
 struct Expanse {
+    /// Solids as letters, one per cell (the converter picks them by
+    /// shape and light), strokes and particles free behind them
+    /// (`y`: the painted look instead).
+    letters: bool,
+    /// Letters across each grid cell when `letters` is on (1 or 2).
+    fine: u32,
+    style: aengine::raster::Style,
     scene: Option<Scene>,
     error: Option<String>,
     sim: Sim,
@@ -220,6 +227,9 @@ impl Expanse {
     fn new() -> Self {
         let start = start();
         Self {
+            letters: true,
+            fine: 2,
+            style: aengine::raster::Style { exposure: 5.5, ..aengine::raster::Style::letters() },
             scene: None,
             error: None,
             sim: Sim::new(),
@@ -279,6 +289,7 @@ impl Expanse {
                 ..SurfaceGlyphs::new(grass, 0.35).jitter(3.0).colors(Vec3::splat(1.5), Vec3::splat(0.5))
             }),
             specular: 0.0,
+            painted: true,
             ..Material::default()
         };
         let field: Arc<dyn HeightField> = Arc::new(land);
@@ -348,7 +359,8 @@ impl Expanse {
     }
 
     /// Stream, light and draw into a layer of `px` pixels over `view`.
-    fn render(&mut self, view: Rect, px: (u32, u32)) -> Option<(aengine::gpu3d::Layer, usize)> {
+    fn render(&mut self, s: &mut Grid, view: Rect, px: (u32, u32)) -> Option<(aengine::gpu3d::Layer, usize)> {
+        let (letters, ascii) = (self.letters, self.style.clone());
         let sc = self.scene.as_mut()?;
         self.stats = sc.stream.update(&mut self.sim.world, &mut sc.r, self.fly.position);
         let r = &mut sc.r;
@@ -358,7 +370,12 @@ impl Expanse {
             None => self.auto.scale(),
             Some(i) => RESOLUTIONS[i],
         };
-        r.fit_pixels(view, px);
+        if letters {
+            r.fine_letters = self.fine;
+            r.fit_hybrid(view, px);
+        } else {
+            r.fit_pixels(view, px);
+        }
         r.time = self.sim.time().elapsed() as f32;
         r.ambient = Vec3::new(0.13, 0.14, 0.22);
         r.bloom = Some(Bloom { threshold: 0.55, radius: 0.04, strength: 1.6 });
@@ -378,7 +395,7 @@ impl Expanse {
         }];
         r.begin(Vec3::new(0.01, 0.012, 0.03));
         let drawn = draw_world(&mut self.sim.world, r);
-        Some((r.render_layer(), drawn.lights))
+        Some(((if letters { r.render_hybrid(s, &ascii).ok()? } else { r.render_layer() }), drawn.lights))
     }
 }
 
@@ -407,6 +424,14 @@ impl Game for Expanse {
             && let Some(sc) = &mut self.scene
         {
             sc.r.cull = !sc.r.cull;
+        }
+        if ctx.pressed(Key::Char('y')) {
+            // Fine letters, then grid letters, then the painted look.
+            (self.letters, self.fine) = match (self.letters, self.fine) {
+                (true, 2) => (true, 1),
+                (true, _) => (false, 1),
+                _ => (true, 2),
+            };
         }
         if ctx.pressed(Key::Char('r')) {
             self.resolution = match self.resolution {
@@ -466,7 +491,8 @@ impl Game for Expanse {
             return;
         }
         let Some(px) = ctx.layer_px() else { return };
-        let Some((layer, lights)) = self.render(s.rect(), px) else { return };
+        let view = s.rect();
+        let Some((layer, lights)) = self.render(s, view, px) else { return };
         ctx.set_backdrop(Some(layer));
         let Some(sc) = &self.scene else { return };
         let st = sc.r.stats;
@@ -550,7 +576,7 @@ mod bench {
             e.tour(1.0 / 60.0);
             e.sim.frame(1.0 / 60.0);
             e.light_nearest();
-            e.render(view, (640, 360));
+            e.render(&mut Grid::new(view.w, view.h), view, (640, 360));
         }
         let st = e.scene.as_ref().unwrap().r.stats;
         assert!(e.stats.loaded > 100, "{:?}", e.stats);
@@ -577,7 +603,7 @@ mod bench {
             e.tour(1.0 / 60.0);
             e.sim.frame(1.0 / 60.0);
             e.light_nearest();
-            e.render(Rect::new(0, 0, 240, 68), (1920, 1080));
+            e.render(&mut Grid::new(240, 68), Rect::new(0, 0, 240, 68), (1920, 1080));
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let r = &e.scene.as_ref().unwrap().r;
@@ -588,9 +614,22 @@ mod bench {
     #[test]
     #[ignore]
     fn frame_time() {
-        for (name, cull) in [("everything", true), ("no culling", false)] {
+        // (name, culling, letters, fine letters); `AE_BENCH_ONLY` picks by name.
+        let only = std::env::var("AE_BENCH_ONLY").unwrap_or_default();
+        for (name, cull, letters, fine) in [
+            ("fine letters", true, true, 2),
+            ("grid letters", true, true, 1),
+            ("painted", true, false, 1),
+            ("no culling", false, true, 2),
+        ] {
+            if !only.is_empty() && !name.contains(only.as_str()) {
+                continue;
+            }
             let Some(mut e) = scene() else { return };
             e.scene.as_mut().unwrap().r.cull = cull;
+            (e.letters, e.fine) = (letters, fine);
+            // `AE_BENCH_RES`: an index into RESOLUTIONS (0 = 100%).
+            e.resolution = Some(std::env::var("AE_BENCH_RES").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
             let view = Rect::new(0, 0, 240, 68);
             let frames = 240;
             let mut start = Instant::now();
@@ -602,7 +641,7 @@ mod bench {
                 e.tour(1.0 / 60.0);
                 e.sim.frame(1.0 / 60.0);
                 e.light_nearest();
-                e.render(view, (1920, 1080));
+                e.render(&mut Grid::new(view.w, view.h), view, (1920, 1080));
             }
             e.scene.as_ref().unwrap().r.wait();
             let ms = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;

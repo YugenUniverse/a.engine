@@ -28,6 +28,9 @@ const BLOOM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Params {
     p: [f32; 4],
+    /// The layer pass: where the picture goes in the layer (x, y, w, h
+    /// pixels); the rest of the layer is black.
+    place: [f32; 4],
 }
 
 struct Sized {
@@ -118,7 +121,12 @@ fn fullscreen(
     })
 }
 
-fn pass(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, pipe: &wgpu::RenderPipeline, bind: &wgpu::BindGroup) {
+fn pass(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    pipe: &wgpu::RenderPipeline,
+    bind: &wgpu::BindGroup,
+) {
     let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("ae layer pass"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -277,16 +285,21 @@ impl LayerPass {
         key: (u64, (u32, u32)),
         target: &wgpu::TextureView,
         out: (u32, u32),
+        place: [f32; 4],
         bloom: Option<Bloom>,
     ) {
         self.ensure(device, color, key);
         let s = self.sized.as_ref().unwrap();
         let strength = bloom.map_or(0.0, |b| b.strength.max(0.0));
-        queue.write_buffer(&self.layer_params, 0, bytemuck::bytes_of(&Params { p: [strength, out.0 as f32, out.1 as f32, 0.0] }));
+        queue.write_buffer(
+            &self.layer_params,
+            0,
+            bytemuck::bytes_of(&Params { p: [strength, out.0 as f32, out.1 as f32, 0.0], place }),
+        );
         if let Some(b) = bloom.filter(|_| strength > 0.0) {
             let sigma = (b.radius * key.1.1 as f32 / DOWN as f32 / 2.0).max(0.5);
             let taps = (sigma * 2.5).ceil().min(48.0);
-            let p = Params { p: [b.threshold, sigma, taps, DOWN as f32] };
+            let p = Params { p: [b.threshold, sigma, taps, DOWN as f32], place: [0.0; 4] };
             queue.write_buffer(&self.bloom_params, 0, bytemuck::bytes_of(&p));
             pass(encoder, &s.a_view, &self.pipe_extract, &s.extract);
             pass(encoder, &s.b_view, &self.pipe_blur_x, &s.blur_x);

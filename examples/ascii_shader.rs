@@ -23,8 +23,8 @@ use aengine::gpu3d::{Bloom, Gpu3D, MeshId};
 use aengine::prelude::*;
 use aengine::raster::glam::{Mat4, Vec2, Vec3, Vec4};
 use aengine::raster::{
-    Background, Camera3D, ColorStyle, Fog, Glow, GlyphMapping, GlyphSet, GlyphSetId, Light, Material, Mesh, Mode, Orbit, Projection,
-    Renderer3D, Shadow, Style, SurfaceGlyphs, Texture, TextureId, ascii,
+    Background, Camera3D, ColorStyle, Fog, Glow, GlyphMapping, GlyphSet, GlyphSetId, Light, Material, Mesh, Mode,
+    Orbit, Projection, Renderer3D, Shadow, Style, SurfaceGlyphs, Texture, TextureId, ascii,
 };
 
 struct Object {

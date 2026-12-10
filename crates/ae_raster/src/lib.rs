@@ -16,16 +16,18 @@ pub mod names;
 pub mod picture;
 pub mod render;
 pub mod terrain;
+pub mod texgen;
 pub mod texture;
 
 pub use ascii::{Background, ColorStyle, Glow, GlyphSet, History, Mode, Stability, Style};
 pub use camera::{Camera3D, FlyCam, Follow, Orbit, Projection, Ray};
 pub use glam;
-pub use serde;
 pub use lighting::{Fog, Shadow, ShadowMap};
 pub use mesh::{Mesh, Vertex};
 pub use render::{
-    FieldSurface, GlyphMapping, GlyphSetId, Light, Material, Raster, Renderer3D, Splat, SplatLayer, Stats, SurfaceGlyphs,
+    FieldSurface, GlyphMapping, GlyphSetId, Light, Material, Raster, Renderer3D, Splat, SplatLayer, Stats,
+    SurfaceGlyphs,
 };
+pub use serde;
 pub use terrain::{HeightField, Heightmap, chunk_mesh, smooth_band, splat_color};
 pub use texture::{Texture, TextureId};

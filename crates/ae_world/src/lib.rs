@@ -26,23 +26,30 @@
 //! assert!((at - Vec3::new(0.5, 1.0, 0.0)).length() < 0.02);
 //! ```
 
+pub mod grid;
+pub mod grid_art;
 pub mod ground;
 pub mod render;
 pub mod scene;
+mod sim;
 pub mod spatial;
 pub mod stream;
-mod sim;
 mod time;
 mod transform;
 
 pub use ae_raster::glam;
 pub use ae_raster::serde;
 pub use bevy_ecs;
+pub use grid::{
+    BlocksMove, BlocksSight, GridGlyph, GridIndex, GridLight, GridLighting, GridMap, GridParticles, GridPos, GridSpace,
+    GridStyle, Tile, Viewer, draw_grid, passable,
+};
+pub use grid_art::{Clip, GridArt, GridSlide, GridSprite, SpriteSheet, TileSpot, art, art_bg, draw_grid_art};
 pub use ground::{OnGround, Terrain};
 pub use scene::{Prefab, SceneError, SceneRegistry};
+pub use sim::Sim;
 pub use spatial::{Indexed, SpatialIndex};
 pub use stream::{ChunkLod, StreamStats, TerrainChunk, TerrainStream};
-pub use sim::Sim;
 pub use time::Time;
 pub use transform::{GlobalTransform, Interpolated, Transform, propagate, remember_previous, world_transform};
 
@@ -51,11 +58,18 @@ pub mod prelude {
     // `bevy_ecs` crate: in scope through the prelude, games need no
     // dependency of their own.
     pub use crate::bevy_ecs;
+    pub use crate::grid::{
+        BlocksMove, BlocksSight, GridGlyph, GridIndex, GridLight, GridLighting, GridMap, GridParticles, GridPos,
+        GridSpace, GridStyle, Tile, Viewer, draw_grid, passable,
+    };
+    pub use crate::grid_art::{
+        Clip, GridArt, GridSlide, GridSprite, SpriteSheet, TileSpot, art, art_bg, draw_grid_art,
+    };
+    pub use crate::ground::{OnGround, Terrain};
     pub use crate::render::{
         AnimationEvent, Animator, AsciiSpriteDraw, FieldPusher, Hidden, LightSource, MeshDraw, ModelDraw,
         ParticleSource, SpriteFieldDraw, draw_world,
     };
-    pub use crate::ground::{OnGround, Terrain};
     pub use crate::scene::{Prefab, SceneRegistry};
     pub use crate::spatial::{Indexed, SpatialIndex};
     pub use crate::{GlobalTransform, Interpolated, Sim, Time, Transform};

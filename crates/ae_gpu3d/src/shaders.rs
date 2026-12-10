@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::Gpu3D;
 
 /// Every shader file, built in.
-const EMBEDDED: [(&str, &str); 8] = [
+const EMBEDDED: [(&str, &str); 9] = [
     ("scene.wgsl", include_str!("scene.wgsl")),
     ("sprites.wgsl", include_str!("sprites.wgsl")),
     ("field.wgsl", include_str!("field.wgsl")),
@@ -25,11 +25,12 @@ const EMBEDDED: [(&str, &str); 8] = [
     ("ascii.wgsl", include_str!("ascii.wgsl")),
     ("layer.wgsl", include_str!("layer.wgsl")),
     ("bloom.wgsl", include_str!("bloom.wgsl")),
+    ("letters.wgsl", include_str!("letters.wgsl")),
 ];
 
 /// The shader programs: files put together (later ones see the earlier
 /// ones' declarations).
-const PROGRAMS: [&[&str]; 8] = [
+const PROGRAMS: [&[&str]; 9] = [
     &["scene.wgsl"],
     &["scene.wgsl", "sprites.wgsl"],
     &["scene.wgsl", "sprites.wgsl", "field.wgsl"],
@@ -38,6 +39,7 @@ const PROGRAMS: [&[&str]; 8] = [
     &["ascii.wgsl"],
     &["layer.wgsl"],
     &["bloom.wgsl"],
+    &["letters.wgsl"],
 ];
 
 /// Where shaders are read from while watched (one folder for the process:
@@ -153,7 +155,8 @@ impl Gpu3D {
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let fresh = Gpu3D::with_device(self.device.clone(), self.queue.clone(), self.adapter_name.clone());
         let skin = self.skin_pass.as_ref().map(|_| crate::skin::SkinPass::new(&self.device));
-        let particles = self.particle_pass.as_ref().map(|_| crate::particles::ParticlePass::new(&self.device, &self.globals));
+        let particles =
+            self.particle_pass.as_ref().map(|_| crate::particles::ParticlePass::new(&self.device, &self.globals));
         if let Some(e) = pollster::block_on(scope.pop()) {
             return Err(e.to_string());
         }

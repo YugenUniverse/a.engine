@@ -192,7 +192,10 @@ fn ink_rows(font: &Font) -> (u32, u32) {
 
 /// Thicken strokes by `r` pixels (max over a disc; soft edge).
 fn dilate(m: &Mask, r: f32) -> Mask {
-    if r <= 0.0 {
+    if r < 0.0 {
+        return erode(m, -r);
+    }
+    if r == 0.0 {
         return m.clone();
     }
     let k = r.ceil() as i32;
@@ -211,6 +214,40 @@ fn dilate(m: &Mask, r: f32) -> Mask {
             }
             out.data[(y as u32 * m.w + x as u32) as usize] = v.round() as u8;
         }
+    }
+    out
+}
+
+/// Thin strokes by `r` pixels (a negative weight): each pixel keeps the
+/// least ink around it, so `|` becomes a hairline. A stroke never vanishes:
+/// where erosion would empty a glyph, its most central ink is kept.
+fn erode(m: &Mask, r: f32) -> Mask {
+    let k = r.ceil() as i32;
+    let mut out = Mask::new(m.w, m.h);
+    for y in 0..m.h as i32 {
+        for x in 0..m.w as i32 {
+            let mut v = m.get(x as u32, y as u32) as f32;
+            for dy in -k..=k {
+                for dx in -k..=k {
+                    let d = ((dx * dx + dy * dy) as f32).sqrt();
+                    let w = (r - d + 0.5).clamp(0.0, 1.0);
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let (sx, sy) = (x + dx, y + dy);
+                    let n = if sx >= 0 && sy >= 0 && (sx as u32) < m.w && (sy as u32) < m.h {
+                        m.get(sx as u32, sy as u32) as f32
+                    } else {
+                        0.0
+                    };
+                    v = v.min(n + (1.0 - w) * 255.0);
+                }
+            }
+            out.data[(y as u32 * m.w + x as u32) as usize] = v.round() as u8;
+        }
+    }
+    if out.data.iter().all(|&v| v < 128) && m.data.iter().any(|&v| v >= 128) {
+        return erode(m, r * 0.5);
     }
     out
 }

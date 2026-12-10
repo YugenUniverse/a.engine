@@ -12,7 +12,7 @@ struct Globals {
     shadow2: vec4<f32>,   // x = shadowed light index, y = map size, z = edge fade
     fog: vec4<f32>,       // rgb, w = density
     fog2: vec4<f32>,      // x = start, y = on
-    glyph: vec4<f32>,     // x = surface glyphs on (pixel output)
+    glyph: vec4<f32>,     // x = surface glyphs on (pixel output), y = hybrid frame (Object letters on), z = painted brightness
     time: vec4<f32>,      // x = time (s), y = wind count
     cluster: vec4<f32>,   // tiles x, tiles y, depth slices, slices per ln(depth / near)
     cluster2: vec4<f32>,  // x = near, y = guard band (NDC halves)
@@ -130,6 +130,7 @@ struct VsIn {
     @location(9) n1: vec4<f32>,
     @location(10) n2: vec4<f32>,
     @location(11) mat: u32,
+    @location(12) letters: vec3<f32>,
 };
 
 struct VsOut {
@@ -143,6 +144,8 @@ struct VsOut {
     // surface glyphs anchored to the object.
     @location(5) local: vec3<f32>,
     @location(6) lnormal: vec3<f32>,
+    // Object letters: glyph height and the grid's anchor (pixels).
+    @location(7) @interpolate(flat) letters: vec3<f32>,
 };
 
 @vertex
@@ -168,6 +171,7 @@ fn vs(v: VsIn) -> VsOut {
     o.mat = v.mat;
     o.local = v.pos * vec3<f32>(length(v.m0.xyz), length(v.m1.xyz), length(v.m2.xyz));
     o.lnormal = v.normal;
+    o.letters = v.letters;
     return o;
 }
 
@@ -369,7 +373,11 @@ fn hash2(p: vec2<f32>) -> f32 {
 }
 
 // Where a pixel sits in its surface's glyph grid (in glyph cells).
-fn glyph_coords(i: VsOut, ln: vec3<f32>, m: Mat) -> vec2<f32> {
+fn glyph_coords(i: VsOut, ln: vec3<f32>, wn: vec3<f32>, m: Mat) -> vec2<f32> {
+    if (m.glyph2.z > 3.5) {
+        let h = max(i.letters.x, 1.0);
+        return (i.clip.xy - i.letters.yz) / vec2<f32>(h * m.glyph_uv.x, h);
+    }
     if (m.glyph2.z > 2.5) {
         return i.clip.xy / max(m.glyph_uv.xy, vec2<f32>(1e-3));
     }
@@ -378,16 +386,19 @@ fn glyph_coords(i: VsOut, ln: vec3<f32>, m: Mat) -> vec2<f32> {
     }
     let cell = max(m.glyph.xy, vec2<f32>(1e-6));
     // Box: project along the dominant object axis; walls stay upright,
-    // and each face reads left to right seen from outside.
-    let a = abs(ln);
-    let p = i.local;
+    // and each face reads left to right seen from outside. World: the
+    // same from world position and normal (glyph_uv.z set).
+    let world = m.glyph_uv.z > 0.5;
+    let dn = select(ln, wn, world);
+    let a = abs(dn);
+    let p = select(i.local, i.world, world);
     var q: vec2<f32>;
     if (a.x >= a.y && a.x >= a.z) {
-        q = vec2<f32>(-p.z * sign(ln.x), -p.y);
+        q = vec2<f32>(-p.z * sign(dn.x), -p.y);
     } else if (a.z >= a.y) {
-        q = vec2<f32>(p.x * sign(ln.z), -p.y);
+        q = vec2<f32>(p.x * sign(dn.z), -p.y);
     } else {
-        q = vec2<f32>(p.x, p.z * sign(ln.y));
+        q = vec2<f32>(p.x, p.z * sign(dn.y));
     }
     return q / cell;
 }
@@ -408,7 +419,7 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
         ln = -ln;
     }
     // Derivatives first, while every pixel of the quad still runs.
-    let gp = glyph_coords(i, ln, m);
+    let gp = glyph_coords(i, ln, n, m);
     let gx = dpdx(gp);
     let gy = dpdy(gp);
     let wx = dpdx(i.world);
@@ -427,7 +438,7 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     // the glyph cell's center. `shade` has one call site (in a loop) so the
     // light loops are compiled once: a smaller shader runs more pixels at a
     // time, which matters more than anything else with many lights.
-    let glyphs = g.glyph.x > 0.5 && m.glyph2.z > 0.5;
+    let glyphs = (g.glyph.x > 0.5 || (g.glyph.y > 0.5 && m.glyph2.w > 0.5)) && m.glyph2.z > 0.5;
     var pixel_base = i.color * t.rgb;
     if (splat) {
         // Between glyphs the layers blend smoothly.
@@ -525,7 +536,19 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     }
     var o: FsOut;
     // Alpha carries the view depth (0 = nothing drawn); GL can't copy depth buffers.
-    o.color = vec4<f32>(color, max(dot(i.world - g.eye.xyz, g.forward.xyz), 1e-4));
+    // Painted surfaces in a hybrid frame: dimmed under the strokes.
+    let painted = select(1.0, g.glyph.z, m.glyph_uv.w > 0.5);
+    o.color = vec4<f32>(color * painted, max(dot(i.world - g.eye.xyz, g.forward.xyz), 1e-4));
     o.normal = vec4<f32>(n, m.extra.y);
+    return o;
+}
+
+// The occluder twin (a hybrid frame's letters pass): no color, the view
+// depth negated (the ASCII pass counts it for outlines, not as letters).
+@fragment
+fn fs_occluder(i: VsOut) -> FsOut {
+    var o: FsOut;
+    o.color = vec4<f32>(0.0, 0.0, 0.0, -max(dot(i.world - g.eye.xyz, g.forward.xyz), 1e-4));
+    o.normal = vec4<f32>(0.0);
     return o;
 }

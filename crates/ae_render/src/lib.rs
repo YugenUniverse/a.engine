@@ -54,6 +54,12 @@ pub trait Backend {
         false
     }
 
+    /// The window as it shows `grid` now (backdrop and screen effects
+    /// included), for screenshots. `None` where there is no window.
+    fn screenshot(&mut self, _grid: &Grid) -> Option<Result<ae_font::software::Image, String>> {
+        None
+    }
+
     /// Cell width divided by cell height (≈0.5 for terminals).
     fn cell_aspect(&self) -> f32 {
         0.5

@@ -101,6 +101,9 @@ pub enum Background {
 
 /// Default brightness ramp, dark to bright.
 pub const RAMP: &str = " .:;=+*#%@";
+/// The letters of [`Style::letters`]: mostly lowercase and dense symbols,
+/// a few strokes for edges and the sparse end.
+pub const LETTERS: &str = ".,:;-~=+*|/\\_()<>!?ivxcrszunoeaqpdbkhwmgyQOUDGHKMNRWXZ0368$%&#@";
 /// A longer ramp with finer steps.
 pub const RAMP_LONG: &str = " .'`^\",:;Il!i><~+_-?][}{1)(|/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$";
 
@@ -113,6 +116,23 @@ pub struct Style {
     pub background: Background,
     /// Ordered (Bayer) dithering: smoother gradients with few levels.
     pub dither: bool,
+    /// Ramp levels a cell's level is moved by, up or down at random (fixed
+    /// per screen cell): flat surfaces turn into a mix of neighbouring
+    /// letters (`wmdbpq`) instead of rows of one (`=====`). 0 = off.
+    pub scatter: f32,
+    /// Glyph color saturation: 1 the scene's hue, 0 gray (muted, pale
+    /// letters read as one material).
+    pub saturation: f32,
+    /// How much the glyph color keeps the scene's brightness: 0 every
+    /// glyph at a readable brightness (the hue only), 1 as lit, so shading
+    /// (a lit top, dark flanks, black openings) carries an object's form.
+    pub shade: f32,
+    /// Silhouettes, in metres of depth (0 = off): in each cell only the
+    /// nearest surface counts (pixels further behind it than this are
+    /// empty), and a cell next to a surface nearer by more than this is
+    /// left dark. Something standing in front of a wall then keeps its
+    /// outline instead of melting into the wall's letters.
+    pub separation: f32,
     /// Brightness multiplier, then gamma (< 1 brightens the darks).
     pub exposure: f32,
     pub gamma: f32,
@@ -291,7 +311,16 @@ pub fn add_glow_bg(grid: &mut Grid, p: Point, tint: Rgba) {
         return;
     }
     if let Some(c) = grid.get_mut(p) {
-        let base = if c.bg.a == 0 { Rgba::BLACK } else { c.bg };
+        if c.bg.a == 0 {
+            // A see-through cell (a layer shows under it): the glow's hue,
+            // as opaque as it is bright, so faint glow doesn't black out
+            // what's behind.
+            let m = tint.r.max(tint.g).max(tint.b);
+            let k = |v: u8| (v as u32 * 255 / m as u32) as u8;
+            c.bg = Rgba { r: k(tint.r), g: k(tint.g), b: k(tint.b), a: m };
+            return;
+        }
+        let base = c.bg;
         c.bg = Rgba::rgb(base.r.saturating_add(tint.r), base.g.saturating_add(tint.g), base.b.saturating_add(tint.b));
     }
 }
@@ -304,6 +333,10 @@ impl Default for Style {
             color: ColorStyle::Full,
             background: Background::Keep,
             dither: false,
+            scatter: 0.0,
+            saturation: 1.0,
+            shade: 0.0,
+            separation: 0.0,
             exposure: 1.0,
             gamma: 1.0,
             edge_threshold: 1.0,
@@ -325,8 +358,40 @@ impl Style {
         Self { mode, ..Self::default() }
     }
 
+    /// Solids as letters: one glyph per cell from the printable ASCII set,
+    /// matched by shape and light (`|` on vertical edges, dense letters
+    /// where it's lit, thinning to dots and nothing in shadow), in the
+    /// surface's color, nothing behind (the cells stay as they were, so a
+    /// layer under the grid shows between them), a glow around bright
+    /// things. The look of `Gpu3D::render_hybrid`'s solids (ae_gpu3d).
+    pub fn letters() -> Self {
+        let (sx, sy) = Mode::Shapes.sub();
+        let font = ae_font::FontSpec::default().load().expect("bundled font loads");
+        let set = GlyphSet::from_font(&font, LETTERS, sx as usize, sy as usize);
+        Self {
+            mode: Mode::Shapes,
+            // The ramp: the same letters from sparse to dense.
+            ramp: set.ramp(),
+            glyphs: Some(Arc::new(set)),
+            background: Background::Keep,
+            glow: Some(Glow::default()),
+            // Form comes from shading: the glyph color follows the light
+            // (`shade`), the darks only a little lifted.
+            gamma: 0.8,
+            shade: 0.85,
+            separation: 0.3,
+            // Flat parts: the ramp scattered, so a wall reads `wmdbpq$#@`
+            // and not one glyph per row; shapes only where a cell really
+            // has structure (an edge, a crack); muted colors.
+            scatter: 1.5,
+            shape_contrast: 0.45,
+            saturation: 0.85,
+            ..Self::default()
+        }
+    }
+
     fn tone(&self, c: Vec3) -> f32 {
-        let l = c.dot(Vec3::new(0.2126, 0.7152, 0.0722)) * self.exposure;
+        let l = c.dot(LUMA) * self.exposure;
         l.clamp(0.0, 1.0).powf(self.gamma.max(0.01))
     }
 
@@ -335,8 +400,12 @@ impl Style {
         let k = 0.45 + 0.55 * l.sqrt();
         match self.color {
             ColorStyle::Full => {
+                let c = Vec3::splat(c.dot(LUMA)).lerp(c, self.saturation);
                 let m = c.max_element();
-                if m <= 1e-6 { to_rgba(Vec3::splat(k * 0.5)) } else { to_rgba(c / m * k) }
+                let even = if m <= 1e-6 { Vec3::splat(k * 0.5) } else { c / m * k };
+                // As lit: exposure and gamma on the color itself.
+                let lit = (c * self.exposure).clamp(Vec3::ZERO, Vec3::ONE).powf(self.gamma.max(0.01));
+                to_rgba(even.lerp(lit, self.shade))
             }
             ColorStyle::Mono(col) => col.scale(k),
             ColorStyle::Gray => to_rgba(Vec3::splat(k)),
@@ -361,6 +430,19 @@ impl Style {
             _ => Rgba::TRANSPARENT,
         }
     }
+}
+
+const LUMA: Vec3 = Vec3::new(0.2126, 0.7152, 0.0722);
+
+/// A fixed random value in 0..1 per screen cell (the GPU pass has the same).
+pub fn cell_hash(x: i32, y: i32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(73_856_093) ^ (y as u32).wrapping_mul(19_349_663);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7feb_352d);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846c_a68b);
+    h ^= h >> 16;
+    (h >> 8) as f32 / 16_777_216.0
 }
 
 fn to_rgba(c: Vec3) -> Rgba {
@@ -403,6 +485,9 @@ struct Sampler<'a> {
     cols: usize,
     /// Glow per cell, added to every covered pixel's color (empty = none).
     glow: Vec<Vec3>,
+    /// Per cell, the depth past which pixels count as empty (empty = all
+    /// count): [`Style::separation`].
+    near: Vec<f32>,
 }
 
 impl Sampler<'_> {
@@ -427,7 +512,8 @@ impl Sampler<'_> {
             for x in cx * self.sx + x0..cx * self.sx + x1 {
                 let idx = self.r.index(x, y);
                 acc.total += 1;
-                if self.r.is_covered(idx) {
+                if self.r.is_covered(idx) && self.near.get(cy * self.cols + cx).is_none_or(|&n| self.r.depth[idx] <= n)
+                {
                     acc.covered += 1;
                     acc.color += self.r.color[idx];
                 }
@@ -481,7 +567,34 @@ fn draw_with(r: &Raster, grid: &mut Grid, view: Rect, style: &Style, mut history
     let cols = (r.width() / sx).min(view.w as usize);
     let rows = (r.height() / sy).min(view.h as usize);
     let glow = style.glow.map(|g| glow_field(r, cols, rows, sx, sy, &g)).unwrap_or_default();
-    let s = Sampler { r, sx, sy, cols, glow };
+    // Silhouettes: each cell's nearest depth, and the cells left dark
+    // beside something much nearer.
+    let (near, dark) = if style.separation > 0.0 {
+        let min_depth = |cx: usize, cy: usize| {
+            let mut m = f32::INFINITY;
+            for y in cy * sy..(cy + 1) * sy {
+                for x in cx * sx..(cx + 1) * sx {
+                    m = m.min(r.depth[r.index(x, y)]);
+                }
+            }
+            m
+        };
+        let mins: Vec<f32> =
+            (0..rows).flat_map(|cy| (0..cols).map(move |cx| (cx, cy))).map(|(cx, cy)| min_depth(cx, cy)).collect();
+        let near = mins.iter().map(|m| m + style.separation).collect();
+        let dark = (0..rows * cols)
+            .map(|i| {
+                let (cx, cy) = (i % cols, i / cols);
+                let me = mins[i];
+                let n = [(cx.wrapping_sub(1), cy), (cx + 1, cy), (cx, cy.wrapping_sub(1)), (cx, cy + 1)];
+                n.iter().any(|&(x, y)| x < cols && y < rows && mins[y * cols + x] < me - style.separation)
+            })
+            .collect();
+        (near, dark)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let s = Sampler { r, sx, sy, cols, glow, near };
     if let Background::Solid(bg) = style.background {
         grid.fill(view, ae_core::Cell::new(' ', Rgba::WHITE, bg));
     }
@@ -514,6 +627,7 @@ fn draw_with(r: &Raster, grid: &mut Grid, view: Rect, style: &Style, mut history
                 _ => None,
             };
             let now = match mode {
+                _ if dark.get(i) == Some(&true) => 0,
                 Mode::Ramp => ramp_cell(&s, cx, cy, p, grid, style, prev, m),
                 Mode::Edges => match edge_cell(&s, edges.as_ref().unwrap(), cx, cy, p, grid, style, prev, m) {
                     Some(h) => h,
@@ -558,7 +672,11 @@ fn ramp_cell(
     let l = style.tone(c);
     let n = style.ramp.len();
     let d = if style.dither { bayer(p.x, p.y) - 0.5 } else { 0.0 };
-    let v = l * (n - 1) as f32 + d;
+    let mut v = l * (n - 1) as f32 + d;
+    // Scatter lit cells only: shadow stays empty.
+    if v >= 0.5 {
+        v = (v + (cell_hash(p.x, p.y) - 0.5) * style.scatter).max(1.0);
+    }
     let mut k = (v.round().max(0.0) as usize).min(n - 1);
     if let Some(pk) = held(prev, HOLD_RAMP).map(|v| v as usize)
         && pk < n
@@ -920,6 +1038,14 @@ impl GlyphSet {
 
     pub fn len(&self) -> usize {
         self.glyphs.len()
+    }
+
+    /// The glyphs from the sparsest (space) to the densest, by mean ink:
+    /// a ramp for [`Style::ramp`].
+    pub fn ramp(&self) -> Vec<char> {
+        let mut g: Vec<(char, f32)> = self.glyphs.iter().map(|(c, _, m)| (*c, *m)).collect();
+        g.sort_by(|a, b| a.1.total_cmp(&b.1));
+        g.into_iter().map(|(c, _)| c).collect()
     }
 
     /// Each glyph with its sampled coverage (`sx × sy`, row-major) and mean.

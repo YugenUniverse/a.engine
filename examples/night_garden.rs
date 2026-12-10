@@ -240,6 +240,13 @@ struct Scene {
 }
 
 struct Garden {
+    /// Solids as letters, one per cell (the converter picks them by
+    /// shape and light), strokes and particles free behind them
+    /// (`y`: the painted look instead).
+    letters: bool,
+    /// Letters across each grid cell when `letters` is on (1 or 2).
+    fine: u32,
+    style: aengine::raster::Style,
     scene: Option<Scene>,
     error: Option<String>,
     land: Heightmap,
@@ -400,6 +407,9 @@ impl Garden {
         let mut player = Player::new();
         player.play(&body, 0, IDLE_CLIP, Play::default());
         Self {
+            letters: true,
+            fine: 2,
+            style: aengine::raster::Style { exposure: 5.5, ..aengine::raster::Style::letters() },
             scene: None,
             error: None,
             body,
@@ -542,6 +552,14 @@ impl Game for Garden {
         if ctx.pressed(Key::Char('f')) {
             self.fog = !self.fog;
         }
+        if ctx.pressed(Key::Char('y')) {
+            // Fine letters, then grid letters, then the painted look.
+            (self.letters, self.fine) = match (self.letters, self.fine) {
+                (true, 2) => (true, 1),
+                (true, _) => (false, 1),
+                _ => (true, 2),
+            };
+        }
         if ctx.pressed(Key::Char('r')) {
             self.scale = match self.scale {
                 None => Some(0),
@@ -603,7 +621,8 @@ impl Game for Garden {
             return;
         }
         let Some(px) = ctx.layer_px() else { return };
-        let Some(layer) = self.render(s.rect(), px) else { return };
+        let view = s.rect();
+        let Some(layer) = self.render(s, view, px) else { return };
         ctx.set_backdrop(Some(layer));
         let Some(sc) = &self.scene else { return };
         let on = |b: bool| if b { "on" } else { "off" };
@@ -646,7 +665,8 @@ impl Game for Garden {
 
 impl Garden {
     /// The 3D scene into a window layer of `px` pixels covering `view`.
-    fn render(&mut self, view: Rect, px: (u32, u32)) -> Option<aengine::gpu3d::Layer> {
+    fn render(&mut self, s: &mut Grid, view: Rect, px: (u32, u32)) -> Option<aengine::gpu3d::Layer> {
+        let (letters, ascii) = (self.letters, self.style.clone());
         let sc = self.scene.as_mut()?;
         let t = self.t;
         let r = &mut sc.r;
@@ -661,7 +681,12 @@ impl Garden {
             None => self.auto.scale(),
             Some(i) => SCALES[i],
         };
-        r.fit_pixels(view, px);
+        if letters {
+            r.fine_letters = self.fine;
+            r.fit_hybrid(view, px);
+        } else {
+            r.fit_pixels(view, px);
+        }
         r.time = t;
         r.winds = vec![Wind { strength: 0.3, ..Wind::default() }];
         r.bloom = self.bloom.then_some(Bloom { threshold: 0.55, radius: 0.045, strength: 2.2 });
@@ -716,6 +741,7 @@ impl Garden {
             &Material {
                 specular: 0.0,
                 field_lit: true,
+                painted: true,
                 glyphs: Some(sg(sc.soil, 0.12).jitter(1.5).colors(Vec3::splat(1.3), Vec3::splat(0.35))),
                 ..Material::color(Vec3::new(0.16, 0.26, 0.12))
             },
@@ -932,7 +958,7 @@ impl Garden {
             .collect();
         r.draw_sprites(&stars, &SpriteStyle { fog: false, ..SpriteStyle::glow(sc.spark_set) });
 
-        Some(r.render_layer())
+        Some(if letters { r.render_hybrid(s, &ascii).ok()? } else { r.render_layer() })
     }
 }
 

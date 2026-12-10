@@ -123,7 +123,8 @@ fn backdrop_shows_through_transparent_cells() {
     let font = FontSpec::builtin_8x8();
     let img = render_offscreen_on(&gpu, &grid, &font, 1, PostFx::NONE, Some(layer)).unwrap();
     let at = |cx: u32| img.pixel(cx * 8 + 4, 4);
-    let near = |p: ae_core::Rgba, q: [u8; 3]| [p.r, p.g, p.b].iter().zip(q).all(|(a, b)| (*a as i32 - b as i32).abs() <= 2);
+    let near =
+        |p: ae_core::Rgba, q: [u8; 3]| [p.r, p.g, p.b].iter().zip(q).all(|(a, b)| (*a as i32 - b as i32).abs() <= 2);
     assert!(near(at(0), [200, 0, 0]), "clear cell shows backdrop: {:?}", at(0));
     assert!(near(at(1), [0, 200, 0]), "opaque bg hides it: {:?}", at(1));
     assert!(near(at(2), [128, 128, 228]), "half bg blends: {:?}", at(2));

@@ -21,6 +21,7 @@ struct Params {
     glow_k: [u32; 4],
     offs: [u32; 4],
     stab: [f32; 4],
+    look: [f32; 4],
 }
 
 #[repr(C)]
@@ -57,6 +58,8 @@ pub struct AsciiPass {
     cells: wgpu::Buffer,
     readback: wgpu::Buffer,
     cells_cap: usize,
+    /// Copy the cells for `apply` (off when they are drawn on the GPU).
+    pub read_back: bool,
     /// What the cell buffer's memory was made under (grid size, mode, ramp
     /// and glyph count); `None` = no usable memory.
     memory: Option<(u32, u32, usize, usize, u32)>,
@@ -155,7 +158,8 @@ impl AsciiPass {
             scratch: storage_buf(device, "ae ascii scratch", 16, wgpu::BufferUsages::empty()),
             scratch_cap: 1,
             glyph_cache: None,
-            cells: storage_buf(device, "ae ascii cells", 16, wgpu::BufferUsages::COPY_SRC),
+            read_back: true,
+            cells: storage_buf(device, "ae ascii cells", 16, wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::VERTEX),
             readback: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ae ascii readback"),
                 size: 16,
@@ -292,12 +296,14 @@ impl AsciiPass {
             glow_k,
             offs: [glow_off, glyph_off, glow_a, glow_b],
             stab,
+            look: [style.scatter, style.saturation, style.shade, style.separation],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         if n > self.cells_cap {
             self.cells_cap = n.next_power_of_two();
             let bytes = self.cells_cap * std::mem::size_of::<CellOut>();
-            self.cells = storage_buf(device, "ae ascii cells", bytes, wgpu::BufferUsages::COPY_SRC);
+            self.cells =
+                storage_buf(device, "ae ascii cells", bytes, wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::VERTEX);
             self.readback = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ae ascii readback"),
                 size: bytes as u64,
@@ -334,9 +340,16 @@ impl AsciiPass {
             pass.set_pipeline(&self.pipeline);
             pass.dispatch_workgroups(cols.div_ceil(8), rows.div_ceil(8), 1);
         }
-        let bytes = (n * std::mem::size_of::<CellOut>()) as u64;
-        encoder.copy_buffer_to_buffer(&self.cells, 0, &self.readback, 0, bytes);
+        if self.read_back {
+            let bytes = (n * std::mem::size_of::<CellOut>()) as u64;
+            encoder.copy_buffer_to_buffer(&self.cells, 0, &self.readback, 0, bytes);
+        }
         n
+    }
+
+    /// The cells the last `encode` writes (also a vertex buffer).
+    pub fn cells(&self) -> &wgpu::Buffer {
+        &self.cells
     }
 
     /// After submit: read the cells and write them into `grid` at `view`.

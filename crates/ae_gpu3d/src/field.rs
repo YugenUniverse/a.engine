@@ -305,8 +305,12 @@ impl FieldPass {
     }
 
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, light_globals: &wgpu::BindGroupLayout) -> Self {
-        let src =
-            format!("{}\n{}\n{}", crate::shaders::source("scene.wgsl"), crate::shaders::source("sprites.wgsl"), crate::shaders::source("field.wgsl"));
+        let src = format!(
+            "{}\n{}\n{}",
+            crate::shaders::source("scene.wgsl"),
+            crate::shaders::source("sprites.wgsl"),
+            crate::shaders::source("field.wgsl")
+        );
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ae ground field"),
             source: wgpu::ShaderSource::Wgsl(src.into()),

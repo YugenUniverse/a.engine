@@ -22,11 +22,11 @@ use std::time::{Duration, Instant};
 use ae_core::{Cell, Event, Grid, Key, KeyState, Mods, MouseKind, Point, pt};
 pub use ae_font::FontSpec;
 use ae_render::Backend;
-pub use ae_render::{GpuContext, Layer};
 pub use ae_render::PostFx;
 use ae_render::gpu::{GpuBackend, WindowOptions};
 use ae_render::headless::Headless;
 use ae_render::terminal::TermBackend;
+pub use ae_render::{GpuContext, Layer};
 
 /// Which backend to run on.
 ///
@@ -439,11 +439,16 @@ pub fn run<G: Game>(mut config: Config, game: G) -> io::Result<()> {
     let kind = choose_kind(&config);
     let mut backend = make_backend(&config, kind)?;
     let last = run_with(&config, game, backend.as_mut())?;
+    // A window shows its own picture (with the 3D backdrop).
+    let shot = env("AE_SNAPSHOT").and_then(|path| Some((path, backend.screenshot(&last)?)));
     drop(backend); // closes the window / restores the terminal before printing
     if let BackendKind::Headless(_) = kind {
         print!("{}", last.to_text());
     }
-    if let Some(path) = env("AE_SNAPSHOT") {
+    if let Some((path, img)) = shot {
+        img.map_err(io::Error::other)?.save_png(&path).map_err(io::Error::other)?;
+        eprintln!("a.engine: saved {path}");
+    } else if let Some(path) = env("AE_SNAPSHOT") {
         let font = config.font.load().map_err(io::Error::other)?;
         let img = ae_font::software::render(&last, &mut ae_font::Atlas::new(font));
         img.upscale(2).save_png(&path).map_err(io::Error::other)?;

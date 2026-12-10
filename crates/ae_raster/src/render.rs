@@ -159,6 +159,12 @@ pub struct Material {
     /// far mountains painted on a dome), which the fog doesn't reach.
     #[serde(skip_serializing_if = "unchanged::material_fog")]
     pub fog: bool,
+    /// GPU hybrid render (`Gpu3D::render_hybrid`): painted as a picture
+    /// behind the letters instead of turned into letters. For ground under
+    /// grass strokes: as letters, a floor or terrain is rows of dots. It
+    /// still hides what is behind it.
+    #[serde(skip_serializing_if = "unchanged::material_painted")]
+    pub painted: bool,
     /// Terrain layers ([`Splat`]): the mesh's vertex colors become layer
     /// weights, and each glyph cell takes one layer's glyphs and color.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,6 +198,20 @@ pub enum GlyphMapping {
     /// whatever the surface does, and the surface slides under the grid as
     /// it moves: the classic "ASCII shader" look on objects.
     Screen,
+    /// Like `Box`, but from the world position and normal: one grid
+    /// running across every object, so tiles, wall blocks and terrain
+    /// pieces placed side by side read as one surface (no seams, no
+    /// repeated pattern per piece). For things that don't move.
+    World,
+    /// Letters on a screen grid sized and anchored by each object: `size`
+    /// is a glyph's height as a proportion of the object's height on the
+    /// screen (0.1: about ten rows from its top to its bottom), kept
+    /// within `Gpu3D::letter_px`; the grid is anchored at the object's
+    /// center, so the letters travel with it and stay level. Big things
+    /// get big letters and small things small ones, and each material its
+    /// own proportion. In `Gpu3D::render_hybrid` such surfaces are drawn
+    /// as letters behind the grid's cells (GPU only).
+    Object,
 }
 
 /// Glyphs on a surface. Each glyph cell is lit at its center; that
@@ -367,6 +387,7 @@ impl Default for Material {
             field_lit: false,
             field_surface: FieldSurface::Solid,
             fog: true,
+            painted: false,
             splat: None,
         }
     }
@@ -1040,6 +1061,10 @@ mod unchanged {
         *v == Material::default().alpha_cutoff
     }
 
+    pub fn material_painted(v: &bool) -> bool {
+        *v == Material::default().painted
+    }
+
     pub fn material_glyphs(v: &Option<SurfaceGlyphs>) -> bool {
         *v == Material::default().glyphs
     }
@@ -1079,5 +1104,4 @@ mod unchanged {
     pub fn glyphs_smooth_paper(v: &bool) -> bool {
         *v == SurfaceGlyphs::default().smooth_paper
     }
-
 }

@@ -18,6 +18,7 @@ struct Params {
     glow_k: vec4<u32>,    // half-width x, half-width y (weights: x first, then y)
     offs: vec4<u32>,      // tables: glow weights, glyphs; scratch: glow a, glow b
     stab: vec4<f32>,      // stability: margin, release, on (memory valid), 0
+    look: vec4<f32>,      // scatter (ramp levels), saturation, shade, separation (m)
 };
 
 // flags
@@ -117,6 +118,17 @@ fn scale255(c: vec3<f32>, k: f32) -> vec3<f32> {
     return clamp(floor(c * k + 0.5), vec3<f32>(0.0), vec3<f32>(255.0));
 }
 
+// A fixed random value in 0..1 per screen cell (ae_raster::ascii::cell_hash).
+fn cell_hash(x: i32, y: i32) -> f32 {
+    var h = (bitcast<u32>(x) * 73856093u) ^ (bitcast<u32>(y) * 19349663u);
+    h = h ^ (h >> 16u);
+    h = h * 0x7feb352du;
+    h = h ^ (h >> 15u);
+    h = h * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    return f32(h >> 8u) / 16777216.0;
+}
+
 fn tone(c: vec3<f32>) -> f32 {
     let l = dot(c, LUM) * p.f0.x;
     return pow(clamp(l, 0.0, 1.0), max(p.f0.y, 0.01));
@@ -126,11 +138,13 @@ fn glyph_fg(c: vec3<f32>, l: f32) -> u32 {
     let k = 0.45 + 0.55 * sqrt(l);
     let cs = color_style();
     if (cs == 0u) {
+        let c = mix(vec3<f32>(dot(c, LUM)), c, p.look.y);
         let m = max(c.x, max(c.y, c.z));
-        if (m <= 1e-6) {
-            return pack(to255(vec3<f32>(k * 0.5)), 255u);
-        }
-        return pack(to255(c / m * k), 255u);
+        var even = vec3<f32>(k * 0.5);
+        if (m > 1e-6) { even = c / m * k; }
+        // As lit: exposure and gamma on the color itself.
+        let lit = pow(clamp(c * p.f0.x, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(max(p.f0.y, 0.01)));
+        return pack(to255(mix(even, lit, p.look.z)), 255u);
     } else if (cs == 1u) {
         return pack(scale255(p.mono.xyz, k), 255u);
     }
@@ -175,6 +189,23 @@ fn mean(a: Acc) -> vec3<f32> {
     return a.color / f32(a.covered);
 }
 
+// Separation: pixels deeper than this (view depth) count as empty in the
+// cell being converted.
+var<private> near_cut: f32 = 3.4e38;
+
+// The nearest view depth in cell (cx, cy) (3.4e38: nothing there).
+fn cell_min_depth(cx: u32, cy: u32) -> f32 {
+    var m = 3.4e38;
+    for (var y = cy * p.sub.y; y < (cy + 1u) * p.sub.y; y = y + 1u) {
+        for (var x = cx * p.sub.x; x < (cx + 1u) * p.sub.x; x = x + 1u) {
+            // Negative: an occluder (drawn behind the cells), counted here.
+            let d = abs(texel(x, y).a);
+            if (d > 0.0) { m = min(m, d); }
+        }
+    }
+    return m;
+}
+
 fn texel(x: u32, y: u32) -> vec4<f32> {
     return textureLoad(color_tex, vec2<i32>(i32(x), i32(y)), 0);
 }
@@ -199,7 +230,7 @@ fn part(cx: u32, cy: u32, nx: u32, ny: u32, i: u32, j: u32) -> Acc {
         for (var x = cx * sx + xs.x; x < cx * sx + xs.y; x = x + 1u) {
             let t = texel(x, y);
             a.total = a.total + 1u;
-            if (t.a > 0.0) {
+            if (t.a > 0.0 && t.a <= near_cut) {
                 a.covered = a.covered + 1u;
                 a.color = a.color + t.rgb;
             }
@@ -244,7 +275,11 @@ fn ramp_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32, prev: u32) -> u32 {
     let l = tone(c);
     var d = 0.0;
     if ((p.sub.w & DITHER) != 0u) { d = bayer(px, py) - 0.5; }
-    let v = l * f32(n - 1u) + d;
+    var v = l * f32(n - 1u) + d;
+    // Scatter lit cells only: shadow stays empty.
+    if (v >= 0.5) {
+        v = max(v + (cell_hash(px, py) - 0.5) * p.look.x, 1.0);
+    }
     var k = min(u32(max(rnd(v), 0.0)), n - 1u);
     let pk = held(prev, HOLD_RAMP);
     if (pk != NONE && pk < n && abs(v - f32(pk)) <= 0.5 + margin()) { k = pk; }
@@ -673,6 +708,19 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     cells[idx] = CellOut(0u, 0u, 0u, 0u, tint, 0u, inv);
     let px = p.view.x + i32(id.x);
     let py = p.view.y + i32(id.y);
+    // Silhouettes: only the nearest surface counts; beside something much
+    // nearer, the cell stays dark (an outline).
+    let sep = p.look.w;
+    if (sep > 0.0) {
+        let me = cell_min_depth(id.x, id.y);
+        near_cut = me + sep;
+        var dark = false;
+        if (id.x > 0u) { dark = dark || cell_min_depth(id.x - 1u, id.y) < me - sep; }
+        if (id.x + 1u < cols) { dark = dark || cell_min_depth(id.x + 1u, id.y) < me - sep; }
+        if (id.y > 0u) { dark = dark || cell_min_depth(id.x, id.y - 1u) < me - sep; }
+        if (id.y + 1u < rows) { dark = dark || cell_min_depth(id.x, id.y + 1u) < me - sep; }
+        if (dark) { return; }
+    }
     var now = 0u;
     switch p.sub.z {
         case 0u: { now = ramp_cell(idx, id.x, id.y, px, py, prev); }

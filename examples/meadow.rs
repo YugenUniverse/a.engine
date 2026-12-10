@@ -72,6 +72,13 @@ struct Scene {
 }
 
 struct Meadow {
+    /// Solids as letters, one per cell (the converter picks them by
+    /// shape and light), strokes and particles free behind them
+    /// (`y`: the painted look instead).
+    letters: bool,
+    /// Letters across each grid cell when `letters` is on (1 or 2).
+    fine: u32,
+    style: aengine::raster::Style,
     scene: Option<Scene>,
     error: Option<String>,
     orbit: Orbit,
@@ -122,7 +129,10 @@ impl Scene {
         while grass.len() < GRASS {
             let p = Vec3::new(rng.range_f32(-FIELD, FIELD), 0.0, rng.range_f32(-FIELD, FIELD));
             // Clearings around the fire and the pillar.
-            if FIRES.iter().any(|f| p.distance(*f) < 1.3) || p.distance(PILLAR) < 1.25 || p.distance(POND) < POND_RADIUS + 0.15 {
+            if FIRES.iter().any(|f| p.distance(*f) < 1.3)
+                || p.distance(PILLAR) < 1.25
+                || p.distance(POND) < POND_RADIUS + 0.15
+            {
                 continue;
             }
             // Mostly deep green, some lighter, a few dry yellow-green.
@@ -173,9 +183,18 @@ impl Scene {
 impl Meadow {
     fn new() -> Self {
         Self {
+            letters: true,
+            fine: 2,
+            style: aengine::raster::Style { exposure: 3.5, ..aengine::raster::Style::letters() },
             scene: None,
             error: None,
-            orbit: Orbit { distance: 10.0, pitch: -0.55, yaw: 0.6, target: Vec3::new(-2.4, 0.6, -0.8), ..Orbit::default() },
+            orbit: Orbit {
+                distance: 10.0,
+                pitch: -0.55,
+                yaw: 0.6,
+                target: Vec3::new(-2.4, 0.6, -0.8),
+                ..Orbit::default()
+            },
             drag: None,
             wind: 1,
             grass_on: true,
@@ -286,6 +305,14 @@ impl Game for Meadow {
         if ctx.pressed(Key::Char('l')) {
             self.small_lights = !self.small_lights;
         }
+        if ctx.pressed(Key::Char('y')) {
+            // Fine letters, then grid letters, then the painted look.
+            (self.letters, self.fine) = match (self.letters, self.fine) {
+                (true, 2) => (true, 1),
+                (true, _) => (false, 1),
+                _ => (true, 2),
+            };
+        }
         if ctx.pressed(Key::Char('r')) {
             self.scale = (self.scale + 1) % SCALES.len();
         }
@@ -349,7 +376,8 @@ impl Game for Meadow {
             return;
         }
         let Some(px) = ctx.layer_px() else { return };
-        let Some(layer) = self.render(s.rect(), px) else { return };
+        let view = s.rect();
+        let Some(layer) = self.render(s, view, px) else { return };
         ctx.set_backdrop(Some(layer));
         let Some(sc) = &self.scene else { return };
         let on = |b: bool| if b { "on" } else { "off" };
@@ -377,13 +405,19 @@ impl Game for Meadow {
 
 impl Meadow {
     /// The 3D scene into a window layer of `px` pixels covering `view`.
-    fn render(&mut self, view: Rect, px: (u32, u32)) -> Option<aengine::gpu3d::Layer> {
+    fn render(&mut self, s: &mut Grid, view: Rect, px: (u32, u32)) -> Option<aengine::gpu3d::Layer> {
+        let (letters, ascii, fine) = (self.letters, self.style.clone(), self.fine);
         let sc = self.scene.as_mut()?;
         let t = self.t;
         let r = &mut sc.r;
         self.orbit.apply(&mut r.camera);
         r.render_scale = SCALES[self.scale];
-        r.fit_pixels(view, px);
+        if letters {
+            r.fine_letters = fine;
+            r.fit_hybrid(view, px);
+        } else {
+            r.fit_pixels(view, px);
+        }
         r.time = t;
         r.winds = winds(self.wind, self.crosswind);
         r.bloom = self.bloom.then_some(Bloom { threshold: 0.55, radius: 0.045, strength: 2.2 });
@@ -394,8 +428,16 @@ impl Meadow {
         r.lights = vec![Light::Directional { dir: moon_dir, color: Vec3::new(0.32, 0.4, 0.62) }];
         for (k, fire) in FIRES.iter().enumerate() {
             // Each fire flickers on its own beat.
-            let f = if k == 0 { flicker } else { 1.0 + 0.12 * (t * 11.0).sin() * (t * 6.1).cos() + 0.06 * (t * 19.0).sin() };
-            r.lights.push(Light::Point { pos: *fire + Vec3::Y * 0.5, color: Vec3::new(2.0, 0.9, 0.35) * f, range: 8.0 });
+            let f = if k == 0 {
+                flicker
+            } else {
+                1.0 + 0.12 * (t * 11.0).sin() * (t * 6.1).cos() + 0.06 * (t * 19.0).sin()
+            };
+            r.lights.push(Light::Point {
+                pos: *fire + Vec3::Y * 0.5,
+                color: Vec3::new(2.0, 0.9, 0.35) * f,
+                range: 8.0,
+            });
         }
         r.ambient = Vec3::new(0.05, 0.06, 0.1);
         // The ground field under the whole meadow: grass sways as one
@@ -455,6 +497,7 @@ impl Meadow {
             &Material {
                 specular: 0.0,
                 field_lit: true,
+                painted: true,
                 glyphs: Some(sg(sc.soil, 0.12).colors(Vec3::splat(1.3), Vec3::splat(0.35))),
                 ..Material::color(Vec3::new(0.16, 0.26, 0.12))
             },
@@ -470,6 +513,7 @@ impl Meadow {
                 specular: 0.6,
                 shininess: 40.0,
                 // The night sky mirrored at grazing angles.
+                painted: true,
                 field_surface: FieldSurface::Water { reflect: Vec3::new(0.16, 0.22, 0.38) },
                 glyphs: Some(sg(sc.water, 0.11).colors(Vec3::splat(2.2), Vec3::splat(0.45))),
                 ..Material::color(Vec3::new(0.12, 0.26, 0.42))
@@ -508,7 +552,9 @@ impl Meadow {
             Mat4::from_translation(moon) * Mat4::from_scale(Vec3::splat(4.5)),
             &Material {
                 unlit: true,
-                glyphs: Some(sg(sc.ramp, 0.55).mapping(GlyphMapping::Surface).colors(Vec3::splat(1.2), Vec3::splat(0.25))),
+                glyphs: Some(
+                    sg(sc.ramp, 0.55).mapping(GlyphMapping::Surface).colors(Vec3::splat(1.2), Vec3::splat(0.25)),
+                ),
                 ..Material::color(Vec3::new(0.85, 0.88, 0.95))
             },
         );
@@ -530,7 +576,10 @@ impl Meadow {
                 let life = (t * (0.35 + seed * 0.4) + seed * 7.0).fract();
                 let drift = r.wind_at(fire, seed) * life * 2.0;
                 let swirl = Vec3::new((t * 3.0 + seed * 40.0).sin(), 0.0, (t * 2.3 + seed * 31.0).cos()) * 0.12 * life;
-                let pos = fire + Vec3::new((seed - 0.5) * 0.4, 0.1 + life * 1.8, ((seed * 7.0).fract() - 0.5) * 0.4) + drift + swirl;
+                let pos = fire
+                    + Vec3::new((seed - 0.5) * 0.4, 0.1 + life * 1.8, ((seed * 7.0).fract() - 0.5) * 0.4)
+                    + drift
+                    + swirl;
                 let heat = 1.0 - life;
                 let color = Vec3::new(2.6, 1.0 + 1.2 * heat, 0.25 * heat) * (0.4 + heat);
                 embers.push(GlyphSprite { pos, size: 0.07 + 0.05 * heat, color, phase: seed, glyph: i as u32 });
@@ -583,13 +632,15 @@ impl Meadow {
 
         // The walker and its lantern flame.
         let bob = (t * 9.0).sin().abs() * 0.03;
-        let me = GlyphSprite { pos: walker + Vec3::Y * bob, ..GlyphSprite::new(walker, 0.42, Vec3::new(0.95, 0.9, 0.8)) };
+        let me =
+            GlyphSprite { pos: walker + Vec3::Y * bob, ..GlyphSprite::new(walker, 0.42, Vec3::new(0.95, 0.9, 0.8)) };
         // Drawn in its own color (the lantern beside it would wash it out).
         let me = GlyphSprite { color: Vec3::new(0.62, 0.6, 0.55), ..me };
         // Facing the camera, so it reads as `@` from any angle, even above.
         let style = SpriteStyle { unlit: true, facing: Facing::Camera, ..SpriteStyle::new(sc.walker_set) };
         r.draw_sprites(&[me], &style);
-        let flame = GlyphSprite { glyph: 0, ..GlyphSprite::new(lantern - Vec3::Y * 0.04, 0.09, Vec3::new(2.5, 1.6, 0.6)) };
+        let flame =
+            GlyphSprite { glyph: 0, ..GlyphSprite::new(lantern - Vec3::Y * 0.04, 0.09, Vec3::new(2.5, 1.6, 0.6)) };
         r.draw_sprites(&[flame], &SpriteStyle::glow(sc.spark_set));
 
         // The hottest embers light the ground under them a little.
@@ -614,7 +665,13 @@ impl Meadow {
                         (t * 0.17 + s * 1.3).cos() * 1.5,
                     );
                 let blink = (0.5 + 0.5 * (t * 2.0 + s * 5.0).sin()).powi(3);
-                GlyphSprite { pos: p, size: 0.06, color: Vec3::new(1.6, 2.2, 0.6) * (0.2 + 1.3 * blink), phase: 0.0, glyph: 2 }
+                GlyphSprite {
+                    pos: p,
+                    size: 0.06,
+                    color: Vec3::new(1.6, 2.2, 0.6) * (0.2 + 1.3 * blink),
+                    phase: 0.0,
+                    glyph: 2,
+                }
             })
             .collect();
         if self.small_lights {
@@ -624,11 +681,12 @@ impl Meadow {
         }
         r.draw_sprites(&flies, &SpriteStyle::glow(sc.spark_set));
 
-        Some(r.render_layer())
+        Some(if letters { r.render_hybrid(s, &ascii).ok()? } else { r.render_layer() })
     }
 }
 
 fn main() -> std::io::Result<()> {
-    let config = Config { title: "a.engine · meadow".into(), cols: 160, rows: 50, fit_window: true, ..Default::default() };
+    let config =
+        Config { title: "a.engine · meadow".into(), cols: 160, rows: 50, fit_window: true, ..Default::default() };
     aengine::run(config, Meadow::new())
 }
