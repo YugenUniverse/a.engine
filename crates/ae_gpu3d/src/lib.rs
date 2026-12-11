@@ -1082,6 +1082,12 @@ impl Gpu3D {
     /// `size` screen pixels. The render is a whole number of pixels per
     /// cell (so the cells' letters and the strokes line up exactly), about
     /// `render_scale` of the screen's; the layer stretches it back.
+    /// The finer letter grid of the last hybrid fit (columns, rows), when
+    /// `fine_letters` > 1 (otherwise the letters are the view's cells).
+    pub fn letter_grid(&self) -> Option<(u32, u32)> {
+        self.fine_grid
+    }
+
     pub fn fit_hybrid(&mut self, view: Rect, size: (u32, u32)) {
         self.place = None;
         self.fit_hybrid_area(view, size);

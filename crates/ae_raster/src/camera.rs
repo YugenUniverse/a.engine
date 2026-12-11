@@ -61,6 +61,11 @@ pub struct Camera3D {
     pub yaw: f32,
     /// Look up (+) or down (-) in radians, kept within ±89°.
     pub pitch: f32,
+    /// Tilt around the view direction in radians: positive leans the
+    /// camera's top to the left, so the picture turns clockwise (shake, a
+    /// banking flight, a dutch angle). Camera-facing glyph sprites stay
+    /// upright in the world (they lean with the picture).
+    pub roll: f32,
     pub projection: Projection,
     pub near: f32,
     pub far: f32,
@@ -72,6 +77,7 @@ impl Default for Camera3D {
             position: Vec3::new(0.0, 0.0, 5.0),
             yaw: 0.0,
             pitch: 0.0,
+            roll: 0.0,
             projection: Projection::Perspective { fov_y: 60f32.to_radians() },
             near: 0.05,
             far: 500.0,
@@ -97,12 +103,54 @@ impl Camera3D {
         Vec3::new(sy * cp, sp, -cy * cp)
     }
 
+    /// The picture's right, in the world (tilted by `roll`).
     pub fn right(&self) -> Vec3 {
-        self.forward().cross(Vec3::Y).normalize()
+        let (r, u) = self.level_axes();
+        if self.roll == 0.0 {
+            return r;
+        }
+        let (s, c) = self.roll.sin_cos();
+        r * c + u * s
     }
 
+    /// The picture's up, in the world (tilted by `roll`).
     pub fn up(&self) -> Vec3 {
-        self.right().cross(self.forward())
+        let (r, u) = self.level_axes();
+        if self.roll == 0.0 {
+            return u;
+        }
+        let (s, c) = self.roll.sin_cos();
+        u * c - r * s
+    }
+
+    /// Right and up without roll.
+    fn level_axes(&self) -> (Vec3, Vec3) {
+        let f = self.forward();
+        let r = f.cross(Vec3::Y).normalize();
+        (r, r.cross(f))
+    }
+
+    /// Where "ahead" is on the ground: the view direction flattened (for
+    /// walking relative to the camera, whatever its pitch and roll).
+    pub fn ground_forward(&self) -> Vec3 {
+        let (s, c) = self.yaw.sin_cos();
+        Vec3::new(s, 0.0, -c)
+    }
+
+    /// The ground's right as seen from the camera (flat).
+    pub fn ground_right(&self) -> Vec3 {
+        let (s, c) = self.yaw.sin_cos();
+        Vec3::new(c, 0.0, s)
+    }
+
+    /// This camera turned by `[yaw, pitch, roll]` (radians): for shake
+    /// (`ae_fx::Shake::rotation` gives them) or a look about that doesn't
+    /// change the rig.
+    pub fn turned(mut self, [yaw, pitch, roll]: [f32; 3]) -> Self {
+        self.yaw += yaw;
+        self.pitch = (self.pitch + pitch).clamp(-MAX_PITCH, MAX_PITCH);
+        self.roll += roll;
+        self
     }
 
     /// Turn to face a point.
@@ -122,9 +170,10 @@ impl Camera3D {
         self.pitch = (self.pitch + dpitch).clamp(-MAX_PITCH, MAX_PITCH);
     }
 
-    /// Move relative to where the camera looks: x right, y up, z forward.
+    /// Move relative to where the camera looks: x right (level), y up, z
+    /// forward.
     pub fn move_local(&mut self, d: Vec3) {
-        self.position += self.right() * d.x + Vec3::Y * d.y + self.forward() * d.z;
+        self.position += self.level_axes().0 * d.x + Vec3::Y * d.y + self.forward() * d.z;
     }
 
     /// Zoom in by `factor` (> 1 = closer view): narrows the fov
@@ -140,7 +189,7 @@ impl Camera3D {
     }
 
     pub fn view(&self) -> Mat4 {
-        glam::camera::rh::view::look_to_mat4(self.position, self.forward(), Vec3::Y)
+        glam::camera::rh::view::look_to_mat4(self.position, self.forward(), self.up())
     }
 
     /// The near and far planes actually used (kept valid).

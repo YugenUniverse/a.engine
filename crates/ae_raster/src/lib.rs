@@ -10,6 +10,7 @@
 
 pub mod ascii;
 pub mod camera;
+pub mod camera_rigs;
 pub mod lighting;
 pub mod mesh;
 pub mod names;
@@ -21,6 +22,7 @@ pub mod texture;
 
 pub use ascii::{Background, ColorStyle, Glow, GlyphSet, History, Mode, Stability, Style};
 pub use camera::{Camera3D, FlyCam, Follow, Orbit, Projection, Ray};
+pub use camera_rigs::{CameraPath, FirstPerson, Isometric, ShotKey};
 pub use glam;
 pub use lighting::{Fog, Shadow, ShadowMap};
 pub use mesh::{Mesh, Vertex};

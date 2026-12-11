@@ -36,6 +36,7 @@ use aengine::ai::{Curve, Fsm, Noise, Noticeable, Perception, Senses, Utility, ad
 use aengine::app::actions::{Binding, InputMap};
 use aengine::asset::{Humanoid, Model, Play, Player};
 use aengine::core::{PadAxis, PadButton};
+use aengine::fx::Shake;
 use aengine::gpu3d::{
     AsciiSprite, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId, ParticleEmitter,
     Particles, SpriteBatch, SpriteStyle, Wind,
@@ -45,6 +46,7 @@ use aengine::nav::{NavAgent, NavGrid, NavSettings, Navigation, add_navigation};
 use aengine::physics::{Body, CharacterController, CharacterMove, CharacterState, Collider, Physics, add_physics};
 use aengine::prelude::*;
 use aengine::raster::glam::{Mat4, Quat, Vec2, Vec3};
+use aengine::raster::{CameraPath, FirstPerson, Isometric};
 use aengine::raster::{
     Fog, Follow, GlyphMapping, GlyphSetId, Heightmap, Light, Material, Mesh, Orbit, Shadow, SurfaceGlyphs, Texture,
     TextureId,
@@ -216,6 +218,7 @@ enum Act {
     ZoomOut,
     Trail,
     Pause,
+    View,
     Controls,
     Quit,
     // The controls screen.
@@ -227,7 +230,7 @@ enum Act {
 }
 
 /// The actions the controls screen lists (rebindable).
-const PLAY_ACTS: [Act; 15] = [
+const PLAY_ACTS: [Act; 16] = [
     Act::Forward,
     Act::Back,
     Act::Left,
@@ -241,6 +244,7 @@ const PLAY_ACTS: [Act; 15] = [
     Act::ZoomOut,
     Act::Trail,
     Act::Pause,
+    Act::View,
     Act::Controls,
     Act::Quit,
 ];
@@ -256,14 +260,15 @@ fn controls() -> InputMap<Act> {
         (Act::Left, vec![c('a'), K(Key::Left), Axis(PadAxis::LeftX, false)]),
         (Act::Right, vec![c('d'), K(Key::Right), Axis(PadAxis::LeftX, true)]),
         (Act::Jump, vec![c(' '), Pad(PadButton::South)]),
-        (Act::LookLeft, vec![Axis(PadAxis::RightX, false)]),
-        (Act::LookRight, vec![Axis(PadAxis::RightX, true)]),
+        (Act::LookLeft, vec![c('z'), Axis(PadAxis::RightX, false)]),
+        (Act::LookRight, vec![c('x'), Axis(PadAxis::RightX, true)]),
         (Act::LookUp, vec![Axis(PadAxis::RightY, true)]),
         (Act::LookDown, vec![Axis(PadAxis::RightY, false)]),
         (Act::ZoomIn, vec![Scroll(true), Pad(PadButton::RightBumper)]),
         (Act::ZoomOut, vec![Scroll(false), Pad(PadButton::LeftBumper)]),
         (Act::Trail, vec![c('o'), Pad(PadButton::North)]),
         (Act::Pause, vec![c('p'), Pad(PadButton::Start)]),
+        (Act::View, vec![c('v'), Pad(PadButton::RightStick)]),
         (Act::Controls, vec![c('k'), Pad(PadButton::Select)]),
         (Act::Quit, vec![c('q'), K(Key::Escape)]),
     ];
@@ -288,6 +293,7 @@ fn controls() -> InputMap<Act> {
         (Act::ZoomOut, "zoom out"),
         (Act::Trail, "walk the trail"),
         (Act::Pause, "pause"),
+        (Act::View, "change view"),
         (Act::Controls, "controls"),
         (Act::Quit, "quit"),
         (Act::MenuUp, "menu_up"),
@@ -324,6 +330,61 @@ fn controls_file() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
     Some(base.join("aengine").join("night_garden.keys"))
+}
+
+/// How the garden is seen (`v` cycles).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum View {
+    /// Behind the figure (`Follow`, kept out of the stones).
+    Follow,
+    /// Through the figure's eyes (`FirstPerson`).
+    Eyes,
+    /// From above at an angle, orthographic (`Isometric`); z / x turn it.
+    Isometric,
+    /// A slow flight round the ruin (`CameraPath`).
+    Flyover,
+}
+
+impl View {
+    fn next(self) -> View {
+        match self {
+            View::Follow => View::Eyes,
+            View::Eyes => View::Isometric,
+            View::Isometric => View::Flyover,
+            View::Flyover => View::Follow,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            View::Follow => "follow",
+            View::Eyes => "first person",
+            View::Isometric => "isometric",
+            View::Flyover => "flyover",
+        }
+    }
+}
+
+/// The flyover: round the ruin, low between the far pillars' gaps and high
+/// over the hill, banking a little; a loop of about 50 s.
+fn flyover(land: &Heightmap) -> CameraPath {
+    let centre = land.ground(RUIN.x, RUIN.y);
+    let mut path = CameraPath::new();
+    for i in 0..10 {
+        let a = i as f32 / 10.0 * std::f32::consts::TAU + 0.4;
+        let (r, h, fov, roll) = match i % 3 {
+            0 => (8.5, 1.6, 50.0, 0.03),
+            1 => (12.0, 4.5, 40.0, -0.02),
+            _ => (16.0, 2.6, 34.0, 0.0),
+        };
+        let xz = RUIN + Vec2::new(a.cos(), a.sin()) * r;
+        let at = Vec3::new(xz.x, land.ground(xz.x, xz.y).y.max(centre.y - 2.0) + h, xz.y);
+        // Looking at the fire, a little ahead along the way round.
+        let ahead = Vec2::new(-a.sin(), a.cos()) * 1.5;
+        let target = centre + Vec3::new(ahead.x, 0.9, ahead.y);
+        path = path.key(i as f32, at, target).lens(fov, roll);
+    }
+    path.looped(1.0).even_pace(50.0)
 }
 
 /// The controls screen: the row picked, and whether it waits for the
@@ -760,6 +821,14 @@ struct Garden {
     error: Option<String>,
     land: Heightmap,
     camera: Follow,
+    /// How it's seen, and the rigs of the other views.
+    view: View,
+    eyes: FirstPerson,
+    iso: Isometric,
+    flyover: CameraPath,
+    fly_t: f32,
+    /// Hard landings shake the camera.
+    shake: Shake,
     figure: Figure,
     /// The world the figure walks in: the hill, the ruin's stones, loose
     /// rubble.
@@ -951,6 +1020,12 @@ impl Garden {
             figure: Figure { pos: start, facing: Vec3::new(0.3, 0.0, -1.0).normalize(), speed: 0.0, next: 1 },
             player,
             footfalls: Vec::new(),
+            view: View::Follow,
+            eyes: FirstPerson::new(start, 0.0),
+            iso: Isometric::new(start, 14.0),
+            flyover: flyover(&land),
+            fly_t: 0.0,
+            shake: Shake::default(),
             land,
             camera,
             drag: None,
@@ -1005,6 +1080,16 @@ impl Garden {
         }
         // How fast it really goes over the ground (against a pillar: not).
         let st = *self.sim.world.get::<CharacterState>(self.walker).unwrap();
+        // A hard landing shakes the camera (a jump on the flat barely).
+        if let Some(v) = st.landed {
+            self.shake.add(((v - 2.5) / 8.0).clamp(0.0, 0.7));
+            self.eyes.land(v);
+        }
+        self.shake.update(dt);
+        self.eyes.update(self.figure.pos, st.velocity, st.grounded, dt);
+        self.iso.track(self.figure.pos);
+        self.iso.update(dt);
+        self.fly_t += dt;
         // Walking past a slow amble, standing below a slower one (apart, so
         // it doesn't flicker at the edge); the walk runs with the ground,
         // feet planted at any speed.
@@ -1247,6 +1332,22 @@ impl Game for Garden {
         if self.input.pressed(ctx, Act::Pause) {
             self.paused = !self.paused;
         }
+        if self.input.pressed(ctx, Act::View) {
+            self.view = self.view.next();
+            match self.view {
+                // Looking the way the follow camera looked, level.
+                View::Eyes => {
+                    self.eyes.yaw = self.camera.orbit.yaw;
+                    self.eyes.pitch = -0.1;
+                }
+                View::Isometric => {
+                    self.iso.track(self.figure.pos);
+                    self.iso.snap();
+                }
+                View::Flyover => self.fly_t = 0.0,
+                View::Follow => {}
+            }
+        }
         if self.input.pressed(ctx, Act::Jump) {
             self.idle = 0.0;
             self.sim.world.get_mut::<CharacterMove>(self.walker).unwrap().jump = true;
@@ -1258,7 +1359,10 @@ impl Game for Garden {
                 MouseKind::Drag(MouseButton::Left) => {
                     if let Some(last) = self.drag {
                         let d = m.pos - last;
-                        self.camera.orbit.rotate(d.x as f32 * 0.03, -d.y as f32 * 0.05);
+                        match self.view {
+                            View::Eyes => self.eyes.look(d.x as f32 * 0.02, -d.y as f32 * 0.035),
+                            _ => self.camera.orbit.rotate(d.x as f32 * 0.03, -d.y as f32 * 0.05),
+                        }
                     }
                     self.drag = Some(m.pos);
                 }
@@ -1270,13 +1374,24 @@ impl Game for Garden {
             if self.input.pressed(ctx, a) {
                 self.camera.zoom_lag = 0.3;
                 self.camera.zoom_by(k);
+                self.iso.zoom_by(k);
             }
         }
-        // Looking about with a stick (or keys bound to it).
+        // Looking about with a stick (or keys bound to it); the isometric
+        // view turns by quarters.
         let (lx, ly) = self.input.stick(ctx, Act::LookLeft, Act::LookRight, Act::LookDown, Act::LookUp);
-        if lx != 0.0 || ly != 0.0 {
-            let dt = ctx.dt().min(0.1);
-            self.camera.orbit.rotate(lx * 2.2 * dt, ly * 1.4 * dt);
+        let dt = ctx.dt().min(0.1);
+        match self.view {
+            View::Isometric => {
+                if self.input.pressed(ctx, Act::LookLeft) {
+                    self.iso.turn(-1);
+                }
+                if self.input.pressed(ctx, Act::LookRight) {
+                    self.iso.turn(1);
+                }
+            }
+            View::Eyes => self.eyes.look(lx * 2.2 * dt, ly * 1.4 * dt),
+            _ => self.camera.orbit.rotate(lx * 2.2 * dt, ly * 1.4 * dt),
         }
         self.camera.orbit.pitch = self.camera.orbit.pitch.clamp(-1.35, -0.02);
         // Frames still render while paused (the camera moves): keep tuning.
@@ -1289,9 +1404,14 @@ impl Game for Garden {
 
         // Walking moves relative to where the camera looks.
         let (rt, fw) = self.input.stick(ctx, Act::Left, Act::Right, Act::Back, Act::Forward);
-        let yaw = self.camera.orbit.yaw;
-        let ahead = Vec3::new(yaw.sin(), 0.0, -yaw.cos());
-        let right = Vec3::new(yaw.cos(), 0.0, yaw.sin());
+        let (right, ahead) = match self.view {
+            View::Eyes => self.eyes.ground_axes(),
+            View::Isometric => self.iso.ground_axes(),
+            _ => {
+                let c = aengine::raster::Camera3D { yaw: self.camera.orbit.yaw, ..Default::default() };
+                (c.ground_right(), c.ground_forward())
+            }
+        };
         self.advance(dt, ahead * fw + right * rt);
     }
 
@@ -1315,16 +1435,17 @@ impl Game for Garden {
             Some(i) => format!("{}%", (SCALES[i] * 100.0).round()),
         };
         let status = format!(
-            " night garden · [#fff]{}[/] fps · resolution [#8cf]{resolution}[/] · shot [#8cf]{}[/] · walking [#8cf]{walk}[/] · \
+            " night garden · [#fff]{}[/] fps · resolution [#8cf]{resolution}[/] · view [#8cf]{}[/] · shot [#8cf]{}[/] · walking [#8cf]{walk}[/] · \
              fox [#8cf]{}[/] · {}k glyph sprites · {} lights",
             ctx.fps().round(),
+            self.view.name(),
             ["wide", "mid", "close"][self.shot],
             self.fox.doing().name(),
             sc.r.stats.sprites / 1000,
             sc.r.stats.point_lights,
         );
         let keys = format!(
-            " [#fff]arrows/wasd[/] walk · [#fff]o[/] trail · [#fff]1 2 3[/] shot · [#fff]c[/] cinematic [#8cf]{}[/] · \
+            " [#fff]arrows/wasd[/] walk · [#fff]o[/] trail · [#fff]v[/] view · [#fff]z x[/] turn · [#fff]1 2 3[/] shot · [#fff]c[/] cinematic [#8cf]{}[/] · \
              [#fff]drag[/] orbit · [#fff]wheel[/] zoom · [#fff]r[/] resolution · [#fff]g[/] grass [#8cf]{}[/] · \
              [#fff]b[/] bloom [#8cf]{}[/] · [#fff]f[/] fog [#8cf]{}[/] · [#fff]space[/] jump · [#fff]p[/] pause · [#fff]k[/] controls · [#fff]q[/] quit ",
             on(self.cinematic),
@@ -1353,13 +1474,43 @@ impl Garden {
         let sc = self.scene.as_mut()?;
         let t = self.t;
         let r = &mut sc.r;
-        self.camera.apply(&mut r.camera);
-        // Raised to see over the ground (looking at the same point).
-        let target = self.camera.orbit.target;
-        let floor = self.land.height_at(r.camera.position.x, r.camera.position.z) + 0.3;
-        r.camera.position.y = (r.camera.position.y + self.lift).max(floor);
-        r.camera.look_at(target);
-        let dist = self.camera.orbit.distance;
+        // (Each view sets the lens it needs: back to the usual first.)
+        let lens = aengine::raster::Camera3D::default();
+        (r.camera.projection, r.camera.near, r.camera.far, r.camera.roll) = (lens.projection, lens.near, lens.far, 0.0);
+        // How far off the camera is (fog and shadows widen with it), where
+        // fog starts, and where grass starts fading.
+        let (dist, fog_start, grass_near) = match self.view {
+            View::Follow => {
+                self.camera.apply(&mut r.camera);
+                // Raised to see over the ground (looking at the same point).
+                let target = self.camera.orbit.target;
+                let floor = self.land.height_at(r.camera.position.x, r.camera.position.z) + 0.3;
+                r.camera.position.y = (r.camera.position.y + self.lift).max(floor);
+                r.camera.look_at(target);
+                let d = self.camera.orbit.distance;
+                (d, (d * 0.7).max(10.0), (d * 0.8).max(7.0))
+            }
+            View::Eyes => {
+                self.eyes.apply(&mut r.camera);
+                (6.0, 10.0, 7.0)
+            }
+            View::Isometric => {
+                // Smoothly, not on the letter grid: following a walker, a
+                // whole-cell pan jumps the picture a cell every few frames
+                // (the user saw it shake with every step).
+                self.iso.apply(&mut r.camera);
+                // (Orthographic: everything is about `back()` from the eye;
+                // fog starts round the looked-at point, grass is all seen.)
+                let back = self.iso.back();
+                (self.iso.height * 0.6, back - self.iso.height * 0.3, back + self.iso.height)
+            }
+            View::Flyover => {
+                self.flyover.apply(self.fly_t, &mut r.camera);
+                let d = self.flyover.sample(self.fly_t).map_or(12.0, |k| k.position.distance(k.target));
+                (d, (d * 0.7).max(10.0), (d * 0.8).max(7.0))
+            }
+        };
+        r.camera = r.camera.turned(self.shake.rotation());
         r.render_scale = match self.scale {
             None => self.auto.scale(),
             Some(i) => SCALES[i],
@@ -1374,14 +1525,16 @@ impl Garden {
         r.winds = vec![Wind { strength: 0.3, ..Wind::default() }];
         r.bloom = self.bloom.then_some(Bloom { threshold: 0.55, radius: 0.045, strength: 2.2 });
         // Fog and shadows widen with the shot.
-        r.fog = self.fog.then_some(Fog {
-            color: Vec3::new(0.03, 0.04, 0.09),
-            density: 0.03,
-            start: (dist * 0.7).max(10.0),
-        });
+        r.fog = self.fog.then_some(Fog { color: Vec3::new(0.03, 0.04, 0.09), density: 0.03, start: fog_start });
         let me = self.figure.pos;
-        r.shadow =
-            Some(Shadow { center: me, radius: (dist * 0.7).clamp(9.0, 26.0), resolution: 1024, ..Shadow::default() });
+        // (The flyover's shadows are round the ruin it circles.)
+        let shade_at = if self.view == View::Flyover { self.land.ground(RUIN.x, RUIN.y) } else { me };
+        r.shadow = Some(Shadow {
+            center: shade_at,
+            radius: (dist * 0.7).clamp(9.0, 26.0),
+            resolution: 1024,
+            ..Shadow::default()
+        });
         // The moon behind the ruin, low: it rims the pillars, the fire
         // lights them from inside.
         // (Drawn lower in the sky than its light comes from, so it shows in
@@ -1527,41 +1680,46 @@ impl Garden {
             );
         }
 
-        // The moon, far away, glowing a little, beyond the fog.
+        // The moon, far away, glowing a little, beyond the fog. (Not from
+        // above, orthographic: no sky in view, and "far away" isn't.)
         let moon = r.camera.position - moon_dir * 110.0;
-        r.draw(
-            sc.ball,
-            Mat4::from_translation(moon) * Mat4::from_scale(Vec3::splat(5.5)),
-            &Material {
-                unlit: true,
-                fog: false,
-                glyphs: Some(
-                    sg(sc.ramp, 0.6).mapping(GlyphMapping::Surface).colors(Vec3::splat(1.2), Vec3::splat(0.25)),
-                ),
-                ..Material::color(Vec3::new(0.85, 0.88, 0.95))
-            },
-        );
+        if self.view != View::Isometric {
+            r.draw(
+                sc.ball,
+                Mat4::from_translation(moon) * Mat4::from_scale(Vec3::splat(5.5)),
+                &Material {
+                    unlit: true,
+                    fog: false,
+                    glyphs: Some(
+                        sg(sc.ramp, 0.6).mapping(GlyphMapping::Surface).colors(Vec3::splat(1.2), Vec3::splat(0.25)),
+                    ),
+                    ..Material::color(Vec3::new(0.85, 0.88, 0.95))
+                },
+            );
+        }
 
         // The figure: made and animated in code (ae_asset::Humanoid), in
         // fine cloth glyphs, a lantern in hand. A faint glow of its own,
         // so it reads against the moonlit sky.
+        // (Not through its own eyes: its light still lights the way.)
         let cloth = sc.cloth;
-        r.draw_model_posed(&sc.body, &self.body, &pose, place, |m| Material {
-            // (Its colors are vertex colors: the material is white.)
-            emissive: Vec3::splat(0.07),
-            // Along the body's UVs: the glyphs ride on the cloth as it bends.
-            glyphs: Some(sg(cloth, 0.03).mapping(GlyphMapping::Surface).colors(Vec3::splat(1.4), Vec3::splat(0.4))),
-            ..*m
-        });
-        let lamp = Mat4::from_translation(lantern) * Mat4::from_scale(Vec3::splat(0.09));
-        r.draw(sc.cube, lamp, &Material { unlit: true, ..Material::color(Vec3::new(1.8, 1.2, 0.5)) });
+        if self.view != View::Eyes {
+            r.draw_model_posed(&sc.body, &self.body, &pose, place, |m| Material {
+                // (Its colors are vertex colors: the material is white.)
+                emissive: Vec3::splat(0.07),
+                // Along the body's UVs: the glyphs ride on the cloth as it bends.
+                glyphs: Some(sg(cloth, 0.03).mapping(GlyphMapping::Surface).colors(Vec3::splat(1.4), Vec3::splat(0.4))),
+                ..*m
+            });
+            let lamp = Mat4::from_translation(lantern) * Mat4::from_scale(Vec3::splat(0.09));
+            r.draw(sc.cube, lamp, &Material { unlit: true, ..Material::color(Vec3::new(1.8, 1.2, 0.5)) });
+        }
 
         if self.grass_on {
             // Far grass fades into the ground's green; the fade moves out
             // with the shot so wide views still show the meadow near the
             // figure.
-            let near = (dist * 0.8).max(7.0);
-            let fade = Some((near, near + 10.0));
+            let fade = Some((grass_near, grass_near + 10.0));
             let grass = SpriteStyle { fade, ..SpriteStyle::grass(sc.grass_set, 3) };
             r.draw_sprite_batch(sc.grass, &grass);
             let flowers = SpriteStyle { wind: 0.7, fade, field: true, ..SpriteStyle::new(sc.flower_set) };
@@ -1803,6 +1961,82 @@ mod tests {
     }
 
     #[test]
+    fn the_other_views_see_from_good_places() {
+        let mut g = Garden::new();
+        // The flyover, every 0.1 s round its loop: above the hill and out
+        // of every stone, never jumping.
+        let phys = g.sim.world.resource::<Physics>();
+        let pillar = g.land.ground(pillar_at(0).x, pillar_at(0).y) + Vec3::Y;
+        assert!(!phys.overlapping_ball(pillar, 0.5, &[g.ground]).is_empty(), "(the check finds stone)");
+        let (mut last, mut lowest, mut fastest) = (None::<Vec3>, f32::MAX, 0.0f32);
+        for i in 0..=(g.flyover.duration() * 10.0) as i32 {
+            let k = g.flyover.sample(i as f32 * 0.1).unwrap();
+            let p = k.position;
+            lowest = lowest.min(p.y - g.land.height_at(p.x, p.z));
+            let inside = phys.overlapping_ball(p, 0.5, &[g.ground]);
+            assert!(inside.is_empty(), "at {:.1} s inside {inside:?} at {p}", i as f32 * 0.1);
+            if let Some(l) = last {
+                fastest = fastest.max(p.distance(l) / 0.1);
+            }
+            last = Some(p);
+        }
+        assert!(lowest > 1.0, "{lowest}");
+        assert!(fastest < 3.5, "{fastest} m/s");
+        // Through the figure's eyes: walking ahead goes where it looks, the
+        // eye at head height.
+        g.view = View::Eyes;
+        g.eyes.yaw = 1.0;
+        let from = g.figure.pos;
+        for _ in 0..120 {
+            let (_, ahead) = g.eyes.ground_axes();
+            g.advance(1.0 / 60.0, ahead);
+        }
+        let went = g.figure.pos - from;
+        let (_, ahead) = g.eyes.ground_axes();
+        assert!(went.dot(ahead) > 1.5 && went.dot(ahead) > 4.0 * went.cross(ahead).length(), "{went}");
+        let eye = g.eyes.eye_position().y - g.figure.pos.y;
+        assert!((1.5..1.7).contains(&eye), "{eye}");
+        // The isometric view keeps the figure in the middle.
+        g.view = View::Isometric;
+        g.iso.snap();
+        let mut cam = aengine::raster::Camera3D::default();
+        g.iso.apply(&mut cam);
+        let p = cam.project(g.figure.pos, 1.6).unwrap();
+        assert!(p.x.abs() < 0.01 && p.y.abs() < 0.01, "{p}");
+    }
+
+    /// The isometric view pans smoothly after the walker: no frame moves
+    /// the picture by a whole letter cell (snapped to the grid it jumped
+    /// one every 10–11 frames, which read as a shake with every step).
+    #[test]
+    fn the_isometric_view_pans_smoothly() {
+        let mut g = Garden::new();
+        g.view = View::Isometric;
+        g.iso.track(g.figure.pos);
+        g.iso.snap();
+        let mut cam = aengine::raster::Camera3D::default();
+        let (cols, rows, aspect) = (296.0, 100.0, 1.64);
+        let (mut last, mut biggest, mut went) = (None::<Vec3>, 0.0f32, 0.0f32);
+        for _ in 0..240 {
+            let (_, ahead) = g.iso.ground_axes();
+            g.advance(1.0 / 60.0, ahead);
+            g.iso.apply(&mut cam);
+            if let Some(l) = last {
+                let d = cam.position - l;
+                let cells = Vec2::new(
+                    d.dot(cam.right()) / (g.iso.height * aspect / cols),
+                    d.dot(cam.up()) / (g.iso.height / rows),
+                );
+                biggest = biggest.max(cells.length());
+                went += cells.length();
+            }
+            last = Some(cam.position);
+        }
+        assert!(went > 10.0, "it panned: {went} cells");
+        assert!(biggest < 0.5, "a frame moved {biggest} cells");
+    }
+
+    #[test]
     fn the_fox_chooses_what_to_do() {
         let mut g = Garden::new();
         let mut log: Vec<FoxDo> = Vec::new();
@@ -1903,6 +2137,27 @@ mod tests {
         g.paused = true;
         if let Ok(v) = std::env::var("NG_SEP") {
             g.style.separation = v.parse().unwrap();
+        }
+        // `NG_VIEW`: eyes (looking `NG_YAW`), iso (turned `NG_TURN`
+        // quarters), or fly (at `NG_T` seconds).
+        match std::env::var("NG_VIEW").as_deref() {
+            Ok("eyes") => {
+                g.view = View::Eyes;
+                g.eyes.yaw = env("NG_YAW", 2.3);
+                g.eyes.pitch = env("NG_PITCH", -0.1);
+            }
+            Ok("iso") => {
+                g.view = View::Isometric;
+                g.iso.quarter = env("NG_TURN", 0.0) as i32;
+                g.iso.goal_height = env("NG_DIST", 14.0);
+                g.iso.track(g.figure.pos);
+                g.iso.snap();
+            }
+            Ok("fly") => {
+                g.view = View::Flyover;
+                g.fly_t = env("NG_T", 0.0);
+            }
+            _ => {}
         }
         let view = Rect::new(0, 0, 160, 50);
         for _ in 0..20 {
