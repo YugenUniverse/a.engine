@@ -33,7 +33,9 @@
 use std::f32::consts::{PI, TAU};
 
 use aengine::ai::{Curve, Fsm, Noise, Noticeable, Perception, Senses, Utility, add_perception, consider};
+use aengine::app::actions::{Binding, InputMap};
 use aengine::asset::{Humanoid, Model, Play, Player};
+use aengine::core::{PadAxis, PadButton};
 use aengine::gpu3d::{
     AsciiSprite, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId, ParticleEmitter,
     Particles, SpriteBatch, SpriteStyle, Wind,
@@ -196,6 +198,143 @@ const FOX_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/models/fox/f
 const FOX_SCALE: f32 = 0.0065;
 /// Its run is authored slow (a lazy lope at 1x, as the model viewer found).
 const FOX_RUN_PACE: f32 = 1.7;
+
+/// What the player can do (bound to keys, mouse and gamepad in
+/// `controls()`; rebound on the controls screen, `k`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Act {
+    Forward,
+    Back,
+    Left,
+    Right,
+    Jump,
+    LookLeft,
+    LookRight,
+    LookUp,
+    LookDown,
+    ZoomIn,
+    ZoomOut,
+    Trail,
+    Pause,
+    Controls,
+    Quit,
+    // The controls screen.
+    MenuUp,
+    MenuDown,
+    MenuPick,
+    MenuBack,
+    MenuReset,
+}
+
+/// The actions the controls screen lists (rebindable).
+const PLAY_ACTS: [Act; 15] = [
+    Act::Forward,
+    Act::Back,
+    Act::Left,
+    Act::Right,
+    Act::Jump,
+    Act::LookLeft,
+    Act::LookRight,
+    Act::LookUp,
+    Act::LookDown,
+    Act::ZoomIn,
+    Act::ZoomOut,
+    Act::Trail,
+    Act::Pause,
+    Act::Controls,
+    Act::Quit,
+];
+
+/// The default bindings: keyboard and mouse, and a gamepad (left stick
+/// walks, right stick looks).
+fn controls() -> InputMap<Act> {
+    use Binding::{Axis, Key as K, Mouse, Pad, Scroll};
+    let c = |ch| K(Key::Char(ch));
+    let play = [
+        (Act::Forward, vec![c('w'), K(Key::Up), Axis(PadAxis::LeftY, true)]),
+        (Act::Back, vec![c('s'), K(Key::Down), Axis(PadAxis::LeftY, false)]),
+        (Act::Left, vec![c('a'), K(Key::Left), Axis(PadAxis::LeftX, false)]),
+        (Act::Right, vec![c('d'), K(Key::Right), Axis(PadAxis::LeftX, true)]),
+        (Act::Jump, vec![c(' '), Pad(PadButton::South)]),
+        (Act::LookLeft, vec![Axis(PadAxis::RightX, false)]),
+        (Act::LookRight, vec![Axis(PadAxis::RightX, true)]),
+        (Act::LookUp, vec![Axis(PadAxis::RightY, true)]),
+        (Act::LookDown, vec![Axis(PadAxis::RightY, false)]),
+        (Act::ZoomIn, vec![Scroll(true), Pad(PadButton::RightBumper)]),
+        (Act::ZoomOut, vec![Scroll(false), Pad(PadButton::LeftBumper)]),
+        (Act::Trail, vec![c('o'), Pad(PadButton::North)]),
+        (Act::Pause, vec![c('p'), Pad(PadButton::Start)]),
+        (Act::Controls, vec![c('k'), Pad(PadButton::Select)]),
+        (Act::Quit, vec![c('q'), K(Key::Escape)]),
+    ];
+    let menu = [
+        (Act::MenuUp, vec![K(Key::Up), c('w'), Pad(PadButton::DPadUp), Axis(PadAxis::LeftY, true)]),
+        (Act::MenuDown, vec![K(Key::Down), c('s'), Pad(PadButton::DPadDown), Axis(PadAxis::LeftY, false)]),
+        (Act::MenuPick, vec![K(Key::Enter), Pad(PadButton::South), Mouse(aengine::core::MouseButton::Left)]),
+        (Act::MenuBack, vec![K(Key::Escape), c('k'), Pad(PadButton::East), Pad(PadButton::Select)]),
+        (Act::MenuReset, vec![K(Key::Delete), K(Key::Backspace), Pad(PadButton::West)]),
+    ];
+    let names = [
+        (Act::Forward, "walk forward"),
+        (Act::Back, "walk back"),
+        (Act::Left, "walk left"),
+        (Act::Right, "walk right"),
+        (Act::Jump, "jump"),
+        (Act::LookLeft, "look left"),
+        (Act::LookRight, "look right"),
+        (Act::LookUp, "look up"),
+        (Act::LookDown, "look down"),
+        (Act::ZoomIn, "zoom in"),
+        (Act::ZoomOut, "zoom out"),
+        (Act::Trail, "walk the trail"),
+        (Act::Pause, "pause"),
+        (Act::Controls, "controls"),
+        (Act::Quit, "quit"),
+        (Act::MenuUp, "menu_up"),
+        (Act::MenuDown, "menu_down"),
+        (Act::MenuPick, "menu_pick"),
+        (Act::MenuBack, "menu_back"),
+        (Act::MenuReset, "menu_reset"),
+    ];
+    let mut m = InputMap::new();
+    for (a, n) in names {
+        m = m.action(a, &n.replace(' ', "_"));
+    }
+    m = m.context("play", false).context("menu", true);
+    for (a, bs) in play {
+        for b in bs {
+            m = m.bind("play", a, b);
+        }
+    }
+    for (a, bs) in menu {
+        for b in bs {
+            m = m.bind("menu", a, b);
+        }
+    }
+    m.set_active("menu", false);
+    m
+}
+
+/// Where rebound controls are kept between runs.
+fn controls_file() -> Option<std::path::PathBuf> {
+    if cfg!(test) {
+        return None; // (tests leave the player's controls alone)
+    }
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+    Some(base.join("aengine").join("night_garden.keys"))
+}
+
+/// The controls screen: the row picked, and whether it waits for the
+/// input to bind to it.
+#[derive(Clone, Copy, Debug, Default)]
+struct ControlsScreen {
+    row: usize,
+    listening: bool,
+    /// What happened last (shown at the bottom).
+    note: Option<&'static str>,
+}
 
 /// The world the figure walks in.
 struct World3 {
@@ -642,6 +781,9 @@ struct Garden {
     /// Where the feet landed since the last frame, for dust.
     footfalls: Vec<Vec3>,
     drag: Option<Point>,
+    /// Actions and their bindings; the controls screen when it's open.
+    input: InputMap<Act>,
+    screen: Option<ControlsScreen>,
     /// Seconds since the last walk key (the trail resumes after IDLE).
     idle: f32,
     cinematic: bool,
@@ -812,6 +954,8 @@ impl Garden {
             land,
             camera,
             drag: None,
+            input: controls(),
+            screen: None,
             idle: IDLE,
             cinematic: false,
             shot: 1,
@@ -831,9 +975,10 @@ impl Garden {
     /// Move the world on by `dt`: the figure walks `dir` (or its trail
     /// when idle), the camera follows.
     fn advance(&mut self, dt: f32, mut dir: Vec3) {
-        if dir.length_squared() > 0.0 {
+        if dir.length_squared() > 1e-4 {
             self.idle = 0.0;
-            dir = dir.normalize();
+            // (A stick pushed part way walks slower.)
+            dir = dir.clamp_length_max(1.0);
         } else {
             self.idle += dt;
         }
@@ -931,6 +1076,94 @@ impl Garden {
     }
 }
 
+impl Garden {
+    /// The controls screen: pick an action, press what to bind to it.
+    fn controls_screen(&mut self, ctx: &Ctx) {
+        let Some(mut sc) = self.screen else { return };
+        if sc.listening {
+            // The next key or button (not the one that opened the wait).
+            if let Some(b) = self.input.capture(ctx) {
+                let a = PLAY_ACTS[sc.row];
+                if b == Binding::Key(Key::Escape) && a != Act::Quit {
+                    sc.note = Some("not changed");
+                } else {
+                    // In place of the action's binding of the same kind
+                    // (keyboard and mouse, or gamepad), so each keeps both.
+                    let pad = |b: &Binding| matches!(b, Binding::Pad(_) | Binding::Axis(..));
+                    let old = self.input.bindings("play", a).into_iter().find(|o| pad(o) == pad(&b));
+                    let taken = self.input.rebind("play", a, old, b);
+                    sc.note = Some(if taken.is_empty() { "bound" } else { "bound (taken from another action)" });
+                    self.save_controls();
+                }
+                sc.listening = false;
+            }
+        } else if self.input.pressed(ctx, Act::MenuBack) {
+            self.input.set_active("menu", false);
+            self.screen = None;
+            return;
+        } else {
+            if self.input.pressed(ctx, Act::MenuUp) {
+                sc.row = (sc.row + PLAY_ACTS.len() - 1) % PLAY_ACTS.len();
+            }
+            if self.input.pressed(ctx, Act::MenuDown) {
+                sc.row = (sc.row + 1) % PLAY_ACTS.len();
+            }
+            if self.input.pressed(ctx, Act::MenuPick) {
+                sc.listening = true;
+                sc.note = None;
+            }
+            if self.input.pressed(ctx, Act::MenuReset) {
+                self.input = controls();
+                self.input.set_active("menu", true);
+                self.save_controls();
+                sc.note = Some("back to the defaults");
+            }
+        }
+        self.screen = Some(sc);
+    }
+
+    fn save_controls(&self) {
+        if let Some(f) = controls_file() {
+            let _ = f.parent().map(std::fs::create_dir_all);
+            let _ = std::fs::write(f, self.input.save());
+        }
+    }
+
+    /// Draw the controls screen over the scene.
+    fn draw_controls(&self, s: &mut Grid) {
+        let Some(sc) = self.screen else { return };
+        let w = 64.min(s.width() - 2);
+        let h = PLAY_ACTS.len() as i32 + 7;
+        let r = Rect::new((s.width() - w) / 2, (s.height() - h) / 2, w, h);
+        s.fill(r, Cell::new(' ', Rgba::WHITE, Rgba::new(8, 10, 18, 235)));
+        s.frame(r, BoxStyle::Rounded, rgb(120, 130, 160), Rgba::TRANSPARENT);
+        s.print_markup(pt(r.x + 2, r.y + 1), "[#fff]controls[/]", rgb(170, 180, 200), Rgba::TRANSPARENT);
+        for (i, &a) in PLAY_ACTS.iter().enumerate() {
+            let y = r.y + 3 + i as i32;
+            let picked = i == sc.row;
+            let bg = if picked { Rgba::new(40, 60, 100, 255) } else { Rgba::TRANSPARENT };
+            if picked {
+                s.fill(Rect::new(r.x + 1, y, r.w - 2, 1), Cell::new(' ', Rgba::WHITE, bg));
+            }
+            let name = self.input.name(a).replace('_', " ");
+            s.print(pt(r.x + 3, y), &name, rgb(200, 205, 220), bg);
+            let bound = if picked && sc.listening {
+                "press a key or button…".to_string()
+            } else {
+                self.input.bindings("play", a).iter().map(|b| b.to_string()).collect::<Vec<_>>().join("  ")
+            };
+            s.print(
+                pt(r.x + 20, y),
+                &bound,
+                if picked && sc.listening { rgb(255, 220, 120) } else { rgb(140, 200, 255) },
+                bg,
+            );
+        }
+        let help = sc.note.unwrap_or("up/down pick · enter rebind · delete defaults · esc/k close");
+        s.print(pt(r.x + 2, r.y + h - 2), help, rgb(140, 150, 170), Rgba::TRANSPARENT);
+    }
+}
+
 impl Game for Garden {
     fn update(&mut self, ctx: &mut Ctx) {
         if self.scene.is_none() && self.error.is_none() {
@@ -958,34 +1191,45 @@ impl Game for Garden {
                 Err(e) => (format!("shader error: {e}"), self.t, true),
             });
         }
-        if ctx.pressed_any(&[Key::Char('q'), Key::Escape]) {
-            ctx.quit();
+        if self.screen.is_some() {
+            self.controls_screen(ctx);
+        } else {
+            if self.input.pressed(ctx, Act::Quit) {
+                ctx.quit();
+            }
+            if self.input.pressed(ctx, Act::Controls) {
+                self.screen = Some(ControlsScreen::default());
+                self.input.set_active("menu", true);
+            }
         }
+        // (Keys typed on the controls screen are for it.)
+        let menu = self.screen.is_some();
+        let typed = |k: char| !menu && ctx.pressed(Key::Char(k));
         for (k, shot) in [('1', 0), ('2', 1), ('3', 2)] {
-            if ctx.pressed(Key::Char(k)) {
+            if typed(k) {
                 self.cinematic = false;
                 self.camera.zoom_lag = 1.2;
                 self.set_shot(shot);
             }
         }
-        if ctx.pressed(Key::Char('c')) {
+        if typed('c') {
             self.cinematic = !self.cinematic;
             self.camera.zoom_lag = 2.5;
             self.set_shot(0);
         }
-        if ctx.pressed(Key::Char('o')) {
+        if self.input.pressed(ctx, Act::Trail) {
             self.idle = IDLE;
         }
-        if ctx.pressed(Key::Char('g')) {
+        if typed('g') {
             self.grass_on = !self.grass_on;
         }
-        if ctx.pressed(Key::Char('b')) {
+        if typed('b') {
             self.bloom = !self.bloom;
         }
-        if ctx.pressed(Key::Char('f')) {
+        if typed('f') {
             self.fog = !self.fog;
         }
-        if ctx.pressed(Key::Char('y')) {
+        if typed('y') {
             // Fine letters, then grid letters, then the painted look.
             (self.letters, self.fine) = match (self.letters, self.fine) {
                 (true, 2) => (true, 1),
@@ -993,17 +1237,17 @@ impl Game for Garden {
                 _ => (true, 2),
             };
         }
-        if ctx.pressed(Key::Char('r')) {
+        if typed('r') {
             self.scale = match self.scale {
                 None => Some(0),
                 Some(i) if i + 1 < SCALES.len() => Some(i + 1),
                 Some(_) => None,
             };
         }
-        if ctx.pressed(Key::Char('p')) {
+        if self.input.pressed(ctx, Act::Pause) {
             self.paused = !self.paused;
         }
-        if ctx.pressed(Key::Char(' ')) {
+        if self.input.pressed(ctx, Act::Jump) {
             self.idle = 0.0;
             self.sim.world.get_mut::<CharacterMove>(self.walker).unwrap().jump = true;
         }
@@ -1019,16 +1263,20 @@ impl Game for Garden {
                     self.drag = Some(m.pos);
                 }
                 MouseKind::Up(_) => self.drag = None,
-                MouseKind::ScrollUp => {
-                    self.camera.zoom_lag = 0.3;
-                    self.camera.zoom_by(1.15);
-                }
-                MouseKind::ScrollDown => {
-                    self.camera.zoom_lag = 0.3;
-                    self.camera.zoom_by(1.0 / 1.15);
-                }
                 _ => {}
             }
+        }
+        for (a, k) in [(Act::ZoomIn, 1.15), (Act::ZoomOut, 1.0 / 1.15)] {
+            if self.input.pressed(ctx, a) {
+                self.camera.zoom_lag = 0.3;
+                self.camera.zoom_by(k);
+            }
+        }
+        // Looking about with a stick (or keys bound to it).
+        let (lx, ly) = self.input.stick(ctx, Act::LookLeft, Act::LookRight, Act::LookDown, Act::LookUp);
+        if lx != 0.0 || ly != 0.0 {
+            let dt = ctx.dt().min(0.1);
+            self.camera.orbit.rotate(lx * 2.2 * dt, ly * 1.4 * dt);
         }
         self.camera.orbit.pitch = self.camera.orbit.pitch.clamp(-1.35, -0.02);
         // Frames still render while paused (the camera moves): keep tuning.
@@ -1039,16 +1287,12 @@ impl Game for Garden {
         let dt = ctx.dt().min(0.1);
         self.t += dt;
 
-        // Walk keys move relative to where the camera looks.
-        let key = |c: char, k: Key| ctx.down(Key::Char(c)) || ctx.down(k);
-        let (fw, rt) = (
-            key('w', Key::Up) as i32 - key('s', Key::Down) as i32,
-            key('d', Key::Right) as i32 - key('a', Key::Left) as i32,
-        );
+        // Walking moves relative to where the camera looks.
+        let (rt, fw) = self.input.stick(ctx, Act::Left, Act::Right, Act::Back, Act::Forward);
         let yaw = self.camera.orbit.yaw;
         let ahead = Vec3::new(yaw.sin(), 0.0, -yaw.cos());
         let right = Vec3::new(yaw.cos(), 0.0, yaw.sin());
-        self.advance(dt, ahead * fw as f32 + right * rt as f32);
+        self.advance(dt, ahead * fw + right * rt);
     }
 
     fn draw(&mut self, ctx: &Ctx, s: &mut Grid) {
@@ -1082,7 +1326,7 @@ impl Game for Garden {
         let keys = format!(
             " [#fff]arrows/wasd[/] walk · [#fff]o[/] trail · [#fff]1 2 3[/] shot · [#fff]c[/] cinematic [#8cf]{}[/] · \
              [#fff]drag[/] orbit · [#fff]wheel[/] zoom · [#fff]r[/] resolution · [#fff]g[/] grass [#8cf]{}[/] · \
-             [#fff]b[/] bloom [#8cf]{}[/] · [#fff]f[/] fog [#8cf]{}[/] · [#fff]space[/] jump · [#fff]p[/] pause · [#fff]q[/] quit ",
+             [#fff]b[/] bloom [#8cf]{}[/] · [#fff]f[/] fog [#8cf]{}[/] · [#fff]space[/] jump · [#fff]p[/] pause · [#fff]k[/] controls · [#fff]q[/] quit ",
             on(self.cinematic),
             on(self.grass_on),
             on(self.bloom),
@@ -1098,6 +1342,7 @@ impl Game for Garden {
             let bg = if *failed { Rgba::new(120, 25, 25, 220) } else { Rgba::new(30, 60, 90, 200) };
             s.print(pt(1, 2), &format!(" {text} "), Rgba::WHITE, bg);
         }
+        self.draw_controls(s);
     }
 }
 
@@ -1406,7 +1651,14 @@ fn main() -> std::io::Result<()> {
         Config {
             title: "a.engine · night garden".into(), cols: 160, rows: 50, fit_window: true, ..Default::default()
         };
-    aengine::run(config, Garden::new())
+    let mut garden = Garden::new();
+    // Controls rebound in an earlier run (ignored if unreadable).
+    if let Some(text) = controls_file().and_then(|f| std::fs::read_to_string(f).ok())
+        && let Err(e) = garden.input.load(&text)
+    {
+        eprintln!("night garden: controls file: {e}");
+    }
+    aengine::run(config, garden)
 }
 
 #[cfg(test)]
@@ -1501,10 +1753,60 @@ mod tests {
     /// it when it stops, sniffs about once it has stood a while, and
     /// follows again when it walks off.
     #[test]
+    fn controls_rebind_on_the_controls_screen() {
+        use aengine::core::{KeyEvent, KeyState, Mods, PadEvent};
+        struct Probe<'a>(&'a mut Garden, &'a mut Vec<(u64, f32, bool)>);
+        impl Game for Probe<'_> {
+            fn update(&mut self, ctx: &mut Ctx) {
+                self.0.update(ctx);
+                self.1.push((ctx.frame(), self.0.idle, self.0.screen.is_some()));
+            }
+            fn draw(&mut self, _: &Ctx, _: &mut Grid) {}
+        }
+        let key = |k| Event::press(k);
+        let pad = |b| Event::Pad(PadEvent::Down(b));
+        let mut g = Garden::new();
+        // Jump is the fifth row: k opens, down ×4, enter, then the pad's
+        // north button (the trail's) becomes jump's pad button; esc closes.
+        let mut b = aengine::render::headless::Headless::new(40)
+            .with_event(2, key(Key::Char('k')))
+            .with_event(4, key(Key::Down))
+            .with_event(5, key(Key::Down))
+            .with_event(6, key(Key::Down))
+            .with_event(7, key(Key::Down))
+            .with_event(9, key(Key::Enter))
+            .with_event(11, pad(PadButton::North))
+            .with_event(13, Event::Key(KeyEvent { key: Key::Escape, mods: Mods::empty(), state: KeyState::Pressed }))
+            .with_event(20, pad(PadButton::North));
+        let mut log = Vec::new();
+        let cfg = Config { cols: 80, rows: 30, fps: 1000, ..Default::default() };
+        aengine::run_with(&cfg, Probe(&mut g, &mut log), &mut b).unwrap();
+        // (The backend's frame n is the game's frame n + 1.)
+        let open = |f: u64| log.iter().find(|l| l.0 == f + 1).unwrap().2;
+        assert!(!open(1) && open(2) && open(12) && !open(13), "opened on k, closed on esc");
+        assert_eq!(g.input.bindings("play", Act::Jump), [Binding::Key(Key::Char(' ')), Binding::Pad(PadButton::North)]);
+        assert_eq!(g.input.bindings("play", Act::Trail), [Binding::Key(Key::Char('o'))], "taken from the trail");
+        // The north button now jumps (the walker stops idling) and no
+        // longer sends it down the trail.
+        let idle = |f: u64| log.iter().find(|l| l.0 == f + 1).unwrap().1;
+        assert!(idle(19) > 0.25 && idle(20) < 0.01, "{} {}", idle(19), idle(20));
+        // The screen lists each action with what's bound to it.
+        g.screen = Some(ControlsScreen { row: 4, listening: false, note: None });
+        let mut s = Grid::new(80, 30);
+        g.draw_controls(&mut s);
+        let text = s.to_text();
+        if std::env::var_os("NG_PRINT").is_some() {
+            eprintln!("{text}");
+        }
+        assert!(text.contains("jump") && text.contains("key:space  pad:north"), "{text}");
+        assert!(text.contains("walk forward") && text.contains("key:w  key:up  axis:left_y+"), "{text}");
+    }
+
+    #[test]
     fn the_fox_chooses_what_to_do() {
         let mut g = Garden::new();
         let mut log: Vec<FoxDo> = Vec::new();
-        let mut note = |g: &Garden, log: &mut Vec<FoxDo>| {
+        let note = |g: &Garden, log: &mut Vec<FoxDo>| {
             if log.last() != Some(&g.fox.doing()) {
                 log.push(g.fox.doing());
             }

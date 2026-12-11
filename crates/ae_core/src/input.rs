@@ -79,10 +79,63 @@ pub struct MouseEvent {
     pub mods: Mods,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A gamepad button, by position (South is A on an Xbox pad, Cross on a
+/// PlayStation one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PadButton {
+    South,
+    East,
+    West,
+    North,
+    LeftBumper,
+    RightBumper,
+    LeftTrigger,
+    RightTrigger,
+    Select,
+    Start,
+    LeftStick,
+    RightStick,
+    DPadUp,
+    DPadDown,
+    DPadLeft,
+    DPadRight,
+}
+
+/// A gamepad axis: sticks from -1 to 1 (right and up positive), triggers
+/// from 0 to 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PadAxis {
+    LeftX,
+    LeftY,
+    RightX,
+    RightY,
+    LeftTrigger,
+    RightTrigger,
+}
+
+impl PadAxis {
+    pub const ALL: [PadAxis; 6] =
+        [PadAxis::LeftX, PadAxis::LeftY, PadAxis::RightX, PadAxis::RightY, PadAxis::LeftTrigger, PadAxis::RightTrigger];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// A gamepad event (from any connected pad).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PadEvent {
+    Down(PadButton),
+    Up(PadButton),
+    Axis(PadAxis, f32),
+    Connected(bool),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Key(KeyEvent),
     Mouse(MouseEvent),
+    Pad(PadEvent),
     /// The output area changed size (terminal columns/rows or window cells).
     Resize {
         cols: i32,

@@ -26,7 +26,9 @@ pub use cell::{Cell, CellFlags};
 pub use color::{Rgba, rgb};
 pub use geom::{Point, Rect, pt};
 pub use grid::{Blend, Grid};
-pub use input::{Event, Key, KeyEvent, KeyState, Mods, MouseButton, MouseEvent, MouseKind};
+pub use input::{
+    Event, Key, KeyEvent, KeyState, Mods, MouseButton, MouseEvent, MouseKind, PadAxis, PadButton, PadEvent,
+};
 pub use layers::{Layer, Layers};
 pub use rng::Rng;
 pub use ui::MessageLog;

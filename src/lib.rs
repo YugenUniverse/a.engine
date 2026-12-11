@@ -20,13 +20,13 @@
 //! aengine::run(Config::default(), Hello).unwrap();
 //! ```
 
+pub use ae_ai as ai;
 pub use ae_app as app;
 pub use ae_asset as asset;
 pub use ae_core as core;
 pub use ae_font as font;
 pub use ae_fx as fx;
 pub use ae_gpu3d as gpu3d;
-pub use ae_ai as ai;
 pub use ae_nav as nav;
 pub use ae_physics as physics;
 pub use ae_raster as raster;
@@ -38,11 +38,11 @@ pub use ae_app::{BackendKind, Config, Ctx, FontSpec, Game, PostFx, run, run_with
 
 /// Everything a typical game needs.
 pub mod prelude {
-    pub use ae_app::{BackendKind, Config, Ctx, FontSpec, Game, PostFx};
+    pub use ae_app::{BackendKind, Binding, Config, Ctx, FontSpec, Game, InputMap, PostFx};
     pub use ae_core::boxdraw::BoxStyle;
     pub use ae_core::geom::line;
     pub use ae_core::{
         Array2D, Blend, Camera2D, Cell, CellFlags, Event, Grid, Key, KeyEvent, KeyState, Layers, MessageLog, Mods,
-        MouseButton, MouseEvent, MouseKind, Point, Rect, Rgba, Rng, pt, rgb,
+        MouseButton, MouseEvent, MouseKind, PadAxis, PadButton, PadEvent, Point, Rect, Rgba, Rng, pt, rgb,
     };
 }

@@ -19,7 +19,13 @@ use std::collections::HashSet;
 use std::io;
 use std::time::{Duration, Instant};
 
-use ae_core::{Cell, Event, Grid, Key, KeyState, Mods, MouseKind, Point, pt};
+use ae_core::{
+    Cell, Event, Grid, Key, KeyState, Mods, MouseButton, MouseKind, PadAxis, PadButton, PadEvent, Point, pt,
+};
+
+pub mod actions;
+mod gamepad;
+pub use actions::{Binding, InputMap};
 pub use ae_font::FontSpec;
 use ae_render::Backend;
 pub use ae_render::PostFx;
@@ -114,6 +120,12 @@ pub struct Ctx {
     fps: f32,
     events: Vec<Event>,
     down: HashSet<Key>,
+    mouse_down: HashSet<MouseButton>,
+    pad_down: HashSet<PadButton>,
+    /// Pad axes now and at the start of this frame (see [`PadAxis::index`]).
+    axes: [f32; 6],
+    axes_before: [f32; 6],
+    pads: u32,
     key_release: bool,
     mouse: Option<Point>,
     size: Point,
@@ -138,6 +150,11 @@ impl Ctx {
             fps: 0.0,
             events: Vec::new(),
             down: HashSet::new(),
+            mouse_down: HashSet::new(),
+            pad_down: HashSet::new(),
+            axes: [0.0; 6],
+            axes_before: [0.0; 6],
+            pads: 0,
             key_release,
             mouse: None,
             size,
@@ -160,6 +177,7 @@ impl Ctx {
         }
         self.events.clear();
         self.events.append(events);
+        self.axes_before = self.axes;
         for e in &self.events {
             match e {
                 Event::Key(k) => match k.state {
@@ -174,8 +192,36 @@ impl Ctx {
                     if !matches!(m.kind, MouseKind::ScrollUp | MouseKind::ScrollDown) {
                         self.mouse = Some(m.pos);
                     }
+                    match m.kind {
+                        MouseKind::Down(b) => {
+                            self.mouse_down.insert(b);
+                        }
+                        MouseKind::Up(b) => {
+                            self.mouse_down.remove(&b);
+                        }
+                        _ => {}
+                    }
                 }
-                Event::Focus(false) => self.down.clear(),
+                Event::Pad(p) => match *p {
+                    PadEvent::Down(b) => {
+                        self.pad_down.insert(b);
+                    }
+                    PadEvent::Up(b) => {
+                        self.pad_down.remove(&b);
+                    }
+                    PadEvent::Axis(a, v) => self.axes[a.index()] = v,
+                    PadEvent::Connected(on) => {
+                        self.pads = if on { self.pads + 1 } else { self.pads.saturating_sub(1) };
+                        if self.pads == 0 {
+                            self.pad_down.clear();
+                            self.axes = [0.0; 6];
+                        }
+                    }
+                },
+                Event::Focus(false) => {
+                    self.down.clear();
+                    self.mouse_down.clear();
+                }
                 Event::Quit => self.quit = true,
                 _ => {}
             }
@@ -247,6 +293,47 @@ impl Ctx {
     /// True if [`Ctx::down`] is exact on this backend.
     pub fn supports_key_release(&self) -> bool {
         self.key_release
+    }
+
+    /// A mouse button is held.
+    pub fn mouse_down(&self, b: MouseButton) -> bool {
+        self.mouse_down.contains(&b)
+    }
+
+    /// A mouse button went down this frame.
+    pub fn mouse_pressed(&self, b: MouseButton) -> bool {
+        self.events.iter().any(|e| matches!(e, Event::Mouse(m) if m.kind == MouseKind::Down(b)))
+    }
+
+    /// A gamepad button (on any pad) went down this frame.
+    pub fn pad_pressed(&self, b: PadButton) -> bool {
+        self.events.iter().any(|e| matches!(e, Event::Pad(PadEvent::Down(x)) if *x == b))
+    }
+
+    /// A gamepad button (on any pad) went up this frame.
+    pub fn pad_released(&self, b: PadButton) -> bool {
+        self.events.iter().any(|e| matches!(e, Event::Pad(PadEvent::Up(x)) if *x == b))
+    }
+
+    /// A gamepad button is held (on any pad).
+    pub fn pad_down(&self, b: PadButton) -> bool {
+        self.pad_down.contains(&b)
+    }
+
+    /// A gamepad axis now (sticks -1..1, right and up positive; triggers
+    /// 0..1), raw: no dead zone.
+    pub fn pad_axis(&self, a: PadAxis) -> f32 {
+        self.axes[a.index()]
+    }
+
+    /// The axis as it was at the start of this frame.
+    pub fn pad_axis_before(&self, a: PadAxis) -> f32 {
+        self.axes_before[a.index()]
+    }
+
+    /// Gamepads connected.
+    pub fn pads(&self) -> u32 {
+        self.pads
     }
 
     /// Last known mouse position in grid cells.
@@ -472,6 +559,7 @@ pub fn run_with<G: Game>(config: &Config, mut game: G, backend: &mut dyn Backend
     backend.set_post_fx(applied_fx);
     let frame_time = Duration::from_secs_f64(1.0 / config.fps.max(1) as f64);
     let mut events = Vec::new();
+    let mut pads = gamepad::Pads::new();
     let mut last = Instant::now();
     let mut next_frame = last;
 
@@ -479,6 +567,7 @@ pub fn run_with<G: Game>(config: &Config, mut game: G, backend: &mut dyn Backend
         // Collect input until the next frame is due: a steady frame rate.
         next_frame += frame_time;
         backend.poll(next_frame.saturating_duration_since(Instant::now()), &mut events)?;
+        pads.poll(&mut events);
         let now = Instant::now();
         if now > next_frame + frame_time {
             next_frame = now; // fell behind (debugger, slow frame): don't try to catch up
