@@ -19,6 +19,13 @@
 //!   ground going down, slides along walls and shoves dynamic bodies. Its
 //!   `Transform` is its feet.
 //!
+//! - a [`Joint`] (an entity of its own) joins a body to another or to the
+//!   world: fixed, ball, hinge, slider (with limits and motors), rope,
+//!   spring;
+//! - a [`Planar`] body or character stays in its plane, turning only about
+//!   z: 2D physics in the same world ([`Collider::rect`],
+//!   [`Collider::circle`], [`Collider::polygon`]).
+//!
 //! The [`Physics`] resource answers queries: [`Physics::ray`],
 //! [`Physics::sphere_cast`] (a follow camera kept out of walls), and
 //! gives bodies impulses and velocities.
@@ -58,6 +65,9 @@ use rapier3d::prelude as rp;
 
 pub use rapier3d;
 
+mod joints;
+pub use joints::{Anchor, Joint, JointKind, Motor, Planar};
+
 // rapier works in its own glam (a different version from the engine's):
 // the same layout, converted field by field at the boundary.
 fn to_r(v: Vec3) -> rp::Vector {
@@ -95,6 +105,10 @@ pub enum Body {
     /// Never moves (the same as a collider without a body).
     Fixed,
 }
+
+/// Half the depth of the flat 2D shapes ([`Collider::rect`],
+/// [`Collider::polygon`]), in z.
+pub const PLANAR_DEPTH: f32 = 0.5;
 
 /// A collision shape, in the entity's own space (before its scale).
 #[derive(Clone, Debug, PartialEq)]
@@ -193,6 +207,24 @@ impl Collider {
     /// across centred on `center` (x, z), sampled `resolution` times a side.
     pub fn terrain_of(field: &dyn HeightField, center: ae_raster::glam::Vec2, size: f32, resolution: u32) -> Self {
         Self::terrain(&Heightmap::from_fn(center, size, resolution, |x, z| field.height_at(x, z)))
+    }
+
+    /// A box for 2D (on a [`Planar`] body): `half` its half width and
+    /// height, [`PLANAR_DEPTH`] deep.
+    pub fn rect(half: ae_raster::glam::Vec2) -> Self {
+        Self::cuboid(half.extend(PLANAR_DEPTH))
+    }
+
+    /// A circle for 2D (a ball: round from every side).
+    pub fn circle(radius: f32) -> Self {
+        Self::ball(radius)
+    }
+
+    /// A convex polygon for 2D (x, y points; the hull of them),
+    /// [`PLANAR_DEPTH`] deep.
+    pub fn polygon(points: &[ae_raster::glam::Vec2]) -> Self {
+        let pts = points.iter().flat_map(|p| [p.extend(-PLANAR_DEPTH), p.extend(PLANAR_DEPTH)]).collect();
+        Self::new(Shape::ConvexHull(pts))
     }
 
     pub fn offset(self, offset: Vec3) -> Self {
@@ -416,6 +448,10 @@ pub struct Physics {
     bodies: HashMap<Entity, rp::RigidBodyHandle>,
     /// Colliders without a body (fixed scenery).
     colliders: HashMap<Entity, rp::ColliderHandle>,
+    /// Joints made, by their entity, and the fixed body standing for the
+    /// world in joints to it.
+    joints: HashMap<Entity, joints::Made>,
+    ground: Option<rp::RigidBodyHandle>,
     events: Events,
 }
 
@@ -423,8 +459,26 @@ impl Default for Physics {
     fn default() -> Self {
         let mut world = rp::PhysicsWorld::new();
         world.gravity = rp::Vector::new(0.0, -9.81, 0.0);
-        Self { world, bodies: HashMap::new(), colliders: HashMap::new(), events: Events::default() }
+        Self {
+            world,
+            bodies: HashMap::new(),
+            colliders: HashMap::new(),
+            joints: HashMap::new(),
+            ground: None,
+            events: Events::default(),
+        }
     }
+}
+
+/// `v` without the parts along a body's locked translation axes.
+fn unlocked(b: &rp::RigidBody, v: Vec3) -> Vec3 {
+    let l = b.locked_axes();
+    let keep = |axis, x: f32| if l.contains(axis) { 0.0 } else { x };
+    Vec3::new(
+        keep(rp::LockedAxes::TRANSLATION_LOCKED_X, v.x),
+        keep(rp::LockedAxes::TRANSLATION_LOCKED_Y, v.y),
+        keep(rp::LockedAxes::TRANSLATION_LOCKED_Z, v.z),
+    )
 }
 
 fn owner(c: &rp::Collider) -> Entity {
@@ -552,7 +606,8 @@ impl Physics {
     /// Push a dynamic body (an impulse: kg·m/s at its centre).
     pub fn impulse(&mut self, e: Entity, impulse: Vec3) {
         if let Some(b) = self.bodies.get(&e).and_then(|h| self.world.bodies.get_mut(*h)) {
-            b.apply_impulse(to_r(impulse), true);
+            // (Locked axes take no impulse: rapier's lock is the solver's.)
+            b.apply_impulse(to_r(unlocked(b, impulse)), true);
         }
     }
 
@@ -561,8 +616,10 @@ impl Physics {
         self.bodies.get(&e).and_then(|h| self.world.bodies.get(*h)).map(|b| from_r(b.linvel()))
     }
 
+    /// Set a body's velocity (m/s); a [`Planar`] one keeps to its plane.
     pub fn set_velocity(&mut self, e: Entity, v: Vec3) {
         if let Some(b) = self.bodies.get(&e).and_then(|h| self.world.bodies.get_mut(*h)) {
+            let v = unlocked(b, v);
             b.set_linvel(to_r(v), true);
         }
     }
@@ -636,11 +693,12 @@ fn sync_bodies(world: &mut World) {
                 && !phys.bodies.contains_key(&e)
                 && !phys.colliders.contains_key(&e)
             {
-                fresh.push((e, body.copied(), col.cloned(), ch.copied(), world.get::<ReportContacts>(e).is_some()));
+                let flags = (world.get::<ReportContacts>(e).is_some(), world.get::<Planar>(e).is_some());
+                fresh.push((e, body.copied(), col.cloned(), ch.copied(), flags));
             }
         }
         let added = !fresh.is_empty();
-        for (e, body, col, ch, report) in fresh {
+        for (e, body, col, ch, (report, planar)) in fresh {
             let (at, rot, scale) = placement(world, e);
             let phys = &mut *phys;
             if let Some(ch) = ch {
@@ -663,11 +721,18 @@ fn sync_bodies(world: &mut World) {
             }
             match body {
                 Some(kind) => {
-                    let b = match kind {
+                    let mut b = match kind {
                         Body::Dynamic => rp::RigidBodyBuilder::dynamic(),
                         Body::Kinematic => rp::RigidBodyBuilder::kinematic_position_based(),
                         Body::Fixed => rp::RigidBodyBuilder::fixed(),
                     };
+                    if planar {
+                        b = b.locked_axes(
+                            rp::LockedAxes::TRANSLATION_LOCKED_Z
+                                | rp::LockedAxes::ROTATION_LOCKED_X
+                                | rp::LockedAxes::ROTATION_LOCKED_Y,
+                        );
+                    }
                     let h = phys.world.insert_body(b.pose(pose(at, rot)).build());
                     if let Some(c) = built {
                         phys.world.insert_collider(c, Some(h));
@@ -698,22 +763,33 @@ fn sync_bodies(world: &mut World) {
                 Body::Dynamic => {}
             }
         }
+        phys.sync_joints(world);
     });
 }
+
+/// What moving a character reads and writes.
+type CharacterParts<'a> = (
+    Entity,
+    &'a mut Transform,
+    &'a CharacterController,
+    &'a mut CharacterMove,
+    &'a mut CharacterState,
+    Has<Planar>,
+);
 
 /// Walk the characters: their wanted moves, gravity and jumps, through
 /// the world (slopes, ledges, walls), shoving dynamic bodies.
 fn move_characters(
     time: Res<Time>,
     mut phys: ResMut<Physics>,
-    mut q: Query<(Entity, &mut Transform, &CharacterController, &mut CharacterMove, &mut CharacterState)>,
+    mut q: Query<CharacterParts>,
 ) {
     let dt = time.delta();
     if dt <= 0.0 {
         return;
     }
     let phys = &mut *phys;
-    for (e, mut t, ch, mut want, mut state) in &mut q {
+    for (e, mut t, ch, mut want, mut state, planar) in &mut q {
         let Some(&h) = phys.bodies.get(&e) else { continue };
         let ctl = KinematicCharacterController {
             up: rp::Vector::Y,
@@ -758,7 +834,10 @@ fn move_characters(
             );
             ctl.solve_character_collision_impulses(dt, &mut queries, &shape, ch.mass, &hits);
         }
-        let step = from_r(moved.translation);
+        let mut step = from_r(moved.translation);
+        if planar {
+            step.z = 0.0;
+        }
         let was_grounded = state.grounded;
         state.landed = (!was_grounded && moved.grounded).then_some(-state.vertical.min(0.0));
         if moved.grounded && vertical <= 0.0 {

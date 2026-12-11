@@ -180,3 +180,274 @@ fn sphere_casts_stop_short_of_walls() {
     let hit = sim2.world.resource::<Physics>().ray(Vec3::ZERO, -Vec3::Z, 20.0, &[]).unwrap();
     assert!((hit.distance - 4.0).abs() < 0.02, "{}", hit.distance);
 }
+
+// Joints and planar bodies.
+
+fn ball_at(sim: &mut Sim, p: Vec3, r: f32) -> Entity {
+    sim.world.spawn((Transform::from_translation(p), Body::Dynamic, Collider::ball(r))).id()
+}
+
+/// Seconds between the first and last upward zero crossings of `f`'s
+/// samples (every 1/60 s), and how many periods that is.
+fn period(samples: &[f32], mean: f32) -> f32 {
+    let ups: Vec<f32> = samples
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| w[0] < mean && w[1] >= mean)
+        .map(|(i, w)| (i as f32 + (mean - w[0]) / (w[1] - w[0])) / 60.0)
+        .collect();
+    assert!(ups.len() >= 3, "not swinging: {ups:?}");
+    (ups[ups.len() - 1] - ups[0]) / (ups.len() - 1) as f32
+}
+
+#[test]
+fn a_pendulum_swings_with_its_length() {
+    let mut sim = sim();
+    // 1 m from the pivot, 0.2 rad out: T = 2π √(L / g) ≈ 2.006 s.
+    let pivot = Vec3::new(0.0, 3.0, 0.0);
+    let bob = ball_at(&mut sim, pivot + Vec3::new(0.2f32.sin(), -0.2f32.cos(), 0.0), 0.03);
+    let j = sim.world.spawn(Joint::ball(bob).pivot(pivot)).id();
+    let mut xs = Vec::new();
+    for _ in 0..600 {
+        sim.frame(1.0 / 60.0);
+        xs.push(at(&sim, bob).x);
+    }
+    let t = period(&xs, 0.0);
+    assert!((t - 2.006).abs() < 0.06, "{t}");
+    let len = sim.world.resource::<Physics>().joint_position(j).unwrap();
+    assert!(len < 0.01, "a ball joint keeps its points together: {len}");
+    assert!((at(&sim, bob).distance(pivot) - 1.0).abs() < 0.01);
+}
+
+#[test]
+fn a_motor_turns_a_hinged_door_to_its_limit_then_holds_it() {
+    let mut sim = sim();
+    sim.world.resource_mut::<Physics>().set_gravity(Vec3::ZERO);
+    // A door 1 m wide, its hinge up its left edge.
+    let door = sim
+        .world
+        .spawn((Transform::from_xyz(0.5, 1.0, 0.0), Body::Dynamic, Collider::cuboid(Vec3::new(0.5, 1.0, 0.03))))
+        .id();
+    let hinge = Joint::hinge(door, Vec3::Y)
+        .pivot(Vec3::new(0.0, 1.0, 0.0))
+        .motor(Motor::Speed { speed: 1.0, max_force: 500.0 });
+    let j = sim.world.spawn(hinge).id();
+    run(&mut sim, 1.0);
+    let angle = |sim: &Sim| sim.world.resource::<Physics>().joint_position(j).unwrap();
+    assert!((angle(&sim).abs() - 1.0).abs() < 0.12, "1 rad/s for 1 s: {}", angle(&sim));
+    // The far edge is still 1 m from the hinge.
+    let edge = sim.world.get::<Transform>(door).unwrap().transform_point(Vec3::new(0.5, 0.0, 0.0));
+    assert!((Vec2::new(edge.x, edge.z).length() - 1.0).abs() < 0.01);
+    // Limited to 1.2 rad (whichever way the motor turns it).
+    let dir = angle(&sim).signum();
+    let (lo, hi) = if dir > 0.0 { (0.0, 1.2) } else { (-1.2, 0.0) };
+    sim.world.entity_mut(j).insert(hinge.limits(lo, hi));
+    run(&mut sim, 2.0);
+    assert!((angle(&sim).abs() - 1.2).abs() < 0.03, "stopped at the limit: {}", angle(&sim));
+    // Then held at 0.3 rad: measured from where it was joined, not from now.
+    sim.world.entity_mut(j).insert(hinge.limits(lo, hi).motor(Motor::Hold {
+        target: 0.3 * dir,
+        stiffness: 60.0,
+        damping: 15.0,
+    }));
+    run(&mut sim, 3.0);
+    assert!((angle(&sim) - 0.3 * dir).abs() < 0.03, "{}", angle(&sim));
+}
+
+#[test]
+fn a_slider_lift_rides_its_rail() {
+    let mut sim = sim();
+    let lift =
+        sim.world.spawn((Transform::from_xyz(2.0, 1.0, 0.0), Body::Dynamic, Collider::cuboid(Vec3::splat(0.4)))).id();
+    let rail = Joint::slider(lift, Vec3::Y).limits(0.0, 2.0);
+    let j = sim.world.spawn(rail).id();
+    // Gravity holds it at the bottom of its rail, not the ground.
+    run(&mut sim, 1.0);
+    assert!((at(&sim, lift).y - 1.0).abs() < 0.02 && (at(&sim, lift).x - 2.0).abs() < 1e-3, "{}", at(&sim, lift));
+    // A motor weaker than its weight (0.8 m of wood: ~3000 N) can't lift it.
+    sim.world.entity_mut(j).insert(rail.motor(Motor::Speed { speed: 0.5, max_force: 1500.0 }));
+    run(&mut sim, 1.0);
+    assert!(at(&sim, lift).y < 1.05, "{}", at(&sim, lift));
+    // Up at 0.5 m/s, stopping at the top.
+    sim.world.entity_mut(j).insert(rail.motor(Motor::Speed { speed: 0.5, max_force: 5000.0 }));
+    run(&mut sim, 2.0);
+    let off = sim.world.resource::<Physics>().joint_position(j).unwrap();
+    assert!((off - 1.0).abs() < 0.1, "{off}");
+    run(&mut sim, 3.0);
+    assert!((at(&sim, lift).y - 3.0).abs() < 0.03, "{}", at(&sim, lift));
+}
+
+#[test]
+fn a_rope_is_slack_until_taut_and_lets_go_when_despawned() {
+    let mut sim = sim();
+    let pivot = Vec3::new(0.0, 5.0, 0.0);
+    let weight = ball_at(&mut sim, pivot - Vec3::Y * 0.5, 0.1);
+    let rope = sim.world.spawn(Joint::rope(weight, 2.0).at(Vec3::ZERO, pivot)).id();
+    // Falls freely for the first 1.5 m (½ g t²: 0.3 s).
+    run(&mut sim, 0.3);
+    let fell = 4.5 - at(&sim, weight).y;
+    assert!((fell - 0.44).abs() < 0.05, "free fall: {fell}");
+    run(&mut sim, 2.0);
+    let d = at(&sim, weight).distance(pivot);
+    assert!((d - 2.0).abs() < 0.03, "taut at 2 m: {d}");
+    sim.world.despawn(rope);
+    run(&mut sim, 0.5);
+    assert!(at(&sim, weight).y < 2.5, "let go: {}", at(&sim, weight));
+}
+
+#[test]
+fn a_spring_bounces_with_its_stiffness_and_mass() {
+    let mut sim = sim();
+    sim.world.resource_mut::<Physics>().set_gravity(Vec3::ZERO);
+    let anchor = Vec3::new(0.0, 2.0, 0.0);
+    let b = ball_at(&mut sim, anchor + Vec3::X * 1.3, 0.1);
+    sim.world.spawn(Joint::spring(b, 1.0, 200.0, 0.0).at(Vec3::ZERO, anchor));
+    run(&mut sim, 1.0 / 60.0);
+    let m = sim.world.resource::<Physics>().mass(b).unwrap();
+    let mut xs = Vec::new();
+    for _ in 0..300 {
+        sim.frame(1.0 / 60.0);
+        xs.push(at(&sim, b).x);
+    }
+    // T = 2π √(m / k).
+    let want = std::f32::consts::TAU * (m / 200.0).sqrt();
+    let t = period(&xs, 1.0);
+    assert!((t - want).abs() < want * 0.05, "{t} vs {want} (mass {m})");
+}
+
+#[test]
+fn a_chain_of_links_hangs_its_length_and_welded_parts_stay_put() {
+    let mut sim = sim();
+    floor(&mut sim);
+    // Ten 0.2 m links from a beam at 4 m, hanging (a little aslant): they
+    // swing straight and hang 2 m, not stretched.
+    let top = Vec3::new(0.0, 4.0, 0.0);
+    let step = Vec3::new(0.03, -0.2, 0.0).normalize() * 0.2;
+    let mut prev = None;
+    let mut last = Entity::PLACEHOLDER;
+    for i in 1..=10 {
+        let p = top + step * i as f32;
+        let link = ball_at(&mut sim, p, 0.05);
+        let j = Joint::ball(link).pivot(p - step);
+        sim.world.spawn(match prev {
+            Some(other) => j.to(other),
+            None => j,
+        });
+        prev = Some(link);
+        last = link;
+    }
+    run(&mut sim, 4.0);
+    let end = at(&sim, last);
+    assert!(end.distance(top) < 2.02 && top.y - end.y > 1.95, "{end}");
+    // A box welded to another, both dropped: the second keeps its place on
+    // the first as they land and tip.
+    let a =
+        sim.world.spawn((Transform::from_xyz(5.0, 2.0, 0.0), Body::Dynamic, Collider::cuboid(Vec3::splat(0.3)))).id();
+    let b =
+        sim.world.spawn((Transform::from_xyz(5.6, 2.3, 0.0), Body::Dynamic, Collider::cuboid(Vec3::splat(0.2)))).id();
+    sim.world.spawn(Joint::fixed(b).to(a));
+    run(&mut sim, 3.0);
+    let (ta, tb) = (*sim.world.get::<Transform>(a).unwrap(), *sim.world.get::<Transform>(b).unwrap());
+    let local = ta.rotation.inverse() * (tb.translation - ta.translation);
+    assert!(local.distance(Vec3::new(0.6, 0.3, 0.0)) < 0.02, "{local}");
+    assert!(ta.rotation.angle_between(tb.rotation) < 0.02);
+    assert!(ta.translation.y < 1.0, "landed: {}", ta.translation);
+}
+
+#[test]
+fn planar_bodies_and_characters_stay_in_their_plane() {
+    let mut sim = sim();
+    floor(&mut sim);
+    // A crate shoved sideways and out of the plane, tumbling: z stays,
+    // it turns only about z.
+    let crate_ = sim
+        .world
+        .spawn((Transform::from_xyz(0.0, 1.0, 2.0), Body::Dynamic, Planar, Collider::rect(Vec2::new(0.3, 0.3))))
+        .id();
+    run(&mut sim, 1.0 / 60.0);
+    sim.world.resource_mut::<Physics>().set_velocity(crate_, Vec3::new(3.0, 2.0, 4.0));
+    run(&mut sim, 2.0);
+    let t = *sim.world.get::<Transform>(crate_).unwrap();
+    assert!((t.translation.z - 2.0).abs() < 1e-4 && t.translation.x > 1.0, "{}", t.translation);
+    let (axis, angle) = t.rotation.to_axis_angle();
+    assert!(angle < 1e-3 || axis.z.abs() > 0.999, "{axis} {angle}");
+    // A seesaw: a plank on a hinge about z, a heavy ball dropped on its
+    // right end tips it right side down.
+    let plank = sim
+        .world
+        .spawn((Transform::from_xyz(4.0, 1.0, 0.0), Body::Dynamic, Planar, Collider::rect(Vec2::new(1.5, 0.05))))
+        .id();
+    let tilt = sim.world.spawn(Joint::hinge(plank, Vec3::Z)).id();
+    let heavy = sim
+        .world
+        .spawn((Transform::from_xyz(5.2, 2.0, 0.0), Body::Dynamic, Planar, Collider::circle(0.2).density(3000.0)))
+        .id();
+    run(&mut sim, 1.5);
+    let a = sim.world.resource::<Physics>().joint_position(tilt).unwrap();
+    assert!(a < -0.3, "tipped clockwise (right down): {a}");
+    assert!(at(&sim, heavy).z.abs() < 1e-4);
+    // A planar character walking with some z in its move stays at z = 0.
+    let w = sim.world.spawn((Transform::from_xyz(-4.0, 0.0, 0.0), CharacterController::default(), Planar)).id();
+    walk(&mut sim, w, Vec3::new(1.0, 0.0, 1.0), 1.0);
+    assert!(at(&sim, w).z.abs() < 1e-5 && (at(&sim, w).x + 3.0).abs() < 0.1, "{}", at(&sim, w));
+    // A polygon (a wedge) rests on the floor.
+    let wedge = sim
+        .world
+        .spawn((
+            Transform::from_xyz(-2.0, 1.0, 0.0),
+            Body::Dynamic,
+            Planar,
+            Collider::polygon(&[Vec2::new(-0.5, 0.0), Vec2::new(0.5, 0.0), Vec2::new(0.5, 0.4)]),
+        ))
+        .id();
+    run(&mut sim, 2.0);
+    assert!(at(&sim, wedge).y.abs() < 0.03, "{}", at(&sim, wedge));
+}
+
+/// Planar bodies hinged to each other (a plank bridge): calm, as in 3D.
+/// (Locking what both already can't do left the solver no mass: the
+/// planks flew apart at over 1000 m/s.)
+#[test]
+fn hinged_planar_bodies_stay_calm() {
+    for planar in [false, true] {
+        let mut sim = sim();
+        let n = 6;
+        let ends: Vec<Vec2> = (0..=n)
+            .map(|i| {
+                let t = i as f32 / n as f32;
+                Vec2::new(t * 6.0, 5.0 - 2.0 * t * (1.0 - t))
+            })
+            .collect();
+        let mut prev: Option<Entity> = None;
+        let mut planks = Vec::new();
+        for w in ends.windows(2) {
+            let d = w[1] - w[0];
+            let mut e = sim.world.spawn((
+                Transform::from_translation(((w[0] + w[1]) / 2.0).extend(0.0))
+                    .with_rotation(Quat::from_rotation_z(d.y.atan2(d.x))),
+                Body::Dynamic,
+                Collider::rect(Vec2::new(d.length() / 2.0 - 0.02, 0.09)),
+            ));
+            if planar {
+                e.insert(Planar);
+            }
+            let e = e.id();
+            let j = Joint::hinge(e, Vec3::Z).pivot(w[0].extend(0.0));
+            sim.world.spawn(match prev {
+                Some(p) => j.to(p),
+                None => j,
+            });
+            prev = Some(e);
+            planks.push(e);
+        }
+        sim.world.spawn(Joint::hinge(prev.unwrap(), Vec3::Z).pivot(ends[n].extend(0.0)));
+        let mut fastest = 0.0f32;
+        for _ in 0..120 {
+            sim.frame(1.0 / 60.0);
+            for &p in &planks {
+                fastest = fastest.max(sim.world.resource::<Physics>().velocity(p).unwrap().length());
+            }
+        }
+        assert!(fastest < 1.0, "planar {planar}: {fastest} m/s");
+    }
+}
