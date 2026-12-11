@@ -10,6 +10,10 @@
 //! The figure walks with physics (`ae_physics`): the hill is its ground,
 //! pillars, lintel stones, the signpost and the fire stop it, the rubble
 //! is loose blocks it shoves aside, and the camera stays out of the stone.
+//! The fox by the fire (the Khronos sample Fox, see
+//! assets/models/CREDITS.md) gets up and follows it about (`ae_nav`),
+//! walking or running to keep up, finding its way round the pillars and
+//! the rubble, and stops to look about when it's near.
 //!
 //! Arrows / WASD: walk (relative to the camera; the figure walks its trail
 //! by itself after a few idle seconds, or press o) · space: jump · mouse: drag to orbit,
@@ -26,10 +30,11 @@ use std::f32::consts::{PI, TAU};
 
 use aengine::asset::{Humanoid, Model, Play, Player};
 use aengine::gpu3d::{
-    AsciiSprite, Facing, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId, ParticleEmitter,
+    AsciiSprite, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId, ParticleEmitter,
     Particles, SpriteBatch, SpriteStyle, Wind,
 };
 use aengine::gpu3d::{Bloom, DynamicScale, GpuModel};
+use aengine::nav::{NavAgent, NavGrid, NavSettings, Navigation, add_navigation};
 use aengine::physics::{Body, CharacterController, CharacterMove, CharacterState, Collider, Physics, add_physics};
 use aengine::prelude::*;
 use aengine::raster::glam::{Mat4, Quat, Vec2, Vec3};
@@ -68,34 +73,9 @@ const IDLE: f32 = 4.0;
 /// A signpost beside the trail's first bend, facing back down to the meadow.
 const SIGN: Vec2 = Vec2::new(7.2, 2.7);
 const SIGN_BOARD: [&str; 4] = ["╔══════════════╗", "║  old ruin  ↑ ║", "║  meadow    ↓ ║", "╚══════════════╝"];
-/// A cat by the fire (ASCII art turning to the camera): sitting, tail
-/// flicked, blinking; played in `CAT_SEQ` order at 3 frames a second.
-const CAT: [[&str; 4]; 3] = [
-    [" /\\_/\\   ", "( o.o )  ", " > ^ <  )", "(_____)/ "],
-    [" /\\_/\\   ", "( o.o )  ", " > ^ <   ", "(_____)__"],
-    [" /\\_/\\   ", "( -.- )  ", " > ^ <  )", "(_____)/ "],
-];
 /// Stroke weights (font pixels added on each side of every stroke, at the
 /// 32 px the art is drawn with): bold reads from afar, 0 is the font as is.
-const CAT_WEIGHT: f32 = 1.5;
 const SIGN_WEIGHT: f32 = 0.5;
-const CAT_SEQ: [usize; 10] = [0, 0, 0, 1, 1, 0, 0, 2, 0, 0];
-
-/// `g` with its inside (each row between its first and last stroke) on
-/// `body`: a creature drawn in outline gets a body, so what is behind it
-/// stays behind (around it, everything shows).
-fn with_body(mut g: Grid, body: Rgba) -> Grid {
-    for y in 0..g.height() {
-        let ink: Vec<i32> = (0..g.width()).filter(|&x| g.get(pt(x, y)).is_some_and(|c| c.glyph != ' ')).collect();
-        let (Some(&a), Some(&b)) = (ink.first(), ink.last()) else { continue };
-        for x in a..=b {
-            if let Some(c) = g.get(pt(x, y)).copied() {
-                g.set(pt(x, y), Cell { bg: body, ..c });
-            }
-        }
-    }
-    g
-}
 
 /// ASCII art as a grid: `rows` printed in `fg` on `bg` (transparent: the
 /// art stands free), with `eyes` (char, color) recolored.
@@ -202,9 +182,32 @@ fn moss_texture() -> Texture {
 /// The physics world: the hill, the ruin's solid stones (pillars,
 /// lintels, the fallen pillar, the paving), the fire and the signpost as
 /// fixed scenery, the rubble as loose blocks, and the walker.
-fn build_world(land: &Heightmap, start: Vec3) -> (Sim, Entity, Entity, Vec<(Entity, f32)>) {
+/// Where the fox waits by the fire (from the fire).
+const FOX_SPOT: Vec3 = Vec3::new(0.95, 0.0, 0.7);
+/// The fox follows when the figure is further than this, and stops again
+/// within `FOX_NEAR`; further than `FOX_RUN` it runs (m).
+const FOX_FAR: f32 = 2.4;
+const FOX_NEAR: f32 = 1.4;
+const FOX_RUN: f32 = 4.0;
+/// The Fox model (centimetres): scaled to about a metre nose to tail.
+const FOX_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/models/fox/fox.glb");
+const FOX_SCALE: f32 = 0.0065;
+/// Its run is authored slow (a lazy lope at 1x, as the model viewer found).
+const FOX_RUN_PACE: f32 = 1.7;
+
+/// The world the figure walks in.
+struct World3 {
+    sim: Sim,
+    walker: Entity,
+    ground: Entity,
+    rubble: Vec<(Entity, f32)>,
+    fox: Entity,
+}
+
+fn build_world(land: &Heightmap, start: Vec3) -> World3 {
     let mut sim = Sim::new();
     add_physics(&mut sim);
+    add_navigation(&mut sim);
     let w = &mut sim.world;
     let ground = w.spawn((Transform::IDENTITY, Collider::terrain(land))).id();
     let top = land.height_at(RUIN.x, RUIN.y);
@@ -267,7 +270,25 @@ fn build_world(land: &Heightmap, start: Vec3) -> (Sim, Entity, Entity, Vec<(Enti
             Interpolated::default(),
         ))
         .id();
-    (sim, walker, ground, rubble)
+    // The fox: a small character that walks itself (navigation) after the
+    // figure, round the pillars, the fire and the rubble.
+    let fox = w
+        .spawn((
+            Transform::from_translation(fire + FOX_SPOT),
+            CharacterController { radius: 0.2, height: 0.5, step: 0.3, mass: 6.0, ..CharacterController::default() },
+            NavAgent::new(1.8).arriving(0.25, 0.6),
+            Interpolated::default(),
+        ))
+        .id();
+    // The walkable ground over the trail and the ruin, sampled from the
+    // scenery once it is in the physics world.
+    sim.frame(1.0 / 60.0);
+    // (All the land, so the fox follows anywhere in the meadow.)
+    let settings = NavSettings { cell: 0.3, height: 0.5, step: 0.3, top: 30.0, depth: 60.0, ..NavSettings::default() };
+    let (lo, hi) = (land.origin + Vec2::ONE, land.origin + Vec2::splat(land.size - 1.0));
+    let grid = NavGrid::from_physics(sim.world.resource::<Physics>(), lo, hi, settings);
+    sim.world.insert_resource(Navigation(grid));
+    World3 { sim, walker, ground, rubble, fox }
 }
 
 /// The stand-in figure: walks where it's told, turning smoothly, its
@@ -308,6 +329,79 @@ impl Figure {
     }
 }
 
+/// The fox's body and how it moves: the model, its clips (Survey, Walk,
+/// Run: index and the ground speed each keeps its feet planted at), the
+/// player fading between them, and where it faces.
+struct Fox {
+    entity: Entity,
+    model: Model,
+    player: Player,
+    facing: Vec3,
+    /// Raises the model so its paws are on the ground (m).
+    lift: f32,
+    idle: usize,
+    walk: (usize, f32),
+    run: (usize, f32),
+}
+
+impl Fox {
+    fn new(entity: Entity) -> Self {
+        let mut model = Model::load(FOX_PATH).expect("the fox model (assets/models/fox)");
+        let clip = |name: &str| model.animations.iter().position(|a| a.name == name).unwrap_or(0);
+        let (idle, walk, run) = (clip("Survey"), clip("Walk"), clip("Run"));
+        let speed = |c: usize, pace: f32| (model.stride(c).speed * FOX_SCALE * pace).max(0.1);
+        let (walk_speed, run_speed) = (speed(walk, 1.0), speed(run, FOX_RUN_PACE));
+        model.mark_footsteps(walk);
+        model.mark_footsteps(run);
+        let lift = -model.bounds().0.y * FOX_SCALE;
+        let mut player = Player::new();
+        player.play(&model, 0, idle, Play::default());
+        Self {
+            entity,
+            model,
+            player,
+            facing: Vec3::new(-0.6, 0.0, -0.8),
+            lift,
+            idle,
+            walk: (walk, walk_speed),
+            run: (run, run_speed),
+        }
+    }
+
+    /// Animate for its velocity over the ground: looking about when still,
+    /// walking or running at the pace that matches its speed, turning to
+    /// where it goes.
+    fn update(&mut self, velocity: Vec3, dt: f32) {
+        let v = Vec2::new(velocity.x, velocity.z);
+        let speed = v.length();
+        let now = self.player.current(0).map(|(c, _)| c);
+        let (walk, run) = (self.walk, self.run);
+        // (Apart thresholds both ways, so it doesn't flicker between clips.)
+        let clip = match now {
+            _ if speed < 0.08 => self.idle,
+            Some(c) if c == run.0 && speed > (walk.1 + run.1) * 0.4 => run.0,
+            _ if speed > (walk.1 + run.1) * 0.5 => run.0,
+            _ => walk.0,
+        };
+        let play = if clip == run.0 {
+            Play::default().fade(0.3).speed(FOX_RUN_PACE * (speed / run.1).clamp(0.6, 1.6))
+        } else if clip == walk.0 {
+            Play::default().fade(0.3).speed((speed / walk.1).clamp(0.4, 2.0))
+        } else {
+            Play::default().fade(0.5)
+        };
+        if now != Some(clip) || clip != self.idle {
+            self.player.play(&self.model, 0, clip, play);
+        }
+        if speed > 0.1 {
+            let d = Vec3::new(v.x, 0.0, v.y) / speed;
+            let k = 1.0 - (-dt * 7.0).exp();
+            self.facing = (self.facing + (d - self.facing) * k).normalize_or(d);
+        }
+        self.player.update(&self.model, dt);
+    }
+}
+
 struct Scene {
     r: Gpu3D,
     ground: MeshId,
@@ -323,9 +417,10 @@ struct Scene {
     grass_set: GlyphSetId,
     flower_set: GlyphSetId,
     spark_set: GlyphSetId,
-    /// ASCII art standing in the world: the signpost's board, the cat.
+    /// ASCII art standing in the world: the signpost's board.
     sign: AsciiSprite,
-    cat: AsciiSprite,
+    fox: GpuModel,
+    fur: GlyphSetId,
     /// The fire (GPU particles): flames and embers on the wind, their
     /// glyphs cooling `*` `+` `.`.
     fire: [Particles; 2],
@@ -364,6 +459,8 @@ struct Garden {
     /// Loose blocks (entity, size: length, height and depth are 1.4, 1, 1
     /// times it).
     rubble: Vec<(Entity, f32)>,
+    /// The fox: follows the figure about (a navigation agent).
+    fox: Fox,
     /// The figure's body (`ae_asset::Humanoid`, made in code), its walk
     /// clip's ground speed, and the player fading between its clips.
     body: Model,
@@ -394,7 +491,7 @@ struct Garden {
 }
 
 impl Scene {
-    fn new(mut r: Gpu3D, land: &Heightmap, body: &Model) -> Result<Self, String> {
+    fn new(mut r: Gpu3D, land: &Heightmap, body: &Model, fox: &Model) -> Result<Self, String> {
         let grass_set = r.add_glyph_set_ordered("\\|/", -1.5)?; // hairline blades
         let flower_set = r.add_glyph_set_ordered("*.o+", 1.0)?;
         let spark_set = r.add_glyph_set_ordered("*'.^,", 1.2)?;
@@ -403,14 +500,9 @@ impl Scene {
         let wood = Rgba::new(70, 45, 28, 255);
         let sign =
             r.upload_ascii_weighted(&[art(&SIGN_BOARD, Rgba::new(235, 215, 170, 255), wood, None)], &font, SIGN_WEIGHT);
-        // Pale silver: it stands out in the orange firelight.
-        let fur = Rgba::new(205, 215, 240, 255);
-        let cat_frames: Vec<Grid> = CAT
-            .iter()
-            .map(|f| art(f, fur, Rgba::TRANSPARENT, Some(('o', Rgba::new(150, 255, 120, 255)))))
-            .map(|g| with_body(g, Rgba::new(3, 2, 2, 255)))
-            .collect();
-        let cat = r.upload_ascii_weighted(&cat_frames, &font, CAT_WEIGHT);
+        let fur = r.add_glyph_set_weighted(" .,:;~-=+*#%", 1.3)?;
+        let body_gpu = r.upload_model(body);
+        let fox = r.upload_model(fox);
         let puffs = r.add_glyph_set_ordered("o:.", 1.0)?;
         let hearth = land.ground(RUIN.x, RUIN.y) + Vec3::Y * 0.08;
         let fire = [
@@ -471,7 +563,7 @@ impl Scene {
             floor: r.upload(&Mesh::cylinder(RING + 0.5, 0.16, 64)),
             cube: r.upload(&Mesh::cube(1.0)),
             stones: (0..5).map(|k| r.upload(&Mesh::rock(0.17, k + 10))).collect(),
-            body: r.upload_model(body),
+            body: body_gpu,
             ball: r.upload(&Mesh::sphere(1.0, 32, 20)),
             grass: r.upload_sprites(&grass),
             flowers: r.upload_sprites(&flowers),
@@ -480,7 +572,8 @@ impl Scene {
             flower_set,
             spark_set,
             sign,
-            cat,
+            fox,
+            fur,
             fire,
             cooling,
             dust,
@@ -525,12 +618,14 @@ impl Garden {
         body.mark_footsteps(WALK);
         let mut player = Player::new();
         player.play(&body, 0, IDLE_CLIP, Play::default());
-        let (sim, walker, ground, rubble) = build_world(&land, start);
+        let World3 { sim, walker, ground, rubble, fox } = build_world(&land, start);
+        let fox = Fox::new(fox);
         Self {
             sim,
             walker,
             ground,
             rubble,
+            fox,
             letters: true,
             fine: 2,
             style: aengine::raster::Style { exposure: 8.0, ..aengine::raster::Style::letters() },
@@ -575,7 +670,23 @@ impl Garden {
         }
         let v = self.figure.walk(dir, dt);
         self.sim.world.get_mut::<CharacterMove>(self.walker).unwrap().velocity = v;
+        // The fox gets up to follow when the figure is far, aiming a little
+        // behind it (running when far behind), and stops once near.
+        let fox_at = self.sim.world.get::<Transform>(self.fox.entity).unwrap().translation;
+        let behind = self.figure.pos - self.figure.facing * 0.9;
+        let (walk, run) = (self.fox.walk.1, self.fox.run.1);
+        let mut agent = self.sim.world.get_mut::<NavAgent>(self.fox.entity).unwrap();
+        let apart = fox_at.distance(self.figure.pos);
+        if apart > FOX_FAR || (agent.goal.is_some() && apart > FOX_NEAR) {
+            agent.goal = Some(behind);
+            // Faster than the figure's walk to catch up; its own run far behind.
+            agent.speed = if apart > FOX_RUN { run } else { (WALK_SPEED * 1.1).max(walk) };
+        } else {
+            agent.goal = None;
+        }
         self.sim.frame(dt);
+        let st = *self.sim.world.get::<CharacterState>(self.fox.entity).unwrap();
+        self.fox.update(st.velocity, dt);
         if let Some(g) = self.sim.world.get::<GlobalTransform>(self.walker) {
             self.figure.pos = g.translation();
         }
@@ -624,7 +735,7 @@ impl Garden {
         let reach = self.camera.clear_reach();
         let free = |radius: f32| {
             // The hill itself is handled by rising over it (below).
-            phys.sphere_cast(target, back, radius, reach, &[self.walker, self.ground])
+            phys.sphere_cast(target, back, radius, reach, &[self.walker, self.fox.entity, self.ground])
                 .map(|h| (h.distance - 0.1).max(0.0))
         };
         let (near, wide) = (free(0.25), free(self.camera.clear_width));
@@ -650,7 +761,7 @@ impl Game for Garden {
     fn update(&mut self, ctx: &mut Ctx) {
         if self.scene.is_none() && self.error.is_none() {
             match ctx.gpu().map(Gpu3D::with_context) {
-                Some(Ok(r)) => match Scene::new(r, &self.land, &self.body) {
+                Some(Ok(r)) => match Scene::new(r, &self.land, &self.body, &self.fox.model) {
                     Ok(mut s) => {
                         // Shader hot reload while developing.
                         if let Err(e) = s.r.watch_shaders(Gpu3D::SHADER_SOURCE_DIR) {
@@ -962,16 +1073,21 @@ impl Garden {
         );
         let board = sc.sign.placed(post + Vec3::Y * 0.85 + facing * 0.06, facing, Vec3::Y.cross(facing), 0.42);
         r.draw_ascii(&sc.sign, 0, board, &Material { specular: 0.05, ..Material::default() });
-        // The cat by the fire, turning to the camera, lit by the flames.
-        let cat_at = fire + Vec3::new(0.85, -0.08, 0.6);
-        let cat_frame = CAT_SEQ[(t * 3.0) as usize % CAT_SEQ.len()];
-        let at = sc.cat.billboard(&r.camera, cat_at, 0.5, Facing::Upright);
-        r.draw_ascii(
-            &sc.cat,
-            cat_frame,
-            at,
-            &Material { specular: 0.0, emissive: Vec3::splat(0.08), ..Material::default() },
-        );
+        // The fox, in fur glyphs that follow its skin as it bends, lit by
+        // the flames and the lantern.
+        let at = self.sim.world.get::<GlobalTransform>(self.fox.entity).map_or(fire + FOX_SPOT, |g| g.translation());
+        let fox_place = Mat4::from_translation(at + Vec3::Y * self.fox.lift)
+            * Mat4::from_rotation_y(self.fox.facing.x.atan2(self.fox.facing.z))
+            * Mat4::from_scale(Vec3::splat(FOX_SCALE));
+        // (Fur glyphs only in the painted look: in letters it becomes
+        // letters like the other solids, its fur's orange their color.)
+        let fur = (!self.letters).then(|| sg(sc.fur, 0.03).mapping(GlyphMapping::Surface).jitter(2.0));
+        r.draw_model_posed(&sc.fox, &self.fox.model, &self.fox.player.pose(&self.fox.model), fox_place, |m| Material {
+            emissive: Vec3::splat(0.0),
+            specular: 0.05,
+            glyphs: fur,
+            ..*m
+        });
         // Stones ringing the fire.
         for i in 0..8 {
             let a = i as f32 / 8.0 * TAU;
@@ -1131,8 +1247,23 @@ mod tests {
         // The camera around the ruin: how it moves in for the stones.
         g.set_shot(1);
         let (mut was, mut biggest, mut jumps) = (g.camera.distance(), 0.0f32, 0);
+        // The fox following: how far behind, how long out of reach.
+        // (It starts by the fire, the figure down in the meadow: counted
+        // from when it first catches up.)
+        let (mut fox_far, mut fox_lost, mut fox_moved, mut caught) = (0.0f32, 0, 0.0f32, None);
+        let fox0 = g.sim.world.get::<Transform>(g.fox.entity).unwrap().translation;
         for f in 0..60 * 150 {
             g.advance(1.0 / 60.0, Vec3::ZERO);
+            let fox = g.sim.world.get::<Transform>(g.fox.entity).unwrap().translation;
+            fox_moved = fox_moved.max(fox.distance(fox0));
+            if caught.is_none() && fox.distance(g.figure.pos) < FOX_FAR {
+                caught = Some(f as f32 / 60.0);
+            }
+            if caught.is_some() {
+                fox_far = fox_far.max(fox.distance(g.figure.pos));
+            }
+            fox_lost +=
+                (g.sim.world.get::<NavAgent>(g.fox.entity).unwrap().status == aengine::nav::NavStatus::NoPath) as usize;
             let d = g.camera.distance();
             if f > 120 {
                 biggest = biggest.max(was - d);
@@ -1150,11 +1281,39 @@ mod tests {
             assert!((p.y - g.land.height_at(p.x, p.z)).abs() < 0.4, "on the ground (or the paving): {p:?}");
         }
         assert!(visited.iter().all(|v| *v), "went round: {visited:?}");
+        eprintln!(
+            "fox: caught up at {caught:?} s, then furthest behind {fox_far:.1} m, {fox_lost} frames without a way"
+        );
+        assert!(caught.is_some_and(|t| t < 30.0), "the fox reaches the figure: {caught:?}");
+        assert!(fox_moved > 10.0, "the fox follows down the trail: {fox_moved:.1} m");
+        assert!(fox_far < 6.0, "and keeps up: {fox_far:.1} m behind at most");
+        assert!(fox_lost < 60, "always finding a way: {fox_lost} frames lost");
         eprintln!("camera: biggest pull-in in one frame {biggest:.2} m, {jumps} frames over 0.25 m");
         assert!(jumps == 0, "the camera ramps in for stones, it doesn't jump: {jumps} jumps, biggest {biggest:.2} m");
     }
 
-    /// A frame by the fire and the cat, headless at the user's window size:
+    /// Walked by hand off the trail, out across the meadow and round, the
+    /// fox keeps up (the user lost it there when the walkable grid covered
+    /// only the trail and the ruin).
+    #[test]
+    fn the_fox_follows_into_the_meadow() {
+        let mut g = Garden::new();
+        let dirs =
+            [Vec3::new(-1.0, 0.0, 0.3), Vec3::new(-0.2, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.6), Vec3::new(0.3, 0.0, -1.0)];
+        let mut far = 0.0f32;
+        for f in 0..60 * 48 {
+            g.advance(1.0 / 60.0, dirs[f / (60 * 12)].normalize());
+            let fox = g.sim.world.get::<Transform>(g.fox.entity).unwrap().translation;
+            if f > 60 * 10 {
+                far = far.max(fox.distance(g.figure.pos));
+            }
+        }
+        eprintln!("meadow: fox at most {far:.1} m behind, figure ended at {:?}", g.figure.pos);
+        assert!(g.figure.pos.distance(Vec3::new(TRAIL[0].x, 0.0, TRAIL[0].y)) > 8.0, "off the trail");
+        assert!(far < 5.0, "the fox keeps up across the meadow: {far:.1} m behind at most");
+    }
+
+    /// A frame by the fire and the fox, headless at the user's window size:
     /// `NG_SHOT=dir cargo test --release --example night_garden snapshot -- --ignored`
     /// (`NG_YAW`, `NG_DIST` turn and move the camera).
     #[test]
@@ -1163,16 +1322,48 @@ mod tests {
         let Ok(dir) = std::env::var("NG_SHOT") else { return };
         let ctx = aengine::render::gpu::headless_context().unwrap();
         let mut g = Garden::new();
-        g.scene = Some(Scene::new(Gpu3D::with_context(&ctx).unwrap(), &g.land, &g.body).unwrap());
+        g.scene = Some(Scene::new(Gpu3D::with_context(&ctx).unwrap(), &g.land, &g.body, &g.fox.model).unwrap());
         let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         let fire = g.land.ground(RUIN.x, RUIN.y);
-        let cat = fire + Vec3::new(0.85, 0.0, 0.6);
+        let fox = fire + FOX_SPOT;
         for _ in 0..30 {
             g.advance(1.0 / 60.0, Vec3::ZERO);
         }
-        g.camera.orbit.target = (fire + cat) / 2.0 + Vec3::Y * 0.4;
+        // `NG_WALK` seconds: the figure walks off from the fire first (the
+        // fox follows), and the shot looks at the fox.
+        let walk = env("NG_WALK", 0.0);
+        let mut fox = fox;
+        if walk > 0.0 {
+            let to = g.land.ground(RUIN.x, RUIN.y) - g.figure.pos;
+            for f in 0..(walk * 60.0) as usize {
+                let d = if f < 120 { Vec3::new(to.x, 0.0, to.z) } else { Vec3::new(-1.0, 0.0, 0.4) };
+                g.advance(1.0 / 60.0, d.normalize());
+            }
+            fox = g.sim.world.get::<Transform>(g.fox.entity).unwrap().translation;
+        }
+        g.camera.orbit.target = (fire + fox) / 2.0 + Vec3::Y * 0.4;
+        if walk > 0.0 {
+            g.camera.orbit.target = (fox + g.figure.pos) / 2.0 + Vec3::Y * 0.5;
+        }
+        // `NG_PAINT`: the painted look (no letters), to see shapes.
+        if std::env::var("NG_PAINT").is_ok() {
+            g.letters = false;
+        }
+        let (lo, hi) = g.fox.model.bounds();
+        eprintln!(
+            "fox at {:?}, lift {:.2}, size {:?}, walk {:.2} run {:.2} m/s",
+            g.sim.world.get::<Transform>(g.fox.entity).unwrap().translation,
+            g.fox.lift,
+            (hi - lo) * FOX_SCALE,
+            g.fox.walk.1,
+            g.fox.run.1
+        );
+        // `NG_FOX`: look at the fox itself.
+        if std::env::var("NG_FOX").is_ok() {
+            g.camera.orbit.target = g.sim.world.get::<Transform>(g.fox.entity).unwrap().translation + Vec3::Y * 0.3;
+        }
         g.camera.orbit.yaw = env("NG_YAW", 2.3);
-        g.camera.orbit.pitch = -0.15;
+        g.camera.orbit.pitch = env("NG_PITCH", -0.15);
         g.camera.orbit.distance = env("NG_DIST", 2.2);
         g.camera.clear = f32::INFINITY;
         g.lift = 0.0;

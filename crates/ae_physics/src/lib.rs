@@ -474,6 +474,42 @@ impl Physics {
         })
     }
 
+    /// Every surface a ray crosses within `max`, in order: entering a solid
+    /// (the normal faces back along the ray) and leaving it (the normal
+    /// faces along it), so a ray down through a lintel meets its top, its
+    /// underside, then the ground below. `fixed_only`: only scenery
+    /// (colliders without a body or on fixed bodies), not what moves.
+    pub fn ray_hits(&self, from: Vec3, dir: Vec3, max: f32, fixed_only: bool) -> Vec<Hit> {
+        let dir = dir.normalize_or_zero();
+        let mut out = Vec::new();
+        if dir == Vec3::ZERO {
+            return out;
+        }
+        let filter = if fixed_only { rp::QueryFilter::only_fixed() } else { rp::QueryFilter::default() };
+        let filter = filter.exclude_sensors();
+        const EPS: f32 = 1e-3;
+        let mut gone = 0.0;
+        while gone < max && out.len() < 64 {
+            let ray = rp::Ray::new(to_r(from + dir * gone), to_r(dir));
+            // Inside a solid here? (A solid cast stops at once.) Then the
+            // next surface is its far side, whose normal parry turns back
+            // toward the ray's start: turned outward again here.
+            let inside = self.world.cast_ray(&ray, EPS, true, filter).is_some_and(|(_, t)| t <= 0.0);
+            // Not solid: a ray starting inside a shape meets its far side.
+            let Some((h, hit)) = self.world.cast_ray_and_get_normal(&ray, max - gone, false, filter) else { break };
+            gone += hit.time_of_impact;
+            let n = from_r(hit.normal);
+            out.push(Hit {
+                entity: owner(&self.world.colliders[h]),
+                point: from + dir * gone,
+                normal: if inside { -n } else { n },
+                distance: gone,
+            });
+            gone += EPS;
+        }
+        out
+    }
+
     /// The first solid thing a ball of `radius` meets moving from `from`
     /// toward `dir`, within `max` (a camera's way back from its subject).
     /// A ball that starts inside something and moves out of it is not
@@ -562,8 +598,14 @@ impl Physics {
 pub fn add_physics(sim: &mut Sim) {
     sim.world.init_resource::<Physics>();
     sim.add_message::<Contact>();
-    sim.add_fixed((sync_bodies, move_characters, step, write_back).chain());
+    sim.add_fixed((sync_bodies, move_characters, step, write_back).chain().in_set(PhysicsStep));
 }
+
+/// The physics step in the fixed schedule: systems that steer characters
+/// (set their [`CharacterMove`]) run `.before(PhysicsStep)`; those that
+/// read where things ended up, `.after(PhysicsStep)`.
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PhysicsStep;
 
 /// The world placement of `e` (its translation, rotation, scale).
 fn placement(world: &World, e: Entity) -> (Vec3, Quat, Vec3) {

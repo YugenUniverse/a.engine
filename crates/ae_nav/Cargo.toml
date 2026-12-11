@@ -1,0 +1,12 @@
+[package]
+name = "ae_nav"
+description = "a.engine navigation: walkable grids sampled from the physics world, paths, and agents steering around each other"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ae_physics = { path = "../ae_physics" }
+ae_world = { path = "../ae_world" }
+
+[dev-dependencies]
+ae_raster = { path = "../ae_raster" }

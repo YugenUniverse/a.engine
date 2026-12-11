@@ -91,6 +91,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae_nav"
+version = "0.1.0"
+dependencies = [
+ "ae_physics",
+ "ae_raster",
+ "ae_world",
+]
+
+[[package]]
 name = "ae_physics"
 version = "0.1.0"
 dependencies = [
@@ -159,6 +168,7 @@ dependencies = [
  "ae_font",
  "ae_fx",
  "ae_gpu3d",
+ "ae_nav",
  "ae_physics",
  "ae_raster",
  "ae_render",
