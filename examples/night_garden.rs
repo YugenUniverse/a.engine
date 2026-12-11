@@ -11,9 +11,13 @@
 //! pillars, lintel stones, the signpost and the fire stop it, the rubble
 //! is loose blocks it shoves aside, and the camera stays out of the stone.
 //! The fox by the fire (the Khronos sample Fox, see
-//! assets/models/CREDITS.md) gets up and follows it about (`ae_nav`),
-//! walking or running to keep up, finding its way round the pillars and
-//! the rubble, and stops to look about when it's near.
+//! assets/models/CREDITS.md) has a mind of its own (`ae_ai`): it sees the
+//! figure (a wide cone from low eyes, not through stone) and hears its
+//! footsteps, and by utility scores follows it, searches where it last
+//! noticed it, sniffs about when it stands still, rests beside it, or goes
+//! home to the fire; it walks there with `ae_nav`, round the pillars and
+//! the rubble, running when far behind. The status line says what it's
+//! doing.
 //!
 //! Arrows / WASD: walk (relative to the camera; the figure walks its trail
 //! by itself after a few idle seconds, or press o) · space: jump · mouse: drag to orbit,
@@ -28,6 +32,7 @@
 
 use std::f32::consts::{PI, TAU};
 
+use aengine::ai::{Curve, Fsm, Noise, Noticeable, Perception, Senses, Utility, add_perception, consider};
 use aengine::asset::{Humanoid, Model, Play, Player};
 use aengine::gpu3d::{
     AsciiSprite, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId, ParticleEmitter,
@@ -184,10 +189,7 @@ fn moss_texture() -> Texture {
 /// fixed scenery, the rubble as loose blocks, and the walker.
 /// Where the fox waits by the fire (from the fire).
 const FOX_SPOT: Vec3 = Vec3::new(0.95, 0.0, 0.7);
-/// The fox follows when the figure is further than this, and stops again
-/// within `FOX_NEAR`; further than `FOX_RUN` it runs (m).
-const FOX_FAR: f32 = 2.4;
-const FOX_NEAR: f32 = 1.4;
+/// Further than this from where it's going the fox runs (m).
 const FOX_RUN: f32 = 4.0;
 /// The Fox model (centimetres): scaled to about a metre nose to tail.
 const FOX_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/models/fox/fox.glb");
@@ -208,6 +210,7 @@ fn build_world(land: &Heightmap, start: Vec3) -> World3 {
     let mut sim = Sim::new();
     add_physics(&mut sim);
     add_navigation(&mut sim);
+    add_perception(&mut sim);
     let w = &mut sim.world;
     let ground = w.spawn((Transform::IDENTITY, Collider::terrain(land))).id();
     let top = land.height_at(RUIN.x, RUIN.y);
@@ -267,6 +270,7 @@ fn build_world(land: &Heightmap, start: Vec3) -> World3 {
         .spawn((
             Transform::from_translation(start),
             CharacterController { radius: 0.22, height: 1.6, mass: 80.0, ..CharacterController::default() },
+            Noticeable { height: 1.0 },
             Interpolated::default(),
         ))
         .id();
@@ -277,6 +281,9 @@ fn build_world(land: &Heightmap, start: Vec3) -> World3 {
             Transform::from_translation(fire + FOX_SPOT),
             CharacterController { radius: 0.2, height: 0.5, step: 0.3, mass: 6.0, ..CharacterController::default() },
             NavAgent::new(1.8).arriving(0.25, 0.6),
+            // Low eyes and a wide view (a fox sees most of the way round);
+            // what it saw it remembers a while.
+            Senses { range: 22.0, fov: 230f32.to_radians(), near: 1.5, eye: 0.35, memory: 15.0, ..Senses::default() },
             Interpolated::default(),
         ))
         .id();
@@ -342,9 +349,167 @@ struct Fox {
     idle: usize,
     walk: (usize, f32),
     run: (usize, f32),
+    /// What it is doing, and what it weighs to choose.
+    mind: Fsm<FoxDo>,
+    choices: Utility<FoxView, FoxDo>,
+    /// Where it sniffs about next (picked near the figure).
+    sniff: Vec3,
+    sniff_t: f32,
+    /// Where its eyes look, and the time it has been looking about.
+    look: Vec3,
+    glance: f32,
+    /// How long the figure has stood still (s).
+    still: f32,
+    rng: Rng,
+}
+
+/// What the fox can be doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FoxDo {
+    /// After the figure, seen walking off.
+    Follow,
+    /// To where it last saw or heard the figure.
+    Search,
+    /// About near the figure standing still, nose down.
+    Sniff,
+    /// Beside the figure, looking about.
+    Rest,
+    /// Back to its place by the fire (it knows of no one).
+    Home,
+}
+
+impl FoxDo {
+    fn name(self) -> &'static str {
+        match self {
+            FoxDo::Follow => "following",
+            FoxDo::Search => "searching",
+            FoxDo::Sniff => "sniffing about",
+            FoxDo::Rest => "resting",
+            FoxDo::Home => "going home",
+        }
+    }
+}
+
+/// What the fox goes by when it chooses.
+struct FoxView {
+    /// The figure in sight now; known at all (seen or heard lately).
+    seen: bool,
+    known: bool,
+    /// Distance to where the figure is (or was last noticed).
+    dist: f32,
+    /// How long the figure has stood still (s).
+    still: f32,
+    /// Distance to its place by the fire.
+    from_home: f32,
 }
 
 impl Fox {
+    /// What it weighs: each choice scores by multiplying its
+    /// considerations (see `ae_ai::Utility`).
+    fn choices() -> Utility<FoxView, FoxDo> {
+        let seen = |v: &FoxView| v.seen as u8 as f32;
+        Utility::new()
+            .option(
+                FoxDo::Follow,
+                1.0,
+                [
+                    consider(seen),
+                    // Far, or the figure on the move.
+                    consider(|v: &FoxView| {
+                        Curve::smooth(1.6, 3.2).eval(v.dist).max(Curve::below(0.3).eval(v.still) * 0.5)
+                    }),
+                ],
+            )
+            .option(
+                FoxDo::Search,
+                0.9,
+                [
+                    consider(|v: &FoxView| (v.known && !v.seen) as u8 as f32),
+                    consider(|v: &FoxView| Curve::linear(0.4, 1.2).eval(v.dist)),
+                ],
+            )
+            .option(
+                FoxDo::Sniff,
+                0.7,
+                [
+                    consider(seen),
+                    consider(|v: &FoxView| Curve::below(4.0).eval(v.dist)),
+                    consider(|v: &FoxView| Curve::smooth(1.5, 4.0).eval(v.still)),
+                ],
+            )
+            // (Only by a figure standing still: beside one walking on it
+            // follows, or it would stop and go.)
+            .option(
+                FoxDo::Rest,
+                0.4,
+                [
+                    consider(seen),
+                    consider(|v: &FoxView| Curve::below(3.0).eval(v.dist)),
+                    consider(|v: &FoxView| Curve::smooth(0.3, 0.6).eval(v.still)),
+                ],
+            )
+            .option(FoxDo::Home, 0.2, [consider(|v: &FoxView| (!v.known) as u8 as f32)])
+    }
+
+    fn doing(&self) -> FoxDo {
+        self.mind.state()
+    }
+
+    /// Choose what to do from what it knows of the figure (`known`), and
+    /// where to go about it, at what speed.
+    fn think(
+        &mut self,
+        known: Option<aengine::ai::Sighting>,
+        at: Vec3,
+        figure: &Figure,
+        home: Vec3,
+        dt: f32,
+    ) -> (Option<Vec3>, f32) {
+        self.still = if figure.speed < 0.1 { self.still + dt } else { 0.0 };
+        let target = known.map(|k| k.at);
+        let view = FoxView {
+            seen: known.is_some_and(|k| k.seen),
+            known: known.is_some(),
+            dist: target.map_or(f32::INFINITY, |t| t.distance(at)),
+            still: self.still,
+            from_home: home.distance(at),
+        };
+        let pick = *self.choices.choose(&view).unwrap_or(&FoxDo::Rest);
+        self.mind.go(pick);
+        let (walk, run) = (self.walk.1, self.run.1);
+        // Faster than the figure's walk to keep up; its own run far behind.
+        let keep_up = if view.dist > FOX_RUN { run } else { (WALK_SPEED * 1.1).max(walk) };
+        let out = match pick {
+            FoxDo::Follow => (target.map(|t| t - figure.facing * 0.9), keep_up),
+            FoxDo::Search => (target, keep_up),
+            FoxDo::Sniff => {
+                // A new spot near the figure every few seconds.
+                self.sniff_t -= dt;
+                if self.mind.entered() || self.sniff_t <= 0.0 || self.sniff.distance(at) < 0.3 {
+                    let a = self.rng.range_f32(0.0, TAU);
+                    let d = self.rng.range_f32(1.0, 2.5);
+                    let t = target.unwrap_or(at);
+                    self.sniff = t + Vec3::new(a.cos() * d, 0.0, a.sin() * d);
+                    self.sniff_t = 3.5;
+                }
+                (Some(self.sniff), walk * 0.8)
+            }
+            FoxDo::Rest => (None, walk),
+            FoxDo::Home => ((view.from_home > 0.4).then_some(home), walk),
+        };
+        // Standing, it looks about (as its Survey clip does); going, ahead.
+        self.look = if out.0.is_none() || (pick == FoxDo::Home && view.from_home <= 0.4) {
+            self.glance += dt;
+            let a = (self.glance * 0.9).sin() * 1.6;
+            let (s, c) = a.sin_cos();
+            Vec3::new(self.facing.x * c - self.facing.z * s, 0.0, self.facing.x * s + self.facing.z * c)
+        } else {
+            self.facing
+        };
+        self.mind.tick(dt);
+        out
+    }
+
     fn new(entity: Entity) -> Self {
         let mut model = Model::load(FOX_PATH).expect("the fox model (assets/models/fox)");
         let clip = |name: &str| model.animations.iter().position(|a| a.name == name).unwrap_or(0);
@@ -365,6 +530,14 @@ impl Fox {
             idle,
             walk: (walk, walk_speed),
             run: (run, run_speed),
+            mind: Fsm::new(FoxDo::Home),
+            choices: Self::choices(),
+            sniff: Vec3::ZERO,
+            sniff_t: 0.0,
+            look: Vec3::NEG_Z,
+            glance: 0.0,
+            still: 0.0,
+            rng: Rng::new(17),
         }
     }
 
@@ -670,20 +843,15 @@ impl Garden {
         }
         let v = self.figure.walk(dir, dt);
         self.sim.world.get_mut::<CharacterMove>(self.walker).unwrap().velocity = v;
-        // The fox gets up to follow when the figure is far, aiming a little
-        // behind it (running when far behind), and stops once near.
+        // The fox decides what to do from what it sees and hears.
         let fox_at = self.sim.world.get::<Transform>(self.fox.entity).unwrap().translation;
-        let behind = self.figure.pos - self.figure.facing * 0.9;
-        let (walk, run) = (self.fox.walk.1, self.fox.run.1);
+        let known = self.sim.world.get::<Perception>(self.fox.entity).unwrap().of(self.walker).copied();
+        let home = self.land.ground(RUIN.x, RUIN.y) + FOX_SPOT;
+        let (goal, speed) = self.fox.think(known, fox_at, &self.figure, home, dt);
         let mut agent = self.sim.world.get_mut::<NavAgent>(self.fox.entity).unwrap();
-        let apart = fox_at.distance(self.figure.pos);
-        if apart > FOX_FAR || (agent.goal.is_some() && apart > FOX_NEAR) {
-            agent.goal = Some(behind);
-            // Faster than the figure's walk to catch up; its own run far behind.
-            agent.speed = if apart > FOX_RUN { run } else { (WALK_SPEED * 1.1).max(walk) };
-        } else {
-            agent.goal = None;
-        }
+        agent.goal = goal;
+        agent.speed = speed;
+        self.sim.world.get_mut::<Senses>(self.fox.entity).unwrap().look = self.fox.look;
         self.sim.frame(dt);
         let st = *self.sim.world.get::<CharacterState>(self.fox.entity).unwrap();
         self.fox.update(st.velocity, dt);
@@ -711,7 +879,13 @@ impl Garden {
             let world = self.player.pose(&self.body).world(&self.body);
             let place = Mat4::from_translation(self.figure.pos)
                 * Mat4::from_rotation_y(self.figure.facing.x.atan2(self.figure.facing.z));
-            self.footfalls.extend(feet.iter().map(|&f| place.transform_point3(world[f].w_axis.truncate())));
+            let falls: Vec<Vec3> = feet.iter().map(|&f| place.transform_point3(world[f].w_axis.truncate())).collect();
+            // Footsteps carry about 7 m: the fox hears the figure behind it.
+            let mut noises = self.sim.world.resource_mut::<aengine::world::bevy_ecs::message::Messages<Noise>>();
+            for &at in &falls {
+                noises.write(Noise { at, loudness: 7.0, source: Some(self.walker) });
+            }
+            self.footfalls.extend(falls);
         }
 
         if self.cinematic && self.t - self.shot_t > 9.0 {
@@ -898,9 +1072,10 @@ impl Game for Garden {
         };
         let status = format!(
             " night garden · [#fff]{}[/] fps · resolution [#8cf]{resolution}[/] · shot [#8cf]{}[/] · walking [#8cf]{walk}[/] · \
-             {}k glyph sprites · {} lights",
+             fox [#8cf]{}[/] · {}k glyph sprites · {} lights",
             ctx.fps().round(),
             ["wide", "mid", "close"][self.shot],
+            self.fox.doing().name(),
             sc.r.stats.sprites / 1000,
             sc.r.stats.point_lights,
         );
@@ -1256,7 +1431,7 @@ mod tests {
             g.advance(1.0 / 60.0, Vec3::ZERO);
             let fox = g.sim.world.get::<Transform>(g.fox.entity).unwrap().translation;
             fox_moved = fox_moved.max(fox.distance(fox0));
-            if caught.is_none() && fox.distance(g.figure.pos) < FOX_FAR {
+            if caught.is_none() && fox.distance(g.figure.pos) < 2.4 {
                 caught = Some(f as f32 / 60.0);
             }
             if caught.is_some() {
@@ -1298,19 +1473,74 @@ mod tests {
     #[test]
     fn the_fox_follows_into_the_meadow() {
         let mut g = Garden::new();
+        // Up to the ruin first, until the fox has noticed the figure.
+        let mut t = 0;
+        while g.sim.world.get::<Perception>(g.fox.entity).unwrap().of(g.walker).is_none() {
+            g.advance(1.0 / 60.0, Vec3::ZERO);
+            t += 1;
+            assert!(t < 60 * 40, "the fox notices the figure coming up the trail");
+        }
+        eprintln!("meadow: noticed after {:.1} s", t as f32 / 60.0);
         let dirs =
             [Vec3::new(-1.0, 0.0, 0.3), Vec3::new(-0.2, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.6), Vec3::new(0.3, 0.0, -1.0)];
         let mut far = 0.0f32;
+        let start = g.figure.pos;
         for f in 0..60 * 48 {
             g.advance(1.0 / 60.0, dirs[f / (60 * 12)].normalize());
             let fox = g.sim.world.get::<Transform>(g.fox.entity).unwrap().translation;
-            if f > 60 * 10 {
+            if f > 60 * 6 {
                 far = far.max(fox.distance(g.figure.pos));
             }
         }
         eprintln!("meadow: fox at most {far:.1} m behind, figure ended at {:?}", g.figure.pos);
-        assert!(g.figure.pos.distance(Vec3::new(TRAIL[0].x, 0.0, TRAIL[0].y)) > 8.0, "off the trail");
+        assert!(g.figure.pos.distance(start) > 8.0, "went off");
         assert!(far < 5.0, "the fox keeps up across the meadow: {far:.1} m behind at most");
+    }
+
+    /// The fox's choices: it follows the figure walking up, rests beside
+    /// it when it stops, sniffs about once it has stood a while, and
+    /// follows again when it walks off.
+    #[test]
+    fn the_fox_chooses_what_to_do() {
+        let mut g = Garden::new();
+        let mut log: Vec<FoxDo> = Vec::new();
+        let mut note = |g: &Garden, log: &mut Vec<FoxDo>| {
+            if log.last() != Some(&g.fox.doing()) {
+                log.push(g.fox.doing());
+            }
+        };
+        // The trail up until the fox has caught up.
+        let mut t = 0;
+        while g.fox.doing() != FoxDo::Follow
+            || g.sim.world.get::<Transform>(g.fox.entity).unwrap().translation.distance(g.figure.pos) > 2.5
+        {
+            g.advance(1.0 / 60.0, Vec3::ZERO);
+            note(&g, &mut log);
+            t += 1;
+            assert!(t < 60 * 60, "the fox comes to the figure: {log:?}");
+        }
+        // Standing still (holding a key's worth of nothing: by hand, so the
+        // trail doesn't resume) for 8 s.
+        g.idle = 0.0;
+        for _ in 0..60 * 8 {
+            g.advance(1.0 / 60.0, Vec3::ZERO);
+            g.idle = 0.0;
+            note(&g, &mut log);
+        }
+        // Then off down the hill.
+        for _ in 0..60 * 5 {
+            g.advance(1.0 / 60.0, Vec3::new(1.0, 0.0, 1.0).normalize());
+            note(&g, &mut log);
+        }
+        eprintln!("fox did: {log:?}");
+        let after = |a: FoxDo, b: FoxDo| {
+            let i = log.iter().position(|&x| x == a);
+            i.is_some_and(|i| log[i..].contains(&b))
+        };
+        assert!(log.contains(&FoxDo::Follow), "follows: {log:?}");
+        assert!(after(FoxDo::Follow, FoxDo::Rest), "rests when the figure stops: {log:?}");
+        assert!(after(FoxDo::Rest, FoxDo::Sniff), "sniffs about after a while: {log:?}");
+        assert_eq!(log.last(), Some(&FoxDo::Follow), "follows again: {log:?}");
     }
 
     /// A frame by the fire and the fox, headless at the user's window size:

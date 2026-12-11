@@ -26,6 +26,7 @@ pub use ae_core as core;
 pub use ae_font as font;
 pub use ae_fx as fx;
 pub use ae_gpu3d as gpu3d;
+pub use ae_ai as ai;
 pub use ae_nav as nav;
 pub use ae_physics as physics;
 pub use ae_raster as raster;

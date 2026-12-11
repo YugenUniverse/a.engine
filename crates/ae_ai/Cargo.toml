@@ -1,0 +1,9 @@
+[package]
+name = "ae_ai"
+description = "a.engine AI building blocks: perception (sight cones with line of sight, hearing, memory), state machines, behavior trees, utility scoring"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ae_physics = { path = "../ae_physics" }
+ae_world = { path = "../ae_world" }
