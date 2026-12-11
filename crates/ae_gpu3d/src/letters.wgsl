@@ -11,6 +11,11 @@ struct Params {
 };
 
 @group(0) @binding(0) var<uniform> u: Params;
+// What is drawn in front of the solids (the sprites pass: grass strokes,
+// fire, sparks, painted art), over `place`: letters give way where it is
+// bright, so fire covers what is behind it and art shows through letters.
+@group(0) @binding(1) var front_tex: texture_2d<f32>;
+@group(0) @binding(2) var front_samp: sampler;
 @group(1) @binding(0) var glyph_tex: texture_2d_array<f32>;
 @group(1) @binding(1) var glyph_samp: sampler;
 
@@ -62,6 +67,14 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32, c: VsIn)
 
 @fragment
 fn fs(i: VsOut) -> @location(0) vec4<f32> {
+    let uv = (i.pos.xy - u.place.xy) / u.place.zw;
+    let f = textureSampleLevel(front_tex, front_samp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+    let front = textureSampleLevel(front_tex, front_samp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+    // Bright light in front (fire, sparks) covers the letters; so does ASCII
+    // art drawn in front (its occluder depth is marked past 1e8, see
+    // `fs_occluder`): art hides what is behind it where it is drawn.
+    var cover = smoothstep(0.05, 0.35, max(max(f.r, f.g), f.b));
+    if (front.a < -1e8) { cover = 1.0; }
     var ink = 0.0;
     if (i.layer >= 0) {
         ink = textureSample(glyph_tex, glyph_samp, i.uv, i.layer).r;
@@ -69,5 +82,5 @@ fn fs(i: VsOut) -> @location(0) vec4<f32> {
     // Glow: the tint is light added to the cell (premultiplied).
     let glow = min(i.tint.rgb, vec3<f32>(1.0));
     let a = max(max(glow.r, glow.g), glow.b);
-    return vec4<f32>(i.fg.rgb * ink + glow * (1.0 - ink), ink + a * (1.0 - ink));
+    return vec4<f32>(i.fg.rgb * ink + glow * (1.0 - ink), ink + a * (1.0 - ink)) * (1.0 - cover);
 }

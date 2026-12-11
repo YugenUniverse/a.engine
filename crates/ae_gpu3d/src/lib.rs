@@ -227,7 +227,7 @@ impl MaterialRaw {
         };
         raw.surf[3] = if m.fog { 0.0 } else { 1.0 };
         // w: painted (dimmed in a hybrid frame).
-        raw.glyph_uv[3] = if m.painted { 1.0 } else { 0.0 };
+        raw.glyph_uv[3] = if !m.painted { 0.0 } else if m.painted_full { 2.0 } else { 1.0 };
         // w: texture by world position.
         raw.ink[3] = if m.world_uv { 1.0 } else { 0.0 };
         if let Some(splat) = &m.splat {
@@ -1659,6 +1659,7 @@ impl Gpu3D {
         );
         if let (Some(grid_size), Some((first, chars))) = (self.fine_grid, fine.as_ref()) {
             self.letters_pass.encode(
+                &self.device,
                 &self.queue,
                 &mut encoder,
                 &layer.view,
@@ -1668,6 +1669,7 @@ impl Gpu3D {
                 self.ascii.cells(),
                 &self.glyph_atlas.bind,
                 (*first, chars),
+                &t.color_view,
             );
         }
         let layer = layer.clone();

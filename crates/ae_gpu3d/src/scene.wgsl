@@ -553,8 +553,9 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     }
     var o: FsOut;
     // Alpha carries the view depth (0 = nothing drawn); GL can't copy depth buffers.
-    // Painted surfaces in a hybrid frame: dimmed under the strokes.
-    let painted = select(1.0, g.glyph.z, m.glyph_uv.w > 0.5);
+    // Painted surfaces in a hybrid frame: dimmed under the strokes (1),
+    // or at full light (2: ASCII art, signs).
+    let painted = select(1.0, g.glyph.z, m.glyph_uv.w > 0.5 && m.glyph_uv.w < 1.5);
     o.color = vec4<f32>(color * painted, max(dot(i.world - g.eye.xyz, g.forward.xyz), 1e-4));
     o.normal = vec4<f32>(n, m.extra.y);
     return o;
@@ -564,8 +565,21 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
 // depth negated (the ASCII pass counts it for outlines, not as letters).
 @fragment
 fn fs_occluder(i: VsOut) -> FsOut {
+    // Cut out like the full shader: the transparent parts of ASCII art,
+    // leaves and grass cards hide nothing.
+    let m = mats[i.mat];
+    if (textureSample(tex, samp, surface_uv(i, m)).a < m.uv.z) {
+        discard;
+    }
     var o: FsOut;
-    o.color = vec4<f32>(0.0, 0.0, 0.0, -max(dot(i.world - g.eye.xyz, g.forward.xyz), 1e-4));
+    var depth = max(dot(i.world - g.eye.xyz, g.forward.xyz), 1e-4);
+    // Painted at full light (ASCII art): marked by a huge depth, so the
+    // ASCII pass neither outlines around it nor drops what shows through
+    // its gaps (ART_OCCLUDER there).
+    if (m.glyph_uv.w > 1.5) {
+        depth = depth + 1e9;
+    }
+    o.color = vec4<f32>(0.0, 0.0, 0.0, -depth);
     o.normal = vec4<f32>(0.0);
     return o;
 }

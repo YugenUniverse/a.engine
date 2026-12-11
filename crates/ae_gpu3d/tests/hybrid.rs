@@ -199,3 +199,84 @@ fn fine_letters_are_drawn_into_the_layer() {
     }
     assert!(lit > 20 && dark > 20, "letters over the cube: {lit} lit, {dark} dark pixels");
 }
+
+/// ASCII art is letters already: in a letters frame it is drawn as it
+/// is, never converted (close up a cat's art became rows of `RRRR`).
+#[test]
+fn ascii_art_keeps_its_own_glyphs_in_letters_frames() {
+    let Ok(ctx) = headless_context() else { return };
+    let mut g = Gpu3D::with_context(&ctx).unwrap();
+    let mut cam = Camera3D::looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 60.0);
+    cam.projection = Projection::Orthographic { height: 4.0 };
+    g.camera = cam;
+    g.lights.clear();
+    g.ambient = Vec3::ONE;
+    let view = Rect::new(0, 0, 40, 20);
+    g.fit_hybrid(view, (400, 300));
+    let font = ae_font::FontSpec::default_px(16.0).load().unwrap();
+    let mut art = Grid::new(6, 3);
+    art.fill(art.rect(), Cell::new('#', ae_core::Rgba::WHITE, ae_core::Rgba::new(40, 40, 40, 255)));
+    let sprite = g.upload_ascii(&[art], &font);
+    g.begin(Vec3::ZERO);
+    // Close up: the art fills most of the view.
+    g.draw_ascii(&sprite, 0, sprite.placed(Vec3::new(0.0, -1.8, 0.0), Vec3::Z, Vec3::X, 3.6), &Material::default());
+    let mut grid = Grid::new(40, 20);
+    grid.fill(view, Cell::TRANSPARENT);
+    g.render_hybrid(&mut grid, &Style::letters()).unwrap();
+    let converted = grid.cells().iter().filter(|c| c.glyph != ' ').count();
+    assert_eq!(converted, 0, "no cell converted from the art");
+    let img = read_texture(&ctx.device, &ctx.queue, g.layer_texture().unwrap()).unwrap();
+    let lit = (0..300).flat_map(|y| (0..400).map(move |x| (x, y))).filter(|&(x, y)| img.pixel(x, y).r > 100).count();
+    assert!(lit > 2000, "the art's own glyphs are in the layer: {lit} lit pixels");
+}
+
+/// Where ASCII art is transparent (between its glyphs), what is behind it
+/// still shows: a wall behind a cat keeps its letters around the cat.
+#[test]
+fn ascii_art_hides_only_where_it_is_drawn() {
+    let Ok(ctx) = headless_context() else { return };
+    let mut g = Gpu3D::with_context(&ctx).unwrap();
+    let mut cam = Camera3D::looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 60.0);
+    cam.projection = Projection::Orthographic { height: 4.0 };
+    g.camera = cam;
+    g.lights.clear();
+    g.ambient = Vec3::ONE;
+    let view = Rect::new(0, 0, 40, 20);
+    g.fit_hybrid(view, (400, 300));
+    let font = ae_font::FontSpec::default_px(16.0).load().unwrap();
+    // Thin strokes through most of the view's cells (as a cat's art close
+    // up), on a transparent grid in front of the wall.
+    let mut art = Grid::new(12, 6);
+    art.fill(art.rect(), Cell::new('|', ae_core::Rgba::WHITE, ae_core::Rgba::TRANSPARENT));
+    let sprite = g.upload_ascii(&[art], &font);
+    let wall = g.upload(&Mesh::cube(1.0));
+    let shoot = |g: &mut Gpu3D, with_art: bool| {
+        g.begin(Vec3::ZERO);
+        g.draw(
+            wall,
+            Mat4::from_translation(Vec3::new(0.0, 0.0, -1.0)) * Mat4::from_scale(Vec3::new(8.0, 6.0, 0.2)),
+            &Material::color(Vec3::ONE),
+        );
+        if with_art {
+            g.draw_ascii(
+                &sprite,
+                0,
+                sprite.placed(Vec3::new(0.0, -1.8, 0.5), Vec3::Z, Vec3::X, 3.6),
+                &Material::default(),
+            );
+        }
+        let mut grid = Grid::new(40, 20);
+        grid.fill(view, Cell::TRANSPARENT);
+        g.render_hybrid(&mut grid, &Style::letters()).unwrap();
+        // Letters, and their brightness (not outlined: dimmed).
+        let lit: Vec<&Cell> = grid.cells().iter().filter(|c| c.glyph != ' ').collect();
+        (lit.len(), lit.iter().map(|c| c.fg.r as f32).sum::<f32>())
+    };
+    let ((bare, bright), (behind, behind_bright)) = (shoot(&mut g, false), shoot(&mut g, true));
+    assert!(bare > 600, "the wall is letters: {bare}");
+    assert!(behind as f32 > bare as f32 * 0.85, "the art's empty parts hide nothing: {behind} of {bare}");
+    assert!(
+        behind_bright > bright * 0.8,
+        "and don't dim what shows through (no outline around art): {behind_bright} of {bright}"
+    );
+}

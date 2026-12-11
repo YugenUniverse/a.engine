@@ -1,0 +1,10 @@
+[package]
+name = "ae_physics"
+description = "a.engine physics: rigid bodies, colliders, triggers, ray casts and a character controller (rapier3d) for ae_world"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rapier3d = "0.36"
+ae_raster = { path = "../ae_raster" }
+ae_world = { path = "../ae_world" }

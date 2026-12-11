@@ -187,12 +187,21 @@ impl Gpu3D {
     /// [`AsciiSprite::billboard`], [`AsciiSprite::placed`], or your own
     /// mapping the unit quad x −0.5..0.5, y 0..1). `material` lights it
     /// (its texture is the frame; `unlit` for glowing art); it's two-sided
-    /// and cut out where the art is transparent.
+    /// and cut out where the art is transparent. In a letters frame
+    /// (`render_hybrid`) it is painted, never converted: its own glyphs
+    /// show at any distance.
     pub fn draw_ascii(&mut self, art: &AsciiSprite, frame: usize, transform: Mat4, material: &Material) {
         let Some(&tex) = art.frames.get(frame % art.frames.len().max(1)) else { return };
         let m = Material {
             texture: Some(tex),
             double_sided: true,
+            // It is letters already: in a letters frame it is drawn as it
+            // is (behind the converted solids, hiding what is behind it),
+            // not turned into letters again (close up a cat became rows
+            // of `RRRR` and `@@@`), at its own light (not dimmed like
+            // ground under grass).
+            painted: true,
+            painted_full: true,
             alpha_cutoff: if material.alpha_cutoff > 0.0 { material.alpha_cutoff } else { 0.5 },
             ..*material
         };

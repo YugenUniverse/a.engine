@@ -171,6 +171,11 @@ pub struct Material {
     /// texture instead of each repeating the same tile. GPU only.
     #[serde(skip_serializing_if = "unchanged::material_world_uv")]
     pub world_uv: bool,
+    /// A painted surface keeps its full light in a hybrid frame instead of
+    /// the dimmed `Gpu3D::painted_light` meant for ground under grass:
+    /// ASCII art, signs, anything that should read as it is drawn.
+    #[serde(skip_serializing_if = "unchanged::material_painted_full")]
+    pub painted_full: bool,
     /// Terrain layers ([`Splat`]): the mesh's vertex colors become layer
     /// weights, and each glyph cell takes one layer's glyphs and color.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -395,6 +400,7 @@ impl Default for Material {
             fog: true,
             painted: false,
             world_uv: false,
+            painted_full: false,
             splat: None,
         }
     }
@@ -1074,6 +1080,10 @@ mod unchanged {
 
     pub fn material_world_uv(v: &bool) -> bool {
         *v == Material::default().world_uv
+    }
+
+    pub fn material_painted_full(v: &bool) -> bool {
+        *v == Material::default().painted_full
     }
 
     pub fn material_glyphs(v: &Option<SurfaceGlyphs>) -> bool {

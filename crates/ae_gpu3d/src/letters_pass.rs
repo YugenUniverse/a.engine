@@ -21,7 +21,8 @@ struct Params {
 pub struct LettersPass {
     pipeline: wgpu::RenderPipeline,
     params: wgpu::Buffer,
-    bind: wgpu::BindGroup,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
 }
 
 impl LettersPass {
@@ -32,16 +33,36 @@ impl LettersPass {
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ae letters"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                // What is drawn in front of the solids (sprites, particles,
+                // painted art): letters give way where it is bright.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ae letters"),
@@ -89,12 +110,13 @@ impl LettersPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ae letters"),
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() }],
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ae letters front"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
         });
-        Self { pipeline, params, bind }
+        Self { pipeline, params, layout, sampler }
     }
 
     pub(crate) fn take_pipelines(&mut self, fresh: Self) {
@@ -103,10 +125,13 @@ impl LettersPass {
 
     /// Draw `cells` (`cols` × `rows`, from the ASCII pass) into `target`
     /// (`size` pixels) over the rectangle `place`. `chars` are the
-    /// characters of the atlas layers from `first`.
+    /// characters of the atlas layers from `first`. `front` is the picture
+    /// of what is drawn in front of the solids (the sprites pass, mapped
+    /// over `place`): letters fade where it is bright.
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
@@ -116,6 +141,7 @@ impl LettersPass {
         cells: &wgpu::Buffer,
         glyphs: &wgpu::BindGroup,
         (first, chars): (u32, &[char]),
+        front: &wgpu::TextureView,
     ) {
         let n = cols * rows;
         if n == 0 {
@@ -145,7 +171,16 @@ impl LettersPass {
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind, &[]);
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ae letters"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(front) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        pass.set_bind_group(0, &bind, &[]);
         pass.set_bind_group(1, glyphs, &[]);
         pass.set_vertex_buffer(0, cells.slice(..(n as u64 * std::mem::size_of::<CellOut>() as u64)));
         pass.draw(0..6, 0..n);

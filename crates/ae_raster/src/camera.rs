@@ -330,6 +330,27 @@ pub struct Follow {
     pub turn: f32,
     /// The subject's heading (set by `track`), if it moves.
     pub heading: Option<Vec3>,
+    /// How far back the camera may be before something is in the way
+    /// (see [`keep_clear`](Follow::keep_clear); infinite when clear).
+    pub clear: f32,
+    /// Seconds to ease back out once the way is clear again.
+    pub clear_lag: f32,
+    /// Seconds to ease in toward something in the way (it starts early:
+    /// see `clear_ramp`; it never goes through what it sees).
+    pub clear_in_lag: f32,
+    /// How far behind the camera an obstacle starts drawing it in
+    /// (metres): it ramps in as a wall comes near, instead of jumping
+    /// when the wall crosses the line of sight.
+    pub clear_ramp: f32,
+    /// Radius of the wide cast that sees obstacles coming from the side
+    /// (a pillar swinging into view as the camera orbits), so the camera
+    /// ramps in before the wall is in the line of sight (metres).
+    pub clear_width: f32,
+    /// How far past `near` the camera may be for a moment while it eases
+    /// in fast (`near` keeps a margin from the wall: the cast ball's
+    /// radius and more), so a wall that swings in suddenly is a quick
+    /// glide, not a cut (metres).
+    pub clear_give: f32,
 }
 
 impl Follow {
@@ -343,6 +364,12 @@ impl Follow {
             zoom_lag: 0.6,
             turn: 0.0,
             heading: None,
+            clear: f32::INFINITY,
+            clear_lag: 0.6,
+            clear_in_lag: 0.4,
+            clear_ramp: 2.5,
+            clear_width: 0.9,
+            clear_give: 0.3,
         }
     }
 
@@ -385,8 +412,72 @@ impl Follow {
         }
     }
 
+    /// How far back from the looked-at point to look for obstacles: the
+    /// camera's distance plus [`clear_ramp`](Follow::clear_ramp).
+    pub fn clear_reach(&self) -> f32 {
+        self.orbit.distance + self.clear_ramp.max(0.0)
+    }
+
+    /// Keep the camera out of walls. Cast two balls from the looked-at
+    /// point back toward the camera, out to
+    /// [`clear_reach`](Follow::clear_reach): `near`, the camera's own size,
+    /// gives how far back it can be before it would be inside something
+    /// (minus a margin), and `wide`, [`clear_width`](Follow::clear_width)
+    /// across, sees obstacles about to come between from the side. `None`:
+    /// nothing in the way.
+    ///
+    /// It ramps: what the near cast sees up to `clear_ramp` behind the
+    /// camera already draws it in a little, more as it nears (a smooth
+    /// minimum of the orbit distance and the free distance); what only the
+    /// wide cast sees draws it two thirds of the way (a warning, so it is
+    /// already moving when a pillar swings into the line). It eases over
+    /// `clear_in_lag`; only if that would put it inside what the near cast
+    /// sees does it jump to `near`. Out again it eases over `clear_lag` (no
+    /// jolt when a pillar passes).
+    pub fn keep_clear(&mut self, near: Option<f32>, wide: Option<f32>, dt: f32) {
+        let d = self.orbit.distance;
+        let floor = self.orbit.min_distance.min(0.3);
+        let hard = near.map_or(f32::INFINITY, |f| f.max(floor));
+        // Smooth minimum (polynomial): equal to `d` while the obstacle is
+        // more than `ramp` beyond it, bending down to it as it nears.
+        let ramp = self.clear_ramp.max(1e-3);
+        let soft = |f: f32| {
+            let f = f.max(floor);
+            let h = (ramp - (d - f).abs()).max(0.0) / ramp;
+            let s = d.min(f) - h * h * ramp / 4.0;
+            if s >= d - 1e-4 { f32::INFINITY } else { s.max(floor) }
+        };
+        // The near cast is where the camera must be; the wide one only
+        // warns (something beside the line may never come into it): it
+        // draws the camera two thirds of the way in.
+        let warn = wide.map(soft).filter(|w| w.is_finite()).map_or(f32::INFINITY, |w| d + (w - d) * (2.0 / 3.0));
+        let want = near.map_or(f32::INFINITY, soft).min(warn);
+        let ease = |lag: f32| if lag <= 0.0 { 1.0 } else { 1.0 - (-dt.max(0.0) / lag).exp() };
+        let now = self.clear.min(d * 1.01);
+        if want < now.min(d) {
+            // In, from where the camera is.
+            let at = now.min(d);
+            self.clear = at + (want - at) * ease(self.clear_in_lag);
+        } else if want.is_infinite() && now >= d {
+            self.clear = f32::INFINITY;
+        } else {
+            self.clear = now + (want.min(d * 1.01) - now) * ease(self.clear_lag);
+        }
+        // Past `near` (a wall swung in): in fast, a few frames, never past
+        // the margin into the wall.
+        if self.clear > hard {
+            self.clear = (hard + (self.clear - hard) * (1.0 - ease(0.07))).min(hard + self.clear_give.max(0.0));
+        }
+    }
+
+    /// The distance the camera is placed at: the orbit's, or nearer if
+    /// something is in the way.
+    pub fn distance(&self) -> f32 {
+        self.orbit.distance.min(self.clear)
+    }
+
     pub fn apply(&self, cam: &mut Camera3D) {
-        self.orbit.apply(cam);
+        Orbit { distance: self.distance(), ..self.orbit }.apply(cam);
     }
 }
 
@@ -404,6 +495,50 @@ mod tests {
         let p = cam.project(Vec3::new(0.5, 0.0, -1.0), 1.6).unwrap();
         assert!(p.x.abs() < 1e-3 && p.y.abs() < 1e-3 && (0.0..1.0).contains(&p.z));
         assert!(cam.project(Vec3::new(6.0, 4.0, 9.0), 1.6).is_none(), "behind");
+    }
+
+    #[test]
+    fn follow_ramps_in_ahead_of_walls_and_eases_out() {
+        let step = 1.0 / 60.0;
+        let mut f = Follow::new(Orbit { distance: 8.0, ..Orbit::default() });
+        // A wall well beyond the ramp: nothing happens.
+        f.keep_clear(Some(11.0), None, step);
+        assert_eq!(f.distance(), 8.0);
+        // A wall coming nearer behind the camera, 1 m a second: the camera
+        // starts in before the wall reaches it, and moves smoothly.
+        let mut last = f.distance();
+        let mut first_move = None;
+        for i in 0..330 {
+            let wall = 11.0 - i as f32 / 60.0;
+            f.keep_clear(Some(wall), None, step);
+            let d = f.distance();
+            assert!(d <= wall + f.clear_give + 1e-4, "never inside the wall");
+            assert!(last - d < 0.06, "no jump: {last} -> {d}");
+            if d < 8.0 && first_move.is_none() {
+                first_move = Some(wall);
+            }
+            last = d;
+        }
+        assert!(first_move.unwrap() > 8.5, "began before the wall got there: {first_move:?}");
+        // A wall suddenly right in front (it swung in): within the give at
+        // once, then there in a few frames.
+        f.keep_clear(Some(2.0), None, step);
+        assert!((f.distance() - 2.3).abs() < 1e-4, "{}", f.distance());
+        for _ in 0..12 {
+            f.keep_clear(Some(2.0), None, step);
+        }
+        assert!(f.distance() < 2.02, "{}", f.distance());
+        f.keep_clear(None, None, step);
+        assert!(f.distance() > 2.0 && f.distance() < 2.5, "eases back: {}", f.distance());
+        for _ in 0..240 {
+            f.keep_clear(None, None, 1.0 / 60.0);
+        }
+        assert_eq!(f.distance(), 8.0, "back out");
+        assert!(f.clear.is_infinite());
+        // Something beside the line of sight (only the wide cast sees it):
+        // a gentle start in, not a jump.
+        f.keep_clear(None, Some(7.0), step);
+        assert!(f.distance() < 8.0 && f.distance() > 7.9, "{}", f.distance());
     }
 
     #[test]

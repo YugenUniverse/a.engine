@@ -198,13 +198,20 @@ var<private> near_cut: f32 = 3.4e38;
 // Brightness of this cell's content (`Style::outline` in outline cells).
 var<private> dim: f32 = 1.0;
 
+// Occluder depths past this are ASCII art (see `fs_occluder`).
+const ART_OCCLUDER: f32 = 1e8;
+
 // The nearest view depth in cell (cx, cy) (3.4e38: nothing there).
 fn cell_min_depth(cx: u32, cy: u32) -> f32 {
     var m = 3.4e38;
     for (var y = cy * p.sub.y; y < (cy + 1u) * p.sub.y; y = y + 1u) {
         for (var x = cx * p.sub.x; x < (cx + 1u) * p.sub.x; x = x + 1u) {
-            // Negative: an occluder (drawn behind the cells), counted here.
-            let d = abs(texel(x, y).a);
+            // Negative: an occluder (drawn behind the cells), counted here,
+            // unless it is ASCII art (it hides only where it is drawn: the
+            // cell keeps what shows through its gaps, and no outline).
+            let a = texel(x, y).a;
+            if (a < -ART_OCCLUDER) { continue; }
+            let d = abs(a);
             if (d > 0.0) { m = min(m, d); }
         }
     }

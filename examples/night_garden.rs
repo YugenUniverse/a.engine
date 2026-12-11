@@ -7,13 +7,17 @@
 //!
 //!     cargo run --release --example night_garden
 //!
+//! The figure walks with physics (`ae_physics`): the hill is its ground,
+//! pillars, lintel stones, the signpost and the fire stop it, the rubble
+//! is loose blocks it shoves aside, and the camera stays out of the stone.
+//!
 //! Arrows / WASD: walk (relative to the camera; the figure walks its trail
-//! by itself after a few idle seconds, or press o) · mouse: drag to orbit,
+//! by itself after a few idle seconds, or press o) · space: jump · mouse: drag to orbit,
 //! wheel to zoom · 1 / 2 / 3: wide / mid / close shot · c: cinematic (the
 //! shot changes by itself) · g: grass · b: bloom · f: fog · r: resolution
 //! (auto by default: fewer pixels where the scene gets heavy, like close to
 //! the ruin, to hold 60 fps; or fixed 100 / 75 / 50%)
-//! · space: pause · q: quit.
+//! · p: pause · q: quit.
 //!
 //! Needs the GPU window (the picture goes straight to the screen); in a
 //! terminal it says so and quits.
@@ -26,12 +30,15 @@ use aengine::gpu3d::{
     Particles, SpriteBatch, SpriteStyle, Wind,
 };
 use aengine::gpu3d::{Bloom, DynamicScale, GpuModel};
+use aengine::physics::{Body, CharacterController, CharacterMove, CharacterState, Collider, Physics, add_physics};
 use aengine::prelude::*;
-use aengine::raster::glam::{Mat4, Vec2, Vec3};
+use aengine::raster::glam::{Mat4, Quat, Vec2, Vec3};
 use aengine::raster::{
     Fog, Follow, GlyphMapping, GlyphSetId, Heightmap, Light, Material, Mesh, Orbit, Shadow, SurfaceGlyphs, Texture,
     TextureId,
 };
+use aengine::world::bevy_ecs::entity::Entity;
+use aengine::world::{GlobalTransform, Interpolated, Sim, Transform};
 
 /// The ruin's centre on the hilltop, and the hilltop's height.
 const RUIN: Vec2 = Vec2::new(0.0, -9.0);
@@ -73,6 +80,22 @@ const CAT: [[&str; 4]; 3] = [
 const CAT_WEIGHT: f32 = 1.5;
 const SIGN_WEIGHT: f32 = 0.5;
 const CAT_SEQ: [usize; 10] = [0, 0, 0, 1, 1, 0, 0, 2, 0, 0];
+
+/// `g` with its inside (each row between its first and last stroke) on
+/// `body`: a creature drawn in outline gets a body, so what is behind it
+/// stays behind (around it, everything shows).
+fn with_body(mut g: Grid, body: Rgba) -> Grid {
+    for y in 0..g.height() {
+        let ink: Vec<i32> = (0..g.width()).filter(|&x| g.get(pt(x, y)).is_some_and(|c| c.glyph != ' ')).collect();
+        let (Some(&a), Some(&b)) = (ink.first(), ink.last()) else { continue };
+        for x in a..=b {
+            if let Some(c) = g.get(pt(x, y)).copied() {
+                g.set(pt(x, y), Cell { bg: body, ..c });
+            }
+        }
+    }
+    g
+}
 
 /// ASCII art as a grid: `rows` printed in `fg` on `bg` (transparent: the
 /// art stands free), with `eyes` (char, color) recolored.
@@ -176,6 +199,77 @@ fn moss_texture() -> Texture {
     })
 }
 
+/// The physics world: the hill, the ruin's solid stones (pillars,
+/// lintels, the fallen pillar, the paving), the fire and the signpost as
+/// fixed scenery, the rubble as loose blocks, and the walker.
+fn build_world(land: &Heightmap, start: Vec3) -> (Sim, Entity, Entity, Vec<(Entity, f32)>) {
+    let mut sim = Sim::new();
+    add_physics(&mut sim);
+    let w = &mut sim.world;
+    let ground = w.spawn((Transform::IDENTITY, Collider::terrain(land))).id();
+    let top = land.height_at(RUIN.x, RUIN.y);
+    w.spawn((Transform::from_xyz(RUIN.x, top - 0.05, RUIN.y), Collider::cylinder(0.08, RING + 0.5)));
+    for (i, &h) in PILLARS.iter().enumerate() {
+        if h > 0.0 {
+            let at = pillar_at(i);
+            w.spawn((Transform::from_xyz(at.x, top + h / 2.0, at.y), Collider::cylinder(h / 2.0, 0.42)));
+        }
+    }
+    for &i in &LINTELS {
+        let (a, b) = (pillar_at(i), pillar_at((i + 1) % PILLARS.len()));
+        let h = PILLARS[i].min(PILLARS[(i + 1) % PILLARS.len()]);
+        let (mid, along) = ((a + b) / 2.0, b - a);
+        w.spawn((
+            Transform::from_xyz(mid.x, top + h + 0.22, mid.y)
+                .with_rotation(Quat::from_rotation_y(-along.y.atan2(along.x))),
+            Collider::cuboid(Vec3::new((along.length() + 0.9) / 2.0, 0.22, 0.31)),
+        ));
+    }
+    let fallen = pillar_at(1) + Vec2::new(1.0, 0.9);
+    w.spawn((
+        Transform::from_translation(land.ground(fallen.x, fallen.y) + Vec3::Y * 0.3)
+            .with_rotation(Quat::from_rotation_y(0.7) * Quat::from_rotation_z(PI / 2.0)),
+        Collider::cylinder(0.85, 0.42),
+    ));
+    // The fire and its ring of stones: walked around, not through.
+    let fire = land.ground(RUIN.x, RUIN.y);
+    w.spawn((Transform::from_translation(fire + Vec3::Y * 0.2), Collider::cylinder(0.25, 0.6)));
+    let post = land.ground(SIGN.x, SIGN.y);
+    w.spawn((Transform::from_translation(post + Vec3::Y * 0.6), Collider::cylinder(0.6, 0.08)));
+    // Rubble around the ring: loose stone blocks (about 2.3 t a cubic
+    // metre) the figure can shove.
+    let mut rng = Rng::new(3);
+    let mut rubble = Vec::new();
+    for _ in 0..14 {
+        let a = rng.range_f32(0.0, TAU);
+        let d = RING + rng.range_f32(-0.6, 1.6);
+        let p = RUIN + Vec2::new(a.cos(), a.sin()) * d;
+        let size = rng.range_f32(0.15, 0.45);
+        let (turn, tilt) = (rng.range_f32(0.0, TAU), rng.range_f32(-0.3, 0.3));
+        if trail_distance(p) < 0.6 {
+            continue;
+        }
+        let e = w
+            .spawn((
+                Transform::from_translation(land.ground(p.x, p.y) + Vec3::Y * size * 0.6)
+                    .with_rotation(Quat::from_rotation_y(turn) * Quat::from_rotation_x(tilt)),
+                Body::Dynamic,
+                Collider::cuboid(Vec3::new(0.7, 0.5, 0.5) * size).density(2300.0).friction(0.9),
+                Interpolated::default(),
+            ))
+            .id();
+        rubble.push((e, size));
+    }
+    let walker = w
+        .spawn((
+            Transform::from_translation(start),
+            CharacterController { radius: 0.22, height: 1.6, mass: 80.0, ..CharacterController::default() },
+            Interpolated::default(),
+        ))
+        .id();
+    (sim, walker, ground, rubble)
+}
+
 /// The stand-in figure: walks where it's told, turning smoothly, its
 /// limbs swinging with the distance covered.
 struct Figure {
@@ -189,8 +283,9 @@ struct Figure {
 }
 
 impl Figure {
-    /// Walk toward `dir` (horizontal, length 0..1) for `dt` seconds on `ground`.
-    fn walk(&mut self, dir: Vec3, dt: f32, ground: &Heightmap) {
+    /// Walk toward `dir` (horizontal, length 0..1) for `dt` seconds: the
+    /// velocity it wants over the ground (the physics moves it).
+    fn walk(&mut self, dir: Vec3, dt: f32) -> Vec3 {
         let want = dir.length().min(1.0) * WALK_SPEED;
         self.speed += (want - self.speed) * (1.0 - (-dt * 6.0).exp());
         if dir.length_squared() > 1e-6 {
@@ -199,8 +294,7 @@ impl Figure {
             let k = 1.0 - (-dt * 8.0).exp();
             self.facing = (self.facing + (d - self.facing) * k).normalize_or(d);
         }
-        let step = self.facing * self.speed * dt;
-        self.pos = ground.ground(self.pos.x + step.x, self.pos.z + step.z);
+        self.facing * self.speed
     }
 
     /// Follow the trail: head for the next point, move on when close.
@@ -260,6 +354,16 @@ struct Garden {
     land: Heightmap,
     camera: Follow,
     figure: Figure,
+    /// The world the figure walks in: the hill, the ruin's stones, loose
+    /// rubble.
+    sim: Sim,
+    walker: Entity,
+    /// The hill's collider (the camera rises over the hill, it doesn't
+    /// dodge it).
+    ground: Entity,
+    /// Loose blocks (entity, size: length, height and depth are 1.4, 1, 1
+    /// times it).
+    rubble: Vec<(Entity, f32)>,
     /// The figure's body (`ae_asset::Humanoid`, made in code), its walk
     /// clip's ground speed, and the player fading between its clips.
     body: Model,
@@ -301,8 +405,11 @@ impl Scene {
             r.upload_ascii_weighted(&[art(&SIGN_BOARD, Rgba::new(235, 215, 170, 255), wood, None)], &font, SIGN_WEIGHT);
         // Pale silver: it stands out in the orange firelight.
         let fur = Rgba::new(205, 215, 240, 255);
-        let cat_frames: Vec<Grid> =
-            CAT.iter().map(|f| art(f, fur, Rgba::TRANSPARENT, Some(('o', Rgba::new(150, 255, 120, 255))))).collect();
+        let cat_frames: Vec<Grid> = CAT
+            .iter()
+            .map(|f| art(f, fur, Rgba::TRANSPARENT, Some(('o', Rgba::new(150, 255, 120, 255)))))
+            .map(|g| with_body(g, Rgba::new(3, 2, 2, 255)))
+            .collect();
         let cat = r.upload_ascii_weighted(&cat_frames, &font, CAT_WEIGHT);
         let puffs = r.add_glyph_set_ordered("o:.", 1.0)?;
         let hearth = land.ground(RUIN.x, RUIN.y) + Vec3::Y * 0.08;
@@ -418,7 +525,12 @@ impl Garden {
         body.mark_footsteps(WALK);
         let mut player = Player::new();
         player.play(&body, 0, IDLE_CLIP, Play::default());
+        let (sim, walker, ground, rubble) = build_world(&land, start);
         Self {
+            sim,
+            walker,
+            ground,
+            rubble,
             letters: true,
             fine: 2,
             style: aengine::raster::Style { exposure: 8.0, ..aengine::raster::Style::letters() },
@@ -461,11 +573,18 @@ impl Garden {
         if auto {
             dir = self.figure.autopilot();
         }
-        self.figure.walk(dir, dt, &self.land);
+        let v = self.figure.walk(dir, dt);
+        self.sim.world.get_mut::<CharacterMove>(self.walker).unwrap().velocity = v;
+        self.sim.frame(dt);
+        if let Some(g) = self.sim.world.get::<GlobalTransform>(self.walker) {
+            self.figure.pos = g.translation();
+        }
+        // How fast it really goes over the ground (against a pillar: not).
+        let st = *self.sim.world.get::<CharacterState>(self.walker).unwrap();
         // Walking past a slow amble, standing below a slower one (apart, so
         // it doesn't flicker at the edge); the walk runs with the ground,
         // feet planted at any speed.
-        let speed = self.figure.speed;
+        let speed = Vec2::new(st.velocity.x, st.velocity.z).length().min(self.figure.speed);
         let walking = self.player.current(0).map(|(c, _)| c) == Some(WALK);
         let rate = (speed / self.walk_speed).max(0.35);
         if walking && speed < 0.12 * WALK_SPEED {
@@ -489,10 +608,27 @@ impl Garden {
         }
         // On its own the camera swings behind the figure as it walks; by
         // hand (keys or drag) it stays where it's put.
-        let moving = (self.figure.speed > 0.2).then_some(self.figure.facing);
+        let moving = (speed > 0.2).then_some(self.figure.facing);
         self.camera.turn = if auto && self.drag.is_none() { 0.25 } else { 0.0 };
         self.camera.track(self.figure.pos, moving);
         self.camera.update(dt);
+        // Out of the stone: balls cast from the looked-at point back toward
+        // the camera.
+        let mut cam = aengine::raster::Camera3D::default();
+        self.camera.orbit.apply(&mut cam);
+        let target = self.camera.orbit.target;
+        let back = cam.position - target;
+        // A ball the camera's size (never inside the stone) and a wide one
+        // (sees a pillar coming from the side, so the camera ramps in).
+        let phys = self.sim.world.resource::<Physics>();
+        let reach = self.camera.clear_reach();
+        let free = |radius: f32| {
+            // The hill itself is handled by rising over it (below).
+            phys.sphere_cast(target, back, radius, reach, &[self.walker, self.ground])
+                .map(|h| (h.distance - 0.1).max(0.0))
+        };
+        let (near, wide) = (free(0.25), free(self.camera.clear_width));
+        self.camera.keep_clear(near, wide, dt);
         // Rise over hills between the camera and the figure: quickly up,
         // slowly back down.
         let mut cam = aengine::raster::Camera3D::default();
@@ -579,8 +715,12 @@ impl Game for Garden {
                 Some(_) => None,
             };
         }
-        if ctx.pressed(Key::Char(' ')) {
+        if ctx.pressed(Key::Char('p')) {
             self.paused = !self.paused;
+        }
+        if ctx.pressed(Key::Char(' ')) {
+            self.idle = 0.0;
+            self.sim.world.get_mut::<CharacterMove>(self.walker).unwrap().jump = true;
         }
         for e in ctx.events() {
             let Event::Mouse(m) = e else { continue };
@@ -656,7 +796,7 @@ impl Game for Garden {
         let keys = format!(
             " [#fff]arrows/wasd[/] walk · [#fff]o[/] trail · [#fff]1 2 3[/] shot · [#fff]c[/] cinematic [#8cf]{}[/] · \
              [#fff]drag[/] orbit · [#fff]wheel[/] zoom · [#fff]r[/] resolution · [#fff]g[/] grass [#8cf]{}[/] · \
-             [#fff]b[/] bloom [#8cf]{}[/] · [#fff]f[/] fog [#8cf]{}[/] · [#fff]space[/] pause · [#fff]q[/] quit ",
+             [#fff]b[/] bloom [#8cf]{}[/] · [#fff]f[/] fog [#8cf]{}[/] · [#fff]space[/] jump · [#fff]p[/] pause · [#fff]q[/] quit ",
             on(self.cinematic),
             on(self.grass_on),
             on(self.bloom),
@@ -806,19 +946,10 @@ impl Garden {
             * Mat4::from_rotation_z(PI / 2.0)
             * Mat4::from_scale(Vec3::new(1.0, 1.7, 1.0));
         r.draw(sc.pillar, m, &stone(0.05, 5.0));
-        let mut rng = Rng::new(3);
-        for _ in 0..14 {
-            let a = rng.range_f32(0.0, TAU);
-            let d = RING + rng.range_f32(-0.6, 1.6);
-            let p = RUIN + Vec2::new(a.cos(), a.sin()) * d;
-            let size = rng.range_f32(0.15, 0.45);
-            if trail_distance(p) < 0.6 {
-                continue;
-            }
-            let m = Mat4::from_translation(self.land.ground(p.x, p.y) + Vec3::Y * size * 0.3)
-                * Mat4::from_rotation_y(rng.range_f32(0.0, TAU))
-                * Mat4::from_rotation_x(rng.range_f32(-0.3, 0.3))
-                * Mat4::from_scale(Vec3::new(size * 1.4, size, size));
+        // The rubble where the physics has it (shoved, tumbled).
+        for &(e, size) in &self.rubble {
+            let Some(g) = self.sim.world.get::<GlobalTransform>(e) else { continue };
+            let m = g.matrix() * Mat4::from_scale(Vec3::new(size * 1.4, size, size));
             r.draw(sc.cube, m, &Material { glyphs: Some(sg(sc.stone, 0.04).jitter(3.0)), ..stone(0.04, 3.0) });
         }
         // The signpost: a post, its board facing back down the trail.
@@ -985,4 +1116,79 @@ fn main() -> std::io::Result<()> {
             title: "a.engine · night garden".into(), cols: 160, rows: 50, fit_window: true, ..Default::default()
         };
     aengine::run(config, Garden::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On its own the figure walks its whole trail round, through the
+    /// ruin, with the physics in the way where the stones are.
+    #[test]
+    fn the_walker_does_its_round() {
+        let mut g = Garden::new();
+        let (mut visited, mut stuck, mut last) = (vec![false; TRAIL.len()], 0.0f32, g.figure.pos);
+        // The camera around the ruin: how it moves in for the stones.
+        g.set_shot(1);
+        let (mut was, mut biggest, mut jumps) = (g.camera.distance(), 0.0f32, 0);
+        for f in 0..60 * 150 {
+            g.advance(1.0 / 60.0, Vec3::ZERO);
+            let d = g.camera.distance();
+            if f > 120 {
+                biggest = biggest.max(was - d);
+                jumps += (was - d > 0.25) as usize;
+            }
+            was = d;
+            visited[g.figure.next] = true;
+            if f % 60 == 59 {
+                // Stuck: under 0.3 m in a second.
+                stuck = if g.figure.pos.distance(last) < 0.3 { stuck + 1.0 } else { 0.0 };
+                assert!(stuck < 3.0, "stuck at {:?} heading for trail point {}", g.figure.pos, g.figure.next);
+                last = g.figure.pos;
+            }
+            let p = g.figure.pos;
+            assert!((p.y - g.land.height_at(p.x, p.z)).abs() < 0.4, "on the ground (or the paving): {p:?}");
+        }
+        assert!(visited.iter().all(|v| *v), "went round: {visited:?}");
+        eprintln!("camera: biggest pull-in in one frame {biggest:.2} m, {jumps} frames over 0.25 m");
+        assert!(jumps == 0, "the camera ramps in for stones, it doesn't jump: {jumps} jumps, biggest {biggest:.2} m");
+    }
+
+    /// A frame by the fire and the cat, headless at the user's window size:
+    /// `NG_SHOT=dir cargo test --release --example night_garden snapshot -- --ignored`
+    /// (`NG_YAW`, `NG_DIST` turn and move the camera).
+    #[test]
+    #[ignore]
+    fn snapshot() {
+        let Ok(dir) = std::env::var("NG_SHOT") else { return };
+        let ctx = aengine::render::gpu::headless_context().unwrap();
+        let mut g = Garden::new();
+        g.scene = Some(Scene::new(Gpu3D::with_context(&ctx).unwrap(), &g.land, &g.body).unwrap());
+        let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let fire = g.land.ground(RUIN.x, RUIN.y);
+        let cat = fire + Vec3::new(0.85, 0.0, 0.6);
+        for _ in 0..30 {
+            g.advance(1.0 / 60.0, Vec3::ZERO);
+        }
+        g.camera.orbit.target = (fire + cat) / 2.0 + Vec3::Y * 0.4;
+        g.camera.orbit.yaw = env("NG_YAW", 2.3);
+        g.camera.orbit.pitch = -0.15;
+        g.camera.orbit.distance = env("NG_DIST", 2.2);
+        g.camera.clear = f32::INFINITY;
+        g.lift = 0.0;
+        g.idle = 0.0;
+        g.paused = true;
+        if let Ok(v) = std::env::var("NG_SEP") {
+            g.style.separation = v.parse().unwrap();
+        }
+        let view = Rect::new(0, 0, 160, 50);
+        for _ in 0..20 {
+            let _ = g.render(&mut Grid::new(view.w, view.h), view, (1480, 900));
+            g.t += 1.0 / 60.0;
+        }
+        let sc = g.scene.as_ref().unwrap();
+        sc.r.wait();
+        let img = aengine::render::gpu::read_texture(&ctx.device, &ctx.queue, sc.r.layer_texture().unwrap()).unwrap();
+        img.save_png(&format!("{dir}/ng_shot.png")).unwrap();
+    }
 }
