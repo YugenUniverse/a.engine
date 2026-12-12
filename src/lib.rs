@@ -23,6 +23,7 @@
 pub use ae_ai as ai;
 pub use ae_app as app;
 pub use ae_asset as asset;
+pub use ae_audio as audio;
 pub use ae_core as core;
 pub use ae_font as font;
 pub use ae_fx as fx;

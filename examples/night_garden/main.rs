@@ -39,13 +39,13 @@
 //! Needs the GPU window (the picture goes straight to the screen); in a
 //! terminal it says so and quits.
 
+mod sound;
 mod talk;
 mod wolf;
 
 use std::f32::consts::{PI, TAU};
 
 use talk::{Said, Talk, bye, line, to};
-#[cfg(test)]
 use wolf::WolfDo;
 use wolf::{WOLF_HP, Wolf, shade_wolf};
 
@@ -1341,6 +1341,13 @@ struct Garden {
     /// The last shader reload (the shaders are watched: edit a `.wgsl` in
     /// crates/ae_gpu3d/src and it shows), when, and whether it failed.
     shader_note: Option<(String, f32, bool)>,
+    /// What was heard happen this frame (played, then cleared), and what
+    /// plays it: `None` silent (no sound card, or in tests).
+    cues: Vec<sound::Cue>,
+    sounds: Option<sound::Sounds>,
+    /// Why it's silent, if it is; a line about the sound a moment (volume
+    /// changed).
+    sound_note: Option<(String, f32)>,
     t: f32,
 }
 
@@ -1580,6 +1587,9 @@ impl Garden {
             auto: DynamicScale::new(60.0),
             paused: false,
             shader_note: None,
+            cues: Vec::new(),
+            sounds: None,
+            sound_note: None,
             t: 0.0,
         }
     }
@@ -1636,7 +1646,15 @@ impl Garden {
             let at = self.sim.world.get::<Transform>(w.entity).unwrap().translation;
             let known = self.sim.world.get::<Perception>(w.entity).unwrap().of(self.walker).map(|k| k.at);
             let hero = self.hero.up().then_some(self.figure.pos);
+            let was = w.doing();
             let out = w.think(at, known, hero, dt);
+            // It growls as it crouches to spring, and the spring whooshes.
+            match (was, w.doing()) {
+                (a, WolfDo::Crouch) if a != WolfDo::Crouch => self.cues.push(sound::Cue::Growl { at }),
+                (a, WolfDo::Strike) if a != WolfDo::Strike => self.cues.push(sound::Cue::Lunge { at }),
+                (WolfDo::Prowl, WolfDo::Hunt) => self.cues.push(sound::Cue::Growl { at }),
+                _ => {}
+            }
             let mut agent = self.sim.world.get_mut::<NavAgent>(w.entity).unwrap();
             agent.goal = if w.alive() { out.goal } else { None };
             agent.speed = out.speed;
@@ -1666,6 +1684,7 @@ impl Garden {
                 // It comes apart in sparks.
                 let at = self.sim.world.get::<Transform>(w.entity).unwrap().translation;
                 self.embers_at.push(at + Vec3::Y * 0.4);
+                self.cues.push(sound::Cue::Embers { at: at + Vec3::Y * 0.4 });
                 self.sim.world.despawn(w.entity);
                 self.wolf = None;
             }
@@ -1692,6 +1711,7 @@ impl Garden {
                 let p = POSTS[i];
                 let at = self.land.ground(p.x, p.y) + Vec3::Y * 1.9;
                 self.pops.push(Pop::new(at, "lit", rgb(255, 214, 120)));
+                self.cues.push(sound::Cue::Lit { at: at - Vec3::Y * 0.4 });
             }
             self.lit[i] = (self.lit[i] + dt * 0.8).min(1.0);
         }
@@ -1702,6 +1722,9 @@ impl Garden {
         let st = *self.sim.world.get::<CharacterState>(self.walker).unwrap();
         // A hard landing shakes the camera (a jump on the flat barely).
         if let Some(v) = st.landed {
+            if v > 3.0 {
+                self.cues.push(sound::Cue::Land { at: self.figure.pos });
+            }
             self.shake.add(((v - 2.5) / 8.0).clamp(0.0, 0.7));
             self.eyes.land(v);
         }
@@ -1769,6 +1792,8 @@ impl Garden {
             let mut noises = self.sim.world.resource_mut::<aengine::world::bevy_ecs::message::Messages<Noise>>();
             for &at in &falls {
                 noises.write(Noise { at, loudness: 7.0, source: Some(self.walker) });
+                let stone = Vec2::new(at.x, at.z).distance(RUIN) < RING + 0.5;
+                self.cues.push(sound::Cue::Step { at, stone });
             }
             self.footfalls.extend(falls);
         }
@@ -1817,6 +1842,7 @@ impl Garden {
         if self.hero.up() && self.hero.swing.is_none() && self.talk.is_none() {
             self.hero.swing = Some(0.0);
             self.hero.landed = false;
+            self.cues.push(sound::Cue::Swing { at: self.figure.pos + self.figure.facing * 0.5 + Vec3::Y });
             self.trail = false;
             self.player.play(&self.body, 0, clips::ATTACK, Play::default().fade(0.06).once());
         }
@@ -1845,6 +1871,7 @@ impl Garden {
         let dead = !w.alive();
         let (word, color) = if dead { ("down!", rgb(255, 236, 180)) } else { ("hit", rgb(255, 196, 110)) };
         self.pops.push(Pop::new(at + Vec3::Y * 1.0, word, color));
+        self.cues.push(sound::Cue::Hit { at: at + Vec3::Y * 0.5, dead });
         self.sim.world.get_mut::<CharacterMove>(w.entity).unwrap().shove(shove);
         self.sparks_at.push(at + Vec3::Y * 0.5 - d.normalize_or_zero() * 0.3);
         self.shake.add(if dead { 0.5 } else { 0.3 });
@@ -1862,6 +1889,7 @@ impl Garden {
         }
         self.hero.hp -= 1;
         self.hero.flash = 0.25;
+        self.cues.push(sound::Cue::Bite { at: self.figure.pos + Vec3::Y * 0.8 });
         self.pops.push(Pop::new(self.figure.pos + Vec3::Y * 1.8, "-1", rgb(235, 80, 70)));
         self.hero.reel = 0.35;
         self.hero.swing = None;
@@ -1873,6 +1901,7 @@ impl Garden {
         self.hitstop = 0.05;
         if self.hero.hp <= 0 {
             self.hero.down = Some(0.0);
+            self.cues.push(sound::Cue::Down { at: self.figure.pos });
             self.say("The wolf drags you down...");
         }
     }
@@ -1888,6 +1917,7 @@ impl Garden {
             self.sim.world.get_mut::<Transform>(w.entity).unwrap().translation = w.den;
             *w = Wolf::new(w.entity, &self.wolf_model, w.den);
         }
+        self.cues.push(sound::Cue::Wake);
         self.say("You wake by the fire. Wren has bound your wounds.");
     }
 
@@ -1896,6 +1926,7 @@ impl Garden {
         let wren = self.sim.world.get::<Transform>(self.keeper.entity).unwrap().translation;
         if self.talk.is_none() && self.hero.up() && self.figure.pos.distance(wren) < TALK_RANGE {
             self.talk = Some(Talk::new(wren_says(self.quest)));
+            self.cues.push(sound::Cue::Blip);
             self.input.set_active("talk", true);
         }
     }
@@ -1914,6 +1945,89 @@ impl Garden {
                 self.say("Down the meadow, the lanterns are lit again.");
             }
             _ => {}
+        }
+    }
+
+    /// How the music should go: tense with the wolf about, more so near
+    /// it and when it's after you; warm once the lanterns are lit.
+    fn mood(&self) -> sound::Mood {
+        let tension = match &self.wolf {
+            Some(w) if w.alive() => {
+                let at = self.sim.world.get::<Transform>(w.entity).unwrap().translation;
+                let near = at.distance(self.figure.pos) < ALERT_RANGE * 1.5;
+                match (w.doing(), near) {
+                    (WolfDo::Prowl, false) => 0.25,
+                    (WolfDo::Prowl, true) => 0.6,
+                    (_, true) => 1.0,
+                    (_, false) => 0.5,
+                }
+            }
+            _ => 0.0,
+        };
+        sound::Mood { tension, done: self.quest == Quest::Done }
+    }
+
+    /// How hidden the fire is from `ear` (1: stone between them).
+    fn fire_hidden(&self, ear: Vec3) -> f32 {
+        let fire = self.land.ground(RUIN.x, RUIN.y) + Vec3::Y * 0.3;
+        let d = fire - ear;
+        let mut skip = vec![self.walker, self.fox.entity, self.keeper.entity, self.ground];
+        skip.extend(self.wolf.as_ref().map(|w| w.entity));
+        skip.extend(&self.posts);
+        let phys = self.sim.world.resource::<Physics>();
+        match phys.ray(ear, d.normalize_or_zero(), d.length(), &skip) {
+            Some(h) if h.distance < d.length() - 0.4 => 1.0,
+            _ => 0.0,
+        }
+    }
+
+    /// The frame's sound: what was heard happen, from where the figure
+    /// stands (ears along the camera's right), and the volume keys.
+    fn hear(&mut self, ctx: &Ctx) {
+        let menu = self.screen.is_some() || self.talk.is_some();
+        let step = [('m', 0.0), ('-', -0.1), ('=', 0.1), ('+', 0.1)]
+            .into_iter()
+            .find(|&(k, _)| !menu && ctx.pressed(Key::Char(k)));
+        if let (Some((k, by)), Some(snd)) = (step, self.sounds.as_mut()) {
+            let mut v = snd.audio.volumes();
+            if k == 'm' {
+                v.muted = !v.muted;
+            } else {
+                v.master = ((v.master + by) * 10.0).round().clamp(0.0, 10.0) / 10.0;
+                v.muted = false;
+            }
+            snd.set_volumes(v);
+            let what =
+                if v.muted { "sound off".to_string() } else { format!("volume {}%", (v.master * 100.0).round()) };
+            self.sound_note = Some((what, self.t));
+        }
+        let cues = std::mem::take(&mut self.cues);
+        if self.sounds.is_none() {
+            return;
+        }
+        let ear = self.figure.pos + Vec3::Y * 1.5;
+        let cam = self.drawn.unwrap_or_default();
+        let rotation = Quat::from_mat3(&aengine::raster::glam::Mat3::from_cols(cam.right(), cam.up(), -cam.forward()));
+        let hidden = self.fire_hidden(ear);
+        let mood = self.mood();
+        let dt = if self.paused { 0.0 } else { ctx.dt().min(0.1) };
+        if let Some(snd) = &mut self.sounds {
+            snd.update(&cues, ear, rotation, hidden, mood, dt);
+        }
+    }
+
+    /// Opens the sound card and starts the garden's sound (silent without
+    /// one: says why).
+    fn open_sound(&mut self) {
+        let fire = self.land.ground(RUIN.x, RUIN.y) + Vec3::Y * 0.3;
+        let ruin = self.land.ground(RUIN.x, RUIN.y) + Vec3::Y;
+        let posts: Vec<Vec3> = POSTS.iter().map(|p| self.land.ground(p.x, p.y) + Vec3::Y * 1.5).collect();
+        match sound::Sounds::open(fire, ruin, &posts) {
+            Ok(s) => self.sounds = Some(s),
+            Err(e) => {
+                eprintln!("night garden: silent: {e}");
+                self.sound_note = Some((format!("silent: {e}"), f32::INFINITY));
+            }
         }
     }
 
@@ -2106,6 +2220,18 @@ impl Garden {
 
 impl Game for Garden {
     fn update(&mut self, ctx: &mut Ctx) {
+        self.play(ctx);
+        self.hear(ctx);
+    }
+
+    fn draw(&mut self, ctx: &Ctx, s: &mut Grid) {
+        self.draw_all(ctx, s);
+    }
+}
+
+impl Garden {
+    /// A frame of the game.
+    fn play(&mut self, ctx: &mut Ctx) {
         if self.scene.is_none() && self.error.is_none() {
             match ctx.gpu().map(Gpu3D::with_context) {
                 Some(Ok(r)) => match Scene::new(r, &self.land, self.models()) {
@@ -2148,9 +2274,11 @@ impl Game for Garden {
             let mut said = None;
             if self.input.pressed(ctx, Act::MenuUp) {
                 talk.step(-1);
+                self.cues.push(sound::Cue::Blip);
             }
             if self.input.pressed(ctx, Act::MenuDown) {
                 talk.step(1);
+                self.cues.push(sound::Cue::Blip);
             }
             for (k, i) in [('1', 0), ('2', 1), ('3', 2)] {
                 if ctx.pressed(Key::Char(k)) {
@@ -2159,6 +2287,9 @@ impl Game for Garden {
             }
             if self.input.pressed(ctx, Act::MenuPick) {
                 said = Some(talk.next(None));
+            }
+            if said.is_some() {
+                self.cues.push(sound::Cue::Blip);
             }
             if self.input.pressed(ctx, Act::MenuBack) {
                 talk.over = true;
@@ -2310,7 +2441,7 @@ impl Game for Garden {
         self.advance(dt, ahead * fw + right * rt);
     }
 
-    fn draw(&mut self, ctx: &Ctx, s: &mut Grid) {
+    fn draw_all(&mut self, ctx: &Ctx, s: &mut Grid) {
         s.fill(s.rect(), Cell::TRANSPARENT);
         if let Some(e) = &self.error {
             s.print(pt(2, 1), e, Rgba::WHITE, rgb(120, 20, 20));
@@ -2361,11 +2492,16 @@ impl Game for Garden {
         );
         let look = format!(
             " [#fff]1 2 3[/] shot · [#fff]c[/] cinematic [#8cf]{}[/] · [#fff]r[/] resolution · [#fff]g[/] grass [#8cf]{}[/] · \
-             [#fff]b[/] bloom [#8cf]{}[/] · [#fff]f[/] fog [#8cf]{}[/]",
+             [#fff]b[/] bloom [#8cf]{}[/] · [#fff]f[/] fog [#8cf]{}[/] · [#fff]m - =[/] sound [#8cf]{}[/]",
             on(self.cinematic),
             on(self.grass_on),
             on(self.bloom),
             on(self.fog),
+            match &self.sounds {
+                None => "none".to_string(),
+                Some(s) if s.audio.volumes().muted => "off".to_string(),
+                Some(s) => format!("{}%", (s.audio.volumes().master * 100.0).round()),
+            },
         );
         let bar = Rect::new(0, 0, s.width(), 3);
         s.fill(bar, Cell::new(' ', Rgba::WHITE, Rgba::new(0, 0, 0, 160)));
@@ -2377,6 +2513,10 @@ impl Game for Garden {
         {
             let bg = if *failed { Rgba::new(120, 25, 25, 220) } else { Rgba::new(30, 60, 90, 200) };
             s.print(pt(1, 3), &format!(" {text} "), Rgba::WHITE, bg);
+        } else if let Some((text, at)) = &self.sound_note
+            && (at.is_infinite() && self.t < 6.0 || self.t - at < 2.0)
+        {
+            s.print(pt(1, 3), &format!(" {text} "), Rgba::WHITE, Rgba::new(30, 60, 90, 200));
         }
         self.labels(s, view);
         // The quest, at the foot (and what the wolf is up to, once it's out).
@@ -2925,6 +3065,7 @@ fn main() -> std::io::Result<()> {
             title: "a.engine · night garden".into(), cols: 160, rows: 50, fit_window: true, ..Default::default()
         };
     let mut garden = Garden::new();
+    garden.open_sound();
     // Controls rebound in an earlier run (ignored if unreadable).
     if let Some(text) = controls_file().and_then(|f| std::fs::read_to_string(f).ok())
         && let Err(e) = garden.input.load(&text)
@@ -3239,6 +3380,50 @@ mod tests {
         assert_eq!(blows, WOLF_HP);
         assert!(bites <= 1, "dodging the lunges works: {bites} bites taken");
         assert_eq!(g.quest, Quest::Slain);
+        // And all of it heard: growls before the springs, the lunges, the
+        // swings, the blows (the last one fells it), the embers.
+        use sound::Cue;
+        let count = |f: fn(&Cue) -> bool| g.cues.iter().filter(|c| f(c)).count();
+        assert!(count(|c| matches!(c, Cue::Growl { .. })) >= 2);
+        assert!(count(|c| matches!(c, Cue::Lunge { .. })) >= 2);
+        assert!(count(|c| matches!(c, Cue::Swing { .. })) >= WOLF_HP as usize);
+        assert_eq!(count(|c| matches!(c, Cue::Hit { .. })), WOLF_HP as usize);
+        assert_eq!(count(|c| matches!(c, Cue::Hit { dead: true, .. })), 1);
+        assert_eq!(count(|c| matches!(c, Cue::Embers { .. })), 1);
+        assert_eq!(count(|c| matches!(c, Cue::Bite { .. })), bites);
+        assert_eq!(g.mood(), sound::Mood { tension: 0.0, done: false }, "calm again");
+    }
+
+    /// Footsteps sound of what they land on (the ruin's paving, the
+    /// grass), and the music tenses as the wolf comes.
+    #[test]
+    fn footsteps_and_the_music_follow_the_ground_and_the_wolf() {
+        use sound::Cue;
+        let mut g = Garden::new();
+        let steps = |g: &mut Garden, from: Vec2, dir: Vec3| {
+            put(g, from);
+            g.cues.clear();
+            for _ in 0..90 {
+                g.advance(1.0 / 60.0, dir);
+            }
+            let stone = g.cues.iter().filter(|c| matches!(c, Cue::Step { stone: true, .. })).count();
+            let grass = g.cues.iter().filter(|c| matches!(c, Cue::Step { stone: false, .. })).count();
+            (stone, grass)
+        };
+        let (stone, grass) = steps(&mut g, RUIN + Vec2::new(-1.8, 0.8), Vec3::X);
+        assert!(stone >= 2 && grass == 0, "on the paving: {stone} stone, {grass} grass");
+        let (stone, grass) = steps(&mut g, Vec2::new(8.0, 4.0), Vec3::X);
+        assert!(grass >= 2 && stone == 0, "in the meadow: {stone} stone, {grass} grass");
+        assert_eq!(g.mood().tension, 0.0);
+        g.deed(Deed::Hunt);
+        assert!(g.mood().tension > 0.0 && g.mood().tension < 0.5, "out, far off: uneasy");
+        put(&mut g, WOLF_DEN + Vec2::new(3.0, 0.0));
+        for _ in 0..60 * 4 {
+            g.advance(1.0 / 60.0, Vec3::ZERO);
+        }
+        assert!(g.mood().tension >= 0.6, "near it: tense ({:?})", g.wolf.as_ref().map(|w| w.doing()));
+        assert_eq!(sound::Mood { tension: 1.0, done: false }.mix(), [0.55, 1.0, 0.0]);
+        assert_eq!(sound::Mood { tension: 0.0, done: true }.mix(), [0.0, 0.0, 1.0]);
     }
 
     /// Standing there, the figure is bitten down (each bite knocks it
@@ -3292,6 +3477,9 @@ mod tests {
             g.advance(1.0 / 60.0, Vec3::ZERO);
         }
         assert_eq!(g.lit, [1.0; 4]);
+        let lit = g.cues.iter().filter(|c| matches!(c, sound::Cue::Lit { .. })).count();
+        assert_eq!(lit, 4, "each lights with a chime");
+        assert!(g.mood().done);
         // Talking doesn't let the figure wander off down the trail.
         assert!(!g.trail);
     }

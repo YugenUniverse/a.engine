@@ -18,6 +18,7 @@ ae_world = { path = "crates/ae_world" }
 ae_physics = { path = "crates/ae_physics" }
 ae_nav = { path = "crates/ae_nav" }
 ae_ai = { path = "crates/ae_ai" }
+ae_audio = { path = "crates/ae_audio" }
 
 [workspace]
 members = ["crates/*", "tools/*"]

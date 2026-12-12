@@ -1,0 +1,9 @@
+[package]
+name = "ae_audio"
+description = "a.engine audio: sounds (files or made in code), mixer buses, music layers, sound in 3D"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kira = { version = "0.12", default-features = false, features = ["cpal", "ogg", "vorbis"] }
+glam = "0.34"
