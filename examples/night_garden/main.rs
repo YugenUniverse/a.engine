@@ -25,7 +25,8 @@
 //! shot changes by itself) · g: grass · b: bloom · f: fog · r: resolution
 //! (auto by default: fewer pixels where the scene gets heavy, like close to
 //! the ruin, to hold 60 fps; or fixed 100 / 75 / 50%)
-//! · p: pause · q: quit.
+//! · p: pause · j: journal · esc: the menu (journal, settings with
+//! volumes and the language, controls, save, load) · q: quit.
 //!
 //! Lanterns (the flagship slice grows here): Wren, the lantern keeper,
 //! sits by the fire. Talk to her (t): the meadow's lanterns went dark when
@@ -39,13 +40,14 @@
 //! Needs the GPU window (the picture goes straight to the screen); in a
 //! terminal it says so and quits.
 
+mod screens;
 mod sound;
-mod talk;
 mod wolf;
 
 use std::f32::consts::{PI, TAU};
 
-use talk::{Said, Talk, bye, line, to};
+use aengine::story::Conversation;
+use screens::Screen;
 use wolf::WolfDo;
 use wolf::{WOLF_HP, Wolf, shade_wolf};
 
@@ -261,75 +263,13 @@ enum Deed {
 }
 
 /// How the quest stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Quest {
     Unasked,
     Hunting,
     /// The wolf is down; Wren doesn't know yet.
     Slain,
     Done,
-}
-
-/// What Wren says, by how the quest stands.
-fn wren_says(quest: Quest) -> Vec<talk::Line<Deed>> {
-    const W: &str = "Wren, the lantern keeper";
-    match quest {
-        Quest::Unasked => vec![
-            line(
-                W,
-                "Evening, traveller. Sit by the fire if you like; it's the only light left. The lanterns down the \
-                 meadow went out, one by one, three nights ago.",
-                vec![to("What put them out?", 1), to("Why keep a fire up here?", 4), bye("I'll be on my way.")],
-            ),
-            line(
-                W,
-                "A shade-wolf. It came up with the fog. Where it walks the flames shrink and die. It hates fire, but \
-                 it's hungry enough not to care any more.",
-                vec![to("I'll drive it off.", 2).doing(Deed::Hunt), to("Not my trouble.", 3)],
-            ),
-            line(
-                W,
-                "Then swing that lantern of yours at it: fire bites a shade. Watch it, though. When it crouches and \
-                 its eyes flare, it's about to spring: step aside, then strike while it stands winded. It dens in \
-                 the west meadow.",
-                vec![],
-            ),
-            line(W, "No. Not yet, anyway. The fire will be here if you change your mind.", vec![]),
-            line(
-                W,
-                "Someone has to. The stones remember who kept the light. So do I.",
-                vec![to("What put the lanterns out?", 1), bye("Goodnight, Wren.")],
-            ),
-        ],
-        Quest::Hunting => vec![
-            line(
-                W,
-                "It's still out there. I can hear it at the edge of the light.",
-                vec![to("How do I fight it?", 1), bye("Back to it, then.")],
-            ),
-            line(
-                W,
-                "Wait for it. It crouches, its eyes flare, and it springs. Step back, or take the bite, and while it \
-                 stands winded, strike. Four good blows should do. If it gets the better of you, you'll wake here by \
-                 the fire.",
-                vec![],
-            ),
-        ],
-        Quest::Slain => vec![
-            line(
-                W,
-                "The meadow's gone quiet... You did it. Look: the fog's lifting off the trail.",
-                vec![to("It came apart in sparks.", 1).doing(Deed::Thanks)],
-            ),
-            line(
-                W,
-                "Then the light's taken it back. I'll go down and light the lanterns. Rest by the fire a while; \
-                 you've earned it.",
-                vec![],
-            ),
-        ],
-        Quest::Done => vec![line(W, "Look at them burn. The meadow's ours again. Thank you, traveller.", vec![])],
-    }
 }
 
 /// What the player can do (bound to keys, mouse and gamepad in
@@ -353,6 +293,8 @@ enum Act {
     Pause,
     View,
     Controls,
+    Journal,
+    Menu,
     Quit,
     // The controls screen.
     MenuUp,
@@ -363,7 +305,7 @@ enum Act {
 }
 
 /// The actions the controls screen lists (rebindable).
-const PLAY_ACTS: [Act; 18] = [
+const PLAY_ACTS: [Act; 20] = [
     Act::Forward,
     Act::Back,
     Act::Left,
@@ -381,6 +323,8 @@ const PLAY_ACTS: [Act; 18] = [
     Act::Pause,
     Act::View,
     Act::Controls,
+    Act::Journal,
+    Act::Menu,
     Act::Quit,
 ];
 
@@ -404,10 +348,12 @@ fn controls() -> InputMap<Act> {
         (Act::ZoomIn, vec![Scroll(true), Pad(PadButton::RightBumper)]),
         (Act::ZoomOut, vec![Scroll(false), Pad(PadButton::LeftBumper)]),
         (Act::Trail, vec![c('o'), Pad(PadButton::North)]),
-        (Act::Pause, vec![c('p'), Pad(PadButton::Start)]),
+        (Act::Pause, vec![c('p')]),
         (Act::View, vec![c('v'), Pad(PadButton::RightStick)]),
-        (Act::Controls, vec![c('k'), Pad(PadButton::Select)]),
-        (Act::Quit, vec![c('q'), K(Key::Escape)]),
+        (Act::Controls, vec![c('k')]),
+        (Act::Journal, vec![c('j'), Pad(PadButton::Select)]),
+        (Act::Menu, vec![K(Key::Escape), Pad(PadButton::Start)]),
+        (Act::Quit, vec![c('q')]),
     ];
     let menu = [
         (Act::MenuUp, vec![K(Key::Up), c('w'), Pad(PadButton::DPadUp), Axis(PadAxis::LeftY, true)]),
@@ -434,6 +380,8 @@ fn controls() -> InputMap<Act> {
         (Act::Pause, "pause"),
         (Act::View, "change view"),
         (Act::Controls, "controls"),
+        (Act::Journal, "journal"),
+        (Act::Menu, "menu"),
         (Act::Quit, "quit"),
         (Act::MenuUp, "menu_up"),
         (Act::MenuDown, "menu_down"),
@@ -540,16 +488,6 @@ fn flyover(land: &Heightmap) -> CameraPath {
         path = path.key(i as f32, at, target).lens(fov, roll);
     }
     path.looped(1.0).even_pace(50.0)
-}
-
-/// The controls screen: the row picked, and whether it waits for the
-/// input to bind to it.
-#[derive(Clone, Copy, Debug, Default)]
-struct ControlsScreen {
-    row: usize,
-    listening: bool,
-    /// What happened last (shown at the bottom).
-    note: Option<&'static str>,
 }
 
 /// The world the figure walks in.
@@ -1318,7 +1256,12 @@ struct Garden {
     wolf: Option<Wolf>,
     wolf_model: Model,
     quest: Quest,
-    talk: Option<Talk<Deed>>,
+    /// Talking with Wren: the conversation, its box, the box's own UI
+    /// (warm colours) and layer.
+    talk: Option<Conversation>,
+    speech: aengine::ui::Speech,
+    talk_ui: aengine::ui::Ui,
+    talk_layer: Grid,
     hero: Hero,
     /// A blow freezes the world a moment (s left): it reads as weight.
     hitstop: f32,
@@ -1344,7 +1287,9 @@ struct Garden {
     drag: Option<Point>,
     /// Actions and their bindings; the controls screen when it's open.
     input: InputMap<Act>,
-    screen: Option<ControlsScreen>,
+    /// The story (Wren's script, the journal, the languages) and the
+    /// screens over the play.
+    story: screens::Story,
     /// The figure walks its trail by itself (`o`; any walk key, a jump or
     /// a swing takes it back). Off at the start: it stands where it's put.
     trail: bool,
@@ -1561,6 +1506,9 @@ impl Garden {
             wolf_model: shade_wolf(),
             quest: Quest::Unasked,
             talk: None,
+            speech: aengine::ui::Speech::new(),
+            talk_ui: aengine::ui::Ui::new(screens::talk_theme()),
+            talk_layer: Grid::transparent(1, 1),
             hero: Hero::new(),
             hitstop: 0.0,
             lit: [0.0; 4],
@@ -1601,7 +1549,7 @@ impl Garden {
             camera,
             drag: None,
             input: controls(),
-            screen: None,
+            story: screens::Story::new(),
             trail: false,
             cinematic: false,
             blend: Default::default(),
@@ -1924,7 +1872,8 @@ impl Garden {
         self.hitstop = if dead { 0.12 } else { 0.07 };
         if dead {
             self.quest = Quest::Slain;
-            self.say("The shade-wolf falls. Go back and tell Wren.");
+            self.reach("wolf", "slain");
+            self.say_tr("note.wolf_falls");
         }
     }
 
@@ -1948,7 +1897,7 @@ impl Garden {
         if self.hero.hp <= 0 {
             self.hero.down = Some(0.0);
             self.cues.push(sound::Cue::Down { at: self.figure.pos });
-            self.say("The wolf drags you down...");
+            self.say_tr("note.dragged");
         }
     }
 
@@ -1957,24 +1906,27 @@ impl Garden {
         self.hero = Hero::new();
         let spot = RUIN + KEEPER_SPOT + Vec2::new(1.1, 0.6);
         let at = self.land.ground(spot.x, spot.y);
-        self.sim.world.get_mut::<Transform>(self.walker).unwrap().translation = at;
-        self.figure.pos = at;
+        self.teleport(at);
         if let Some(w) = &mut self.wolf {
             self.sim.world.get_mut::<Transform>(w.entity).unwrap().translation = w.den;
             *w = Wolf::new(w.entity, &self.wolf_model, w.den);
         }
         self.cues.push(sound::Cue::Wake);
-        self.say("You wake by the fire. Wren has bound your wounds.");
+        self.say_tr("note.wake");
     }
 
-    /// Talk to Wren, if she's near.
-    fn talk_to_wren(&mut self) {
-        let wren = self.sim.world.get::<Transform>(self.keeper.entity).unwrap().translation;
-        if self.talk.is_none() && self.hero.up() && self.figure.pos.distance(wren) < TALK_RANGE {
-            self.talk = Some(Talk::new(wren_says(self.quest)));
-            self.cues.push(sound::Cue::Blip);
-            self.input.set_active("talk", true);
+    /// Puts the figure at `at` at once (not sliding there between physics
+    /// steps; drawn there before the next one).
+    fn teleport(&mut self, at: Vec3) {
+        let w = self.walker;
+        self.sim.world.get_mut::<Transform>(w).unwrap().translation = at;
+        if let Some(mut i) = self.sim.world.get_mut::<Interpolated>(w) {
+            i.snap();
         }
+        if let Some(mut g) = self.sim.world.get_mut::<GlobalTransform>(w) {
+            g.0.w_axis = at.extend(1.0);
+        }
+        self.figure.pos = at;
     }
 
     /// What a choice does.
@@ -1988,7 +1940,7 @@ impl Garden {
             }
             Deed::Thanks => {
                 self.quest = Quest::Done;
-                self.say("Down the meadow, the lanterns are lit again.");
+                self.say_tr("note.lit");
             }
             _ => {}
         }
@@ -2060,7 +2012,7 @@ impl Garden {
     /// The frame's sound: what was heard happen, from where the figure
     /// stands (ears along the camera's right), and the volume keys.
     fn hear(&mut self, ctx: &Ctx) {
-        let menu = self.screen.is_some() || self.talk.is_some();
+        let menu = self.story.open() || self.story.was_open || self.talk.is_some();
         let step = [('m', 0.0), ('-', -0.1), ('=', 0.1), ('+', 0.1)]
             .into_iter()
             .find(|&(k, _)| !menu && ctx.pressed(Key::Char(k)));
@@ -2078,7 +2030,7 @@ impl Garden {
             self.sound_note = Some((what, self.t));
         }
         // (Works while talking too, to hear the difference.)
-        if self.screen.is_none()
+        if !self.story.open()
             && ctx.pressed(Key::Char('n'))
             && let Some(snd) = self.sounds.as_mut()
         {
@@ -2094,7 +2046,7 @@ impl Garden {
         let rotation = Quat::from_mat3(&aengine::raster::glam::Mat3::from_cols(cam.right(), cam.up(), -cam.forward()));
         let hidden = self.fire_hidden(ear);
         let mood = self.mood();
-        let dt = if self.paused { 0.0 } else { ctx.dt().min(0.1) };
+        let dt = if self.paused || self.story.frozen() { 0.0 } else { ctx.dt().min(0.1) };
         if let Some(snd) = &mut self.sounds {
             snd.update(&cues, ear, rotation, hidden, mood, dt);
         }
@@ -2120,13 +2072,13 @@ impl Garden {
     }
 
     /// What to do next, for the status line.
-    fn quest_line(&self) -> &'static str {
-        match self.quest {
-            Quest::Unasked => "talk to Wren by the fire",
-            Quest::Hunting => "drive off the shade-wolf (west meadow)",
-            Quest::Slain => "tell Wren",
-            Quest::Done => "rest by the fire",
-        }
+    fn quest_line(&self) -> &str {
+        self.tr(match self.quest {
+            Quest::Unasked => "quest.unasked",
+            Quest::Hunting => "quest.hunting",
+            Quest::Slain => "quest.slain",
+            Quest::Done => "quest.done",
+        })
     }
 
     /// Names and health over heads, in the grid's own cells over the 3D
@@ -2215,90 +2167,11 @@ impl Garden {
 }
 
 impl Garden {
-    /// The controls screen: pick an action, press what to bind to it.
-    fn controls_screen(&mut self, ctx: &Ctx) {
-        let Some(mut sc) = self.screen else { return };
-        if sc.listening {
-            // The next key or button (not the one that opened the wait).
-            if let Some(b) = self.input.capture(ctx) {
-                let a = PLAY_ACTS[sc.row];
-                if b == Binding::Key(Key::Escape) && a != Act::Quit {
-                    sc.note = Some("not changed");
-                } else {
-                    // In place of the action's binding of the same kind
-                    // (keyboard and mouse, or gamepad), so each keeps both.
-                    let pad = |b: &Binding| matches!(b, Binding::Pad(_) | Binding::Axis(..));
-                    let old = self.input.bindings("play", a).into_iter().find(|o| pad(o) == pad(&b));
-                    let taken = self.input.rebind("play", a, old, b);
-                    sc.note = Some(if taken.is_empty() { "bound" } else { "bound (taken from another action)" });
-                    self.save_controls();
-                }
-                sc.listening = false;
-            }
-        } else if self.input.pressed(ctx, Act::MenuBack) {
-            self.input.set_active("menu", false);
-            self.screen = None;
-            return;
-        } else {
-            if self.input.pressed(ctx, Act::MenuUp) {
-                sc.row = (sc.row + PLAY_ACTS.len() - 1) % PLAY_ACTS.len();
-            }
-            if self.input.pressed(ctx, Act::MenuDown) {
-                sc.row = (sc.row + 1) % PLAY_ACTS.len();
-            }
-            if self.input.pressed(ctx, Act::MenuPick) {
-                sc.listening = true;
-                sc.note = None;
-            }
-            if self.input.pressed(ctx, Act::MenuReset) {
-                self.input = controls();
-                self.input.set_active("menu", true);
-                self.save_controls();
-                sc.note = Some("back to the defaults");
-            }
-        }
-        self.screen = Some(sc);
-    }
-
     fn save_controls(&self) {
         if let Some(f) = controls_file() {
             let _ = f.parent().map(std::fs::create_dir_all);
             let _ = std::fs::write(f, self.input.save());
         }
-    }
-
-    /// Draw the controls screen over the scene.
-    fn draw_controls(&self, s: &mut Grid) {
-        let Some(sc) = self.screen else { return };
-        let w = 64.min(s.width() - 2);
-        let h = PLAY_ACTS.len() as i32 + 7;
-        let r = Rect::new((s.width() - w) / 2, (s.height() - h) / 2, w, h);
-        s.fill(r, Cell::new(' ', Rgba::WHITE, Rgba::new(8, 10, 18, 235)));
-        s.frame(r, BoxStyle::Rounded, rgb(120, 130, 160), Rgba::TRANSPARENT);
-        s.print_markup(pt(r.x + 2, r.y + 1), "[#fff]controls[/]", rgb(170, 180, 200), Rgba::TRANSPARENT);
-        for (i, &a) in PLAY_ACTS.iter().enumerate() {
-            let y = r.y + 3 + i as i32;
-            let picked = i == sc.row;
-            let bg = if picked { Rgba::new(40, 60, 100, 255) } else { Rgba::TRANSPARENT };
-            if picked {
-                s.fill(Rect::new(r.x + 1, y, r.w - 2, 1), Cell::new(' ', Rgba::WHITE, bg));
-            }
-            let name = self.input.name(a).replace('_', " ");
-            s.print(pt(r.x + 3, y), &name, rgb(200, 205, 220), bg);
-            let bound = if picked && sc.listening {
-                "press a key or button…".to_string()
-            } else {
-                self.input.bindings("play", a).iter().map(|b| b.to_string()).collect::<Vec<_>>().join("  ")
-            };
-            s.print(
-                pt(r.x + 20, y),
-                &bound,
-                if picked && sc.listening { rgb(255, 220, 120) } else { rgb(140, 200, 255) },
-                bg,
-            );
-        }
-        let help = sc.note.unwrap_or("up/down pick · enter rebind · delete defaults · esc/k close");
-        s.print(pt(r.x + 2, r.y + h - 2), help, rgb(140, 150, 170), Rgba::TRANSPARENT);
     }
 }
 
@@ -2341,53 +2214,18 @@ impl Garden {
                 Err(e) => (format!("shader error: {e}"), self.t, true),
             });
         }
-        if self.screen.is_some() {
-            self.controls_screen(ctx);
-        } else {
-            if self.input.pressed(ctx, Act::Quit) {
-                ctx.quit();
-            }
-            if self.input.pressed(ctx, Act::Controls) {
-                self.screen = Some(ControlsScreen::default());
-                self.input.set_active("menu", true);
-            }
+        // The screens over the play (title, pause menu, settings, journal,
+        // controls) take the input first.
+        self.screens(ctx);
+        let screen = self.story.open() || self.story.was_open;
+        if !screen && self.input.pressed(ctx, Act::Quit) {
+            ctx.quit();
         }
         // Talking: through the lines and choices.
-        if let Some(talk) = &mut self.talk {
-            let (who, letters) = talk.update(ctx.dt());
-            self.cues.extend(letters.chars().map(|c| sound::Cue::Letter { c, who }));
-            let mut said = None;
-            if self.input.pressed(ctx, Act::MenuUp) {
-                talk.step(-1);
-                self.cues.push(sound::Cue::Blip);
-            }
-            if self.input.pressed(ctx, Act::MenuDown) {
-                talk.step(1);
-                self.cues.push(sound::Cue::Blip);
-            }
-            for (k, i) in [('1', 0), ('2', 1), ('3', 2)] {
-                if ctx.pressed(Key::Char(k)) {
-                    said = Some(talk.next(Some(i)));
-                }
-            }
-            if self.input.pressed(ctx, Act::MenuPick) {
-                said = Some(talk.next(None));
-            }
-            if said.is_some() {
-                self.cues.push(sound::Cue::Blip);
-            }
-            if self.input.pressed(ctx, Act::MenuBack) {
-                talk.over = true;
-            }
-            let over = talk.over;
-            if let Some(Said::Deed(d)) = said {
-                self.deed(d);
-            }
-            if over {
-                self.talk = None;
-                self.input.set_active("talk", false);
-            }
-        } else if self.screen.is_none() {
+        if screen {
+        } else if self.talk.is_some() {
+            self.talking(ctx);
+        } else {
             if self.input.pressed(ctx, Act::Talk) {
                 self.talk_to_wren();
             }
@@ -2396,7 +2234,7 @@ impl Garden {
             }
         }
         // (Keys typed on the controls screen or in a talk are for them.)
-        let menu = self.screen.is_some() || self.talk.is_some();
+        let menu = screen || self.talk.is_some();
         let typed = |k: char| !menu && ctx.pressed(Key::Char(k));
         for (k, shot) in [('1', 0), ('2', 1), ('3', 2)] {
             if typed(k) {
@@ -2507,7 +2345,7 @@ impl Garden {
         self.camera.orbit.pitch = self.camera.orbit.pitch.clamp(-1.35, -0.02);
         // Frames still render while paused (the camera moves): keep tuning.
         self.auto.update(ctx.dt());
-        if self.paused {
+        if self.paused || self.story.frozen() {
             return;
         }
         let dt = ctx.dt().min(0.1);
@@ -2563,7 +2401,7 @@ impl Garden {
         // going on, the play keys, the look's switches.)
         let keys = format!(
             " [#fff]{walk}[/] walk · [#fff]{}[/] jump · [#fff]{}[/] swing · [#fff]{}[/] talk · [#fff]{}[/] trail · [#fff]{}[/] view · \
-             [#fff]{} {}[/] turn · [#fff]drag/wheel[/] camera · [#fff]{}[/] pause · [#fff]{}[/] controls · [#fff]{}[/] quit",
+             [#fff]{} {}[/] turn · [#fff]drag/wheel[/] camera · [#fff]{}[/] pause · [#fff]{}[/] journal · [#fff]{}[/] menu",
             k(Act::Jump),
             k(Act::Attack),
             k(Act::Talk),
@@ -2572,8 +2410,8 @@ impl Garden {
             k(Act::LookLeft),
             k(Act::LookRight),
             k(Act::Pause),
-            k(Act::Controls),
-            k(Act::Quit),
+            k(Act::Journal),
+            k(Act::Menu),
         );
         let look = format!(
             " [#fff]1 2 3[/] shot · [#fff]c[/] cinematic [#8cf]{}[/] · [#fff]r[/] resolution · [#fff]g[/] grass [#8cf]{}[/] · \
@@ -2606,8 +2444,11 @@ impl Garden {
         }
         self.labels(s, view);
         // The quest, at the foot (and what the wolf is up to, once it's out).
-        let wolf =
-            self.wolf.as_ref().map_or(String::new(), |w| format!(" · the wolf is [#8cf]{}[/]", w.doing().name()));
+        let wolf = self.wolf.as_ref().map_or(String::new(), |w| {
+            let name = w.doing().name();
+            let doing = self.story.strings.find(&format!("wolf.{name}")).unwrap_or(name);
+            format!(" {}", self.story.strings.fmt("quest.wolf_doing", &[("doing", &doing)]))
+        });
         let quest = format!(" [#fc8]◆[/] {}{wolf} ", self.quest_line());
         s.print_markup(pt(1, s.height() - 1), &quest, rgb(215, 205, 185), Rgba::new(0, 0, 0, 160));
         if let Some((text, at)) = &self.note
@@ -2617,10 +2458,12 @@ impl Garden {
             let p = pt((s.width() - w) / 2, 4);
             s.print(p, &format!("  {text}  "), rgb(240, 225, 190), Rgba::new(8, 9, 16, 210));
         }
-        if let Some(talk) = &self.talk {
-            talk.draw(s, view);
+        if self.talk.is_some() {
+            s.blit(&self.talk_layer, Point::ZERO, aengine::core::Blend::Over);
         }
-        self.draw_controls(s);
+        if self.story.open() {
+            s.blit(&self.story.overlay, Point::ZERO, aengine::core::Blend::Over);
+        }
     }
 }
 
@@ -3152,11 +2995,22 @@ fn main() -> std::io::Result<()> {
         };
     let mut garden = Garden::new();
     garden.open_sound();
+    // The language and talk sound chosen in an earlier run; the title.
+    garden.load_settings();
+    garden.story.screens.push(Screen::Title);
     // Controls rebound in an earlier run (ignored if unreadable).
     if let Some(text) = controls_file().and_then(|f| std::fs::read_to_string(f).ok())
         && let Err(e) = garden.input.load(&text)
     {
         eprintln!("night garden: controls file: {e}");
+    }
+    // (Before M9, escape quit: it opens the menu now.)
+    let esc = Binding::Key(Key::Escape);
+    if garden.input.bindings("play", Act::Quit).contains(&esc) {
+        garden.input.unbind("play", Act::Quit, esc);
+        if !garden.input.bindings("play", Act::Menu).contains(&esc) {
+            garden.input.rebind("play", Act::Menu, None, esc);
+        }
     }
     aengine::run(config, garden)
 }
@@ -3266,7 +3120,7 @@ mod tests {
         impl Game for Probe<'_> {
             fn update(&mut self, ctx: &mut Ctx) {
                 self.0.update(ctx);
-                self.1.push((ctx.frame(), self.0.trail, self.0.screen.is_some()));
+                self.1.push((ctx.frame(), self.0.trail, self.0.story.open()));
             }
             fn draw(&mut self, _: &Ctx, _: &mut Grid) {}
         }
@@ -3299,10 +3153,10 @@ mod tests {
         let trail = |f: u64| log.iter().find(|l| l.0 == f + 1).unwrap().1;
         assert!(!trail(15) && trail(16) && trail(19) && !trail(20), "o, then the north button");
         // The screen lists each action with what's bound to it.
-        g.screen = Some(ControlsScreen { row: 4, listening: false, note: None });
-        let mut s = Grid::new(80, 30);
-        g.draw_controls(&mut s);
-        let text = s.to_text();
+        let mut b = aengine::render::headless::Headless::new(4).with_event(1, key(Key::Char('k')));
+        let mut log = Vec::new();
+        aengine::run_with(&cfg, Probe(&mut g, &mut log), &mut b).unwrap();
+        let text = g.story.overlay.to_text();
         if std::env::var_os("NG_PRINT").is_some() {
             eprintln!("{text}");
         }
@@ -3420,18 +3274,26 @@ mod tests {
         assert_eq!(g.shot, 1, "the number keys picked choices, not camera shots");
         let den = g.land.ground(WOLF_DEN.x, WOLF_DEN.y);
         assert!(wolf_at(&g).distance(den) < 1.0, "the wolf is out at its den");
+        assert_eq!(g.story.journal.stage("wolf"), Some("asked"), "the journal has it");
         // The box: who speaks, the line, the choices.
-        let mut t = Talk::new(wren_says(Quest::Unasked));
-        t.next(None);
+        g.quest = Quest::Unasked;
+        g.story.vars.set("quest", "unasked");
+        let (c, _) = Conversation::start(&g.story.script, "Wren", &mut g.story.vars).unwrap();
+        let mut speech = aengine::ui::Speech::new();
+        speech.say(c.serial, &c.who, &c.text, &c.choices);
+        speech.finish();
         let mut s = Grid::new(100, 30);
         let area = s.rect();
-        t.draw(&mut s, area);
+        let mut ui = aengine::ui::Ui::new(screens::talk_theme());
+        let mut f = ui.frame(Default::default(), &mut s);
+        f.speech(area, aengine::ui::id("talk"), &mut speech);
+        f.end();
         let text = s.to_text();
         if std::env::var_os("NG_PRINT").is_some() {
             eprintln!("{text}");
         }
         assert!(text.contains("Wren, the lantern keeper") && text.contains("1. What put them out?"), "{text}");
-        assert_eq!(t.picked(), 0);
+        assert_eq!(speech.picked(), 0);
     }
 
     /// The fight, played the way Wren says: keep back while it closes in
@@ -3601,10 +3463,11 @@ mod tests {
         put(&mut g, RUIN + KEEPER_SPOT + Vec2::new(1.2, 0.4));
         g.talk_to_wren();
         let t = g.talk.as_mut().expect("talking");
-        t.next(None);
-        let Said::Deed(d) = t.next(Some(0)) else { panic!("a deed") };
-        g.deed(d);
+        let cmds = t.next(Some(0), &mut g.story.vars);
+        assert!(cmds.iter().any(|(c, a)| c == "deed" && a[0] == "thanks"), "{cmds:?}");
+        g.commands(cmds);
         assert_eq!(g.quest, Quest::Done);
+        assert_eq!(g.story.journal.stage("wolf"), Some("done"));
         g.advance(1.0 / 60.0, Vec3::ZERO);
         assert!(g.lit[0] > 0.0 && g.lit[1] == 0.0, "one after another");
         assert!(g.pops.iter().any(|p| p.text == "lit"), "\"lit\" pops up over it");
@@ -3617,6 +3480,194 @@ mod tests {
         assert!(g.mood().done);
         // Talking doesn't let the figure wander off down the trail.
         assert!(!g.trail);
+    }
+
+    /// Runs the garden headless through `events` (frame, event), logging
+    /// the top screen each frame; returns the log and the last overlay.
+    fn drive(g: &mut Garden, frames: u32, events: Vec<(u32, Event)>) -> Vec<Screen> {
+        struct Probe<'a>(&'a mut Garden, &'a mut Vec<Screen>);
+        impl Game for Probe<'_> {
+            fn update(&mut self, ctx: &mut Ctx) {
+                self.0.update(ctx);
+                self.1.push(*self.0.story.screens.top());
+            }
+            fn draw(&mut self, _: &Ctx, _: &mut Grid) {}
+        }
+        let mut b = aengine::render::headless::Headless::new(frames);
+        for (f, e) in events {
+            b = b.with_event(f, e);
+        }
+        let mut log = Vec::new();
+        let cfg = Config { cols: 100, rows: 34, fps: 1000, ..Default::default() };
+        aengine::run_with(&cfg, Probe(g, &mut log), &mut b).unwrap();
+        log
+    }
+
+    /// Escape opens the pause menu over the garden (the world stops), its
+    /// journal opens from it and escape steps back out; j opens the
+    /// journal straight away.
+    #[test]
+    fn the_pause_menu_and_the_journal() {
+        let mut g = Garden::new();
+        g.deed(Deed::Hunt);
+        g.reach("wolf", "asked");
+        let key = |k| Event::press(k);
+        let log = drive(
+            &mut g,
+            24,
+            vec![
+                (2, key(Key::Escape)),
+                (4, key(Key::Down)),
+                (6, key(Key::Enter)),
+                (8, key(Key::Escape)),
+                (10, key(Key::Escape)),
+                (14, key(Key::Char('j'))),
+            ],
+        );
+        let at = |f: usize| log[f - 1];
+        assert_eq!(at(1), Screen::Play);
+        assert_eq!(at(3), Screen::Pause, "escape: the pause menu");
+        assert_eq!(at(7), Screen::Journal, "down to the journal, enter");
+        assert_eq!(at(9), Screen::Pause, "escape: back to the menu");
+        assert_eq!(at(11), Screen::Play, "escape: back to the garden");
+        assert_eq!(at(15), Screen::Journal, "j: the journal");
+        let text = g.story.overlay.to_text();
+        if std::env::var_os("NG_PRINT").is_some() {
+            eprintln!("{text}");
+        }
+        assert!(text.contains("journal") && text.contains("The shade-wolf") && text.contains("west meadow"), "{text}");
+        assert!(text.contains("from Wren · go to: west meadow"), "the quest's own fields: {text}");
+    }
+
+    /// The title: new game starts; with a save, continue loads it.
+    #[test]
+    fn the_title_and_a_save() {
+        let dir = std::env::temp_dir().join(format!("ng_save_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = aengine::game::Store::at(&dir, screens::SAVE_VERSION);
+        // Into the hunt, hurt, then saved.
+        let mut g = Garden::new();
+        g.story.store = store.clone();
+        g.deed(Deed::Hunt);
+        g.reach("wolf", "asked");
+        g.hero.hp = 2;
+        g.story.vars.set("visits", 1);
+        put(&mut g, RUIN + Vec2::new(3.0, 2.0));
+        g.save().unwrap();
+        let saved = g.saved();
+        // A new run: the title has continue first; enter loads the save.
+        let mut g = Garden::new();
+        g.story.store = store.clone();
+        g.story.screens.push(Screen::Title);
+        let log = drive(&mut g, 8, vec![(3, Event::press(Key::Enter))]);
+        assert_eq!(log[1], Screen::Title);
+        assert_eq!(*log.last().unwrap(), Screen::Play, "continue");
+        assert_eq!(g.quest, Quest::Hunting);
+        assert!(g.wolf.is_some(), "the wolf is out again");
+        assert_eq!(g.hero.hp, 2);
+        assert_eq!(g.story.journal, saved.journal);
+        assert_eq!(g.story.vars.get("visits"), aengine::story::Value::from(1));
+        assert!(g.figure.pos.distance(Vec3::from(saved.at)) < 0.5, "{} vs {:?}", g.figure.pos, saved.at);
+        // Without a save, new game is first.
+        store.delete(screens::SLOT).unwrap();
+        let mut g = Garden::new();
+        g.story.store = store;
+        g.story.screens.push(Screen::Title);
+        drive(&mut g, 3, vec![]);
+        let text = g.story.overlay.to_text();
+        assert!(text.contains("night garden") && text.contains("▸ new game") && !text.contains("continue"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Wren's script asks the game: `visited_count("Wren")` greets you
+    /// back, and `hp() < max_hp()` while hunting has her mend you
+    /// (`<<heal>>`).
+    #[test]
+    fn wren_greets_you_back_and_mends_you() {
+        let mut g = Garden::new();
+        put(&mut g, RUIN + KEEPER_SPOT + Vec2::new(1.2, 0.4));
+        g.talk_to_wren();
+        assert!(g.talk.as_ref().unwrap().text.starts_with("Evening"));
+        g.talk = None;
+        g.talk_to_wren();
+        assert!(g.talk.as_ref().unwrap().text.starts_with("Back again"), "the second time");
+        g.talk = None;
+        g.deed(Deed::Hunt);
+        g.hero.hp = 2;
+        g.talk_to_wren();
+        let t = g.talk.as_ref().unwrap();
+        assert!(t.text.contains("hurt"), "{}", t.text);
+        assert_eq!(g.hero.hp, HERO_HP, "mended");
+        g.talk = None;
+        g.talk_to_wren();
+        assert!(g.talk.as_ref().unwrap().text.starts_with("It's still out there"), "not hurt: no mending");
+    }
+
+    /// The controls screen speaks the language too: its words and the
+    /// actions' names.
+    #[test]
+    fn the_controls_in_french() {
+        let mut g = Garden::new();
+        g.story.strings.set("fr");
+        g.story.relang();
+        drive(&mut g, 4, vec![(1, Event::press(Key::Char('k')))]);
+        let text = g.story.overlay.to_text();
+        if std::env::var_os("NG_PRINT").is_some() {
+            eprintln!("{text}");
+        }
+        assert!(text.contains("commandes") && text.contains("frapper avec la lanterne"), "{text}");
+        assert!(text.contains("par défaut") && text.contains("key:space"), "{text}");
+    }
+
+    /// The settings, from the pause menu: the language button switches
+    /// the garden to French at once (the screen, the quest line).
+    #[test]
+    fn settings_switch_the_language() {
+        let mut g = Garden::new();
+        let key = |k| Event::press(k);
+        let log = drive(
+            &mut g,
+            12,
+            vec![
+                (2, key(Key::Escape)),
+                (4, key(Key::Down)),
+                (5, key(Key::Down)),
+                (7, key(Key::Enter)),
+                (9, key(Key::Enter)),
+            ],
+        );
+        assert_eq!(log[8], Screen::Settings);
+        assert_eq!(g.story.strings.code(), "fr");
+        assert_eq!(g.quest_line(), "parler à Wren près du feu");
+        let text = g.story.overlay.to_text();
+        if std::env::var_os("NG_PRINT").is_some() {
+            eprintln!("{text}");
+        }
+        assert!(text.contains("réglages") && text.contains("‹ Français ›") && text.contains("[x] herbe"), "{text}");
+    }
+
+    /// In French: the screens, the quest line and Wren herself; every key
+    /// and every line of hers is translated.
+    #[test]
+    fn the_garden_in_french() {
+        let mut g = Garden::new();
+        assert!(g.story.strings.missing("fr").is_empty(), "untranslated: {:?}", g.story.strings.missing("fr"));
+        for (id, _) in g.story.written.lines() {
+            let key = format!("line.{id}");
+            g.story.strings.set("fr");
+            let fr = g.story.strings.find(&key).map(str::to_string);
+            g.story.strings.set("en");
+            assert!(fr.is_some(), "no French for Wren's {id}");
+        }
+        g.story.strings.set("fr");
+        g.story.relang();
+        assert_eq!(g.quest_line(), "parler à Wren près du feu");
+        put(&mut g, RUIN + KEEPER_SPOT + Vec2::new(1.2, 0.4));
+        g.talk_to_wren();
+        let t = g.talk.as_ref().expect("talking");
+        assert_eq!(t.who, "Wren, la gardienne des lanternes");
+        assert!(t.text.starts_with("Bonsoir, voyageur"), "{}", t.text);
+        assert_eq!(t.choices[0], "Qu'est-ce qui les a éteintes ?");
     }
 
     /// Blows, misses and bites say so where they happen, and the words

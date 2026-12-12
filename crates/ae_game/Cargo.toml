@@ -1,0 +1,9 @@
+[package]
+name = "ae_game"
+description = "a.engine game frameworks: a state stack, settings and saves kept on disk (versioned), localized strings"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+ron = "0.12"

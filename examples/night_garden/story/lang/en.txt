@@ -1,0 +1,77 @@
+# The night garden in English (the first language: what others fall back to).
+# Wren's lines are in ../wren.story; other languages name them line.<id>.
+
+who.Wren = Wren, the lantern keeper
+
+title.name = night garden
+title.sub = the lanterns went out three nights ago
+title.continue = continue
+title.new = new game
+menu.resume = resume
+menu.journal = journal
+menu.settings = settings
+menu.controls = controls
+menu.save = save
+menu.load = load
+menu.title = back to the title
+menu.quit = quit
+menu.paused = paused
+menu.done = done
+menu.saved = saved
+menu.loaded = loaded
+menu.no_save = nothing saved yet
+menu.save_failed = couldn't save: {why}
+menu.load_failed = couldn't load: {why}
+
+settings.title = settings
+settings.master = volume
+settings.music = music
+settings.effects = effects
+settings.ambience = ambience
+settings.voice = voices
+settings.talk = talk sound
+settings.talk.voice = voice
+settings.talk.ticks = ticks
+settings.talk.off = off
+settings.lang = language
+settings.grass = grass
+settings.bloom = bloom
+settings.fog = fog
+settings.silent = no sound card: silent
+
+journal.title = journal
+journal.empty = Nothing written yet. Wren is by the fire.
+journal.done = done
+journal.new = journal: {quest}
+journal.hint = j journal
+
+talk.close = enter: close
+talk.pick = ↑↓ / 1-3, enter
+
+quest.unasked = talk to Wren by the fire
+quest.hunting = drive off the shade-wolf (west meadow)
+quest.slain = tell Wren
+quest.done = rest by the fire
+quest.wolf_doing = · the wolf is [#8cf]{doing}[/]
+
+note.wolf_falls = The shade-wolf falls. Go back and tell Wren.
+note.dragged = The wolf drags you down...
+note.wake = You wake by the fire. Wren has bound your wounds.
+note.lit = Down the meadow, the lanterns are lit again.
+
+
+note.mended = Wren binds your wounds.
+journal.from = from {who}
+journal.where = go to: {place}
+
+# The controls screen (ae_ui::ControlsText); the actions keep their own
+# names in English (act.<name> in other languages).
+controls.title = controls
+controls.waiting = press a key or button…
+controls.defaults = defaults
+controls.done = done
+controls.help = enter rebind · delete defaults · esc close
+controls.not_changed = not changed
+controls.bound = bound
+controls.taken = bound (taken from another action)
+controls.reset = back to the defaults

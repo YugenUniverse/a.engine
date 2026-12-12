@@ -1,0 +1,9 @@
+[package]
+name = "ae_ui"
+description = "a.engine UI: ASCII-native widgets (panels, buttons, lists, sliders, checkboxes, text input, item grids, tooltips) with focus by keyboard, gamepad and mouse"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ae_core = { path = "../ae_core" }
+ae_app = { path = "../ae_app" }

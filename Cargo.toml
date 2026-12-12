@@ -19,6 +19,9 @@ ae_physics = { path = "crates/ae_physics" }
 ae_nav = { path = "crates/ae_nav" }
 ae_ai = { path = "crates/ae_ai" }
 ae_audio = { path = "crates/ae_audio" }
+ae_ui = { path = "crates/ae_ui" }
+ae_story = { path = "crates/ae_story" }
+ae_game = { path = "crates/ae_game" }
 
 [workspace]
 members = ["crates/*", "tools/*"]
@@ -41,3 +44,6 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }

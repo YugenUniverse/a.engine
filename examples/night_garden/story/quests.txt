@@ -1,0 +1,11 @@
+// The night garden's quests (ae_story::Quests). `!`: over at that stage.
+// Fields of the garden's own: giver (the journal says who), and under a
+// stage, where (the place to go; place.<where> in the language tables).
+quest: wolf
+title: The shade-wolf
+giver: Wren
+- asked: Wren, the lantern keeper, asked you to drive off the shade-wolf that put out the meadow's lanterns. It dens in the west meadow. When it crouches and its eyes flare, step aside; strike while it stands winded.
+    where: west meadow
+- slain: The shade-wolf came apart in sparks. Tell Wren by the fire.
+    where: the fire
+- done!: Wren lit the lanterns again. The meadow is yours to walk.

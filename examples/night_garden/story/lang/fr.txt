@@ -1,0 +1,133 @@
+# Le jardin de nuit en français.
+
+who.Wren = Wren, la gardienne des lanternes
+
+title.name = jardin de nuit
+title.sub = les lanternes se sont éteintes il y a trois nuits
+title.continue = continuer
+title.new = nouvelle partie
+menu.resume = reprendre
+menu.journal = journal
+menu.settings = réglages
+menu.controls = commandes
+menu.save = sauvegarder
+menu.load = charger
+menu.title = retour au titre
+menu.quit = quitter
+menu.paused = pause
+menu.done = fini
+menu.saved = sauvegardé
+menu.loaded = chargé
+menu.no_save = rien de sauvegardé
+menu.save_failed = sauvegarde impossible : {why}
+menu.load_failed = chargement impossible : {why}
+
+settings.title = réglages
+settings.master = volume
+settings.music = musique
+settings.effects = effets
+settings.ambience = ambiance
+settings.voice = voix
+settings.talk = son des paroles
+settings.talk.voice = voix
+settings.talk.ticks = tic-tac
+settings.talk.off = rien
+settings.lang = langue
+settings.grass = herbe
+settings.bloom = halo
+settings.fog = brume
+settings.silent = pas de carte son : silence
+
+journal.title = journal
+journal.empty = Rien d'écrit encore. Wren est près du feu.
+journal.done = fini
+journal.new = journal : {quest}
+journal.hint = j journal
+
+talk.close = entrée : fermer
+talk.pick = ↑↓ / 1-3, entrée
+
+quest.unasked = parler à Wren près du feu
+quest.hunting = chasser le loup d'ombre (prairie ouest)
+quest.slain = prévenir Wren
+quest.done = se reposer près du feu
+quest.wolf_doing = · le loup [#8cf]{doing}[/]
+
+note.wolf_falls = Le loup d'ombre s'effondre. Retourne le dire à Wren.
+note.dragged = Le loup te traîne à terre...
+note.wake = Tu te réveilles près du feu. Wren a pansé tes blessures.
+note.lit = En bas de la prairie, les lanternes brillent à nouveau.
+
+quest.wolf.title = Le loup d'ombre
+quest.wolf.asked = Wren, la gardienne des lanternes, t'a demandé de chasser le loup d'ombre qui a éteint les lanternes de la prairie. Il a sa tanière dans la prairie ouest. Quand il se tapit et que ses yeux flamboient, écarte-toi ; frappe pendant qu'il reprend son souffle.
+quest.wolf.slain = Le loup d'ombre s'est défait en étincelles. Préviens Wren, près du feu.
+quest.wolf.done = Wren a rallumé les lanternes. La prairie est à toi.
+
+# Wren (../wren.story)
+line.done = Regarde-les brûler. La prairie est de nouveau à nous. Merci, voyageur.
+line.again = Te revoilà. Le feu brûle toujours, et les lanternes sont toujours éteintes.
+line.evening = Bonsoir, voyageur. Assieds-toi près du feu si tu veux ; c'est la seule lumière qui reste. Les lanternes de la prairie se sont éteintes, une à une, il y a trois nuits.
+line.ask_what = Qu'est-ce qui les a éteintes ?
+line.ask_fire = Pourquoi entretenir un feu ici ?
+line.bye = Je vais reprendre ma route.
+line.fire = Il faut bien que quelqu'un le fasse. Les pierres se souviennent de qui gardait la lumière. Moi aussi.
+line.wolf = Un loup d'ombre. Il est monté avec la brume. Là où il passe, les flammes rapetissent et meurent. Il déteste le feu, mais il a trop faim pour s'en soucier.
+line.take = Je vais le chasser.
+line.advice = Alors frappe-le avec ta lanterne : le feu mord les ombres. Mais fais attention. Quand il se tapit et que ses yeux flamboient, il va bondir : écarte-toi, puis frappe pendant qu'il reprend son souffle. Sa tanière est dans la prairie ouest.
+line.refuse = Ce n'est pas mon affaire.
+line.not_yet = Non. Pas encore, en tout cas. Le feu sera là si tu changes d'avis.
+line.still = Il est toujours là, dehors. Je l'entends au bord de la lumière.
+line.how = Comment le combattre ?
+line.how_answer = Attends-le. Il se tapit, ses yeux flamboient, et il bondit. Recule, ou encaisse la morsure, et pendant qu'il reprend son souffle, frappe. Quatre bons coups devraient suffire. S'il a le dessus, tu te réveilleras ici, près du feu.
+line.back_to_it = J'y retourne, alors.
+line.quiet = La prairie s'est tue... Tu as réussi. Regarde : la brume se lève sur le sentier.
+line.sparks = Il s'est défait en étincelles.
+line.light = Alors la lumière l'a repris. Je vais descendre rallumer les lanternes. Repose-toi un peu près du feu ; tu l'as bien mérité.
+
+# What the wolf is up to (wolf.<english>)
+wolf.prowling = rôde
+wolf.hunting you = te traque
+wolf.crouching = se tapit
+wolf.lunging = bondit
+wolf.winded = reprend son souffle
+wolf.circling = tourne autour
+wolf.hurt = est blessé
+wolf.fallen = est à terre
+
+note.mended = Wren panse tes blessures.
+journal.from = donnée par {who}
+journal.where = aller : {place}
+place.west meadow = la prairie ouest
+place.the fire = le feu
+line.mend = Tu es blessé. Assieds-toi un moment ; laisse-moi voir ça.
+
+# L'écran des commandes
+controls.title = commandes
+controls.waiting = appuie sur une touche ou un bouton…
+controls.defaults = par défaut
+controls.done = fini
+controls.help = entrée : changer · suppr : par défaut · échap : fermer
+controls.not_changed = inchangé
+controls.bound = associé
+controls.taken = associé (pris à une autre action)
+controls.reset = retour aux réglages par défaut
+act.walk_forward = avancer
+act.walk_back = reculer
+act.walk_left = aller à gauche
+act.walk_right = aller à droite
+act.jump = sauter
+act.swing_the_lantern = frapper avec la lanterne
+act.talk = parler
+act.look_left = regarder à gauche
+act.look_right = regarder à droite
+act.look_up = regarder en haut
+act.look_down = regarder en bas
+act.zoom_in = rapprocher
+act.zoom_out = éloigner
+act.walk_the_trail = suivre le sentier
+act.pause = pause
+act.change_view = changer de vue
+act.controls = commandes
+act.journal = journal
+act.menu = menu
+act.quit = quitter

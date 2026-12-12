@@ -484,6 +484,65 @@ Plan:
 - Dialogue: branching conversations with conditions and variables (Yarn-like scripts), plus quests and journal data. (Start from the night garden's `talk.rs`: lines, choices, deeds, the spelled-out box.)
 - Save/load (versioned, through the ECS), settings, a game state stack (title → play → pause), localization.
 
+  Started 2026-12-12. Three new crates, in the facade as `aengine::ui`, `aengine::story`, `aengine::game`.
+  - **`ae_ui`** is an immediate-mode toolkit over the grid. Each frame a `UiFrame` is opened over a grid with the frame's `UiInput`, built by `from_ctx` from keys, mouse, pad buttons and the left stick pushed past halfway, or by hand. The widgets draw and say what happened: `panel`, `label`/`hint`/`text`, `button`, `checkbox`, `slider`, `list` (it scrolls, with ↑↓ marks), `items` (an item grid for inventories, its picked item named in a tooltip), `text_input` (a cursor and editing; it takes the keyboard, see `Ui::wants_keyboard`), `tooltip` and `back`. Focus is by `Id` (`id("name")`, `id_n` for rows). The focused widget takes the keys it needs first: a list takes up and down except at its ends, a slider left and right, a text field the letters. What it leaves moves the focus: down, right and tab go forward, up, left and shift-tab go back, round at the ends. The mouse focuses by moving or clicking. Themes: `Theme::default()` (night blue, rounded), `amber()` (double frames, `>`) and `plain()` (ASCII only, for fonts and terminals without box drawing). `Controls<A>` is the controls screen any game can use, generalized from the night garden's: it lists actions with their bindings, enter waits for a key or button, the new one replaces the binding of the same kind, delete and a button reset to defaults, and it reports `Changed`, `Reset` or `Closed`.
+  - **`ae_story`** runs dialogue scripts in files, Yarn-like:
+    - nodes (`title:` / `---` / `===`) and `Who: text` lines with `{$var}` filled in;
+    - `-> choices` with indented bodies and an optional trailing `<<if>>`;
+    - `<<set>>`, `<<if>>`/`<<elseif>>`/`<<else>>`/`<<endif>>`, `<<jump>>`, `<<stop>>`; any other `<<command args>>` goes to the game;
+    - expressions with numbers, strings, booleans, `$vars` (unset is false, 0 or ""), arithmetic, comparisons, `and or not`, parentheses;
+    - `#line:id` tags for translation (`Script::translate` takes a lookup, `Script::lines` lists the tagged lines);
+    - parse errors that name the line; a jump to a missing node is an error.
+
+    `Dialogue::next` steps through `Line`, `Choices`, `Command` and `End`, and `choose` answers a choice. `Vars` are serde, so they go in a save. Quests come from a small file format (`quest:`, `title:`, `- stage: text`, `!` for the last stage). `Journal` keeps the stages reached in order, and `entries` gives the journal's pages: open quests first, newest first, each with its current text and what came before.
+  - **`ae_game`** holds:
+    - `Stack<S>`, the game's states (`push`, `pop`, `replace`, `reset`, `under`, `has`);
+    - `Store`, which keeps a game's things in XDG folders, or `Store::at(dir)`, or `nowhere()` for tests. Settings are any serde type as RON; a file from before a field was added still reads with `#[serde(default)]`. Saves are versioned RON written through a temporary file; `load`, `load_with`, `info`, `list` and `delete`. An older save is read as the type its version wrote (`SaveData::read::<SaveV1>()`) and converted in code. A first try that migrated through `ron::Value` lost enum variants, so it was dropped.
+    - `Strings`: `key = text` tables per language, falling back to the first language and then to the key; `fmt` fills `{name}`, `missing` lists a translation's gaps.
+
+    A world's entities go in a save through `ae_world`'s scene registry (RON text inside the save's data); the night garden keeps its state in the game struct and doesn't need it.
+
+  **The night garden** uses all three:
+  - **Screens.** A title screen sits over the living garden; the world goes on under the title and stops under the other screens. It offers continue (when there's a save), new game, settings, controls and quit. Escape (or the pad's start) opens the pause menu: resume, journal, settings, controls, save, load, back to the title, quit. `j` opens the journal and `k` the controls. The screens are a `Stack<Screen>` drawn by `ae_ui` into a layer over the scene. The key that opens a screen, or that closes one, doesn't reach the game.
+  - **Settings** has sliders per bus (master, music, effects, ambience, voices), the talk sound, the language, and grass, bloom and fog. The language and talk sound are kept in `~/.config/aengine/night_garden/settings.ron`; the volumes stay in their M8 file.
+  - **Dialogue.** Wren's dialogue is now a script (`examples/night_garden/story/wren.story`) branching on `$quest`. It adds a "back again" greeting (`visited_count("Wren") > 1`), asks "why keep a fire" only once (`visited("Fire")`), and has Wren mend a hurt hunter (the garden's `hp() < max_hp()`, then `<<heal>>`). `<<deed hunt>>` and `<<deed thanks>>` move the quest on, and `<<quest wolf asked>>` writes the journal (the wolf's death writes "slain"). The talk is an `ae_story::Conversation` in an `ae_ui::Speech` box with a warm theme; the garden's own `talk.rs` is gone.
+  - **Journal and saves.** The journal (`story/quests.txt`) lists the quests with the current stage's text and the earlier ones dimmed. One save slot keeps the quest, journal, variables, health, where the figure stands and the lanterns. Loading puts the wolf back at its den if it's being hunted, or takes it away. A new `teleport` snaps the figure, so a load or a wake-up doesn't slide it.
+  - **French** (`story/lang/fr.txt`) covers the screens, the quest line, the notes, the wolf's states, the quest texts and every line and choice of Wren's.
+  - An old controls file that bound escape to quit gets escape moved to the menu.
+
+  **Made for game makers (asked 2026-12-12: "personalizable as a game dev")**:
+  - **Widgets of your own:** `UiFrame::widget(id, rect)` joins the focus order and reports focused, clicked and hovered. `take(Nav::…)` takes an input, `input_mut` reads the rest, `state::<T>(id)` keeps a widget's own state between frames, and `highlight` draws the focus look.
+  - **Built-in widgets laid out your way:**
+    - `slider_with(Slider::new(min, max, step).label_width(n).show(&f))`: a label width, and the value shown your way, such as "1.50×";
+    - `list_with(…, draw)`: rows you draw yourself;
+    - `items_with(ItemGrid { cols, slot_w, slot_h, open, close, empty, counts, names })`;
+    - `text_input_with(TextField { max_len, allow, placeholder, secret })`;
+    - `tooltip_at(text, Place::Below | Above | Right | Left | At(p))`.
+  - **The controls screen in other words:** `ControlsText` holds its words, `with_names` the actions' names, and `show` how a binding is written. Its name column fits the longest name. The garden's French version comes from `controls.*` and `act.*` keys.
+  - **Functions in scripts:** a `Host` trait gives the script the game's variables and functions (`With(&mut vars, |name, args| …)`; plain `Vars` is a host with none). There are built-ins: `visited`, `visited_count` (node visits are counted as `visits:Node` in the variables, so they're saved), `min`, `max`, `floor`, `ceil`, `round`, `abs`. An unknown function is false and reported through `Host::unknown`.
+  - **Quests with fields of the game's own:** any `key: value` under a quest is its own field, and indented under a stage, the stage's; read them with `get` and `get_as::<T>`. Journal entries name the quest and stage, so the fields can be looked up. The garden's quest has `giver: Wren`, and its stages have a `where:`; the journal shows "from Wren · go to: west meadow".
+  - **A dialogue box in the engine:** `ae_ui::Speech` (with `UiFrame::speech`) spells the line out, then shows the choices. Enter goes on, 1-9 take a choice, the mouse points and clicks, back closes. It's drawn from the theme. Its speed, width, top or foot, hints and numbering are fields. It knows nothing of `ae_story`; `ae_story::Conversation` runs a script the way a game shows it (a line with the choices after it, commands handed back) and goes with it.
+
+  Tests:
+  - ae_ui (12): a widget of your own taking left and right with its own state, then handing on the focus; the laid-out-your-way options (a three-digit secret field, a slider showing "1.00×", rows of your own, 3×1 slots in braces); a tooltip to the right; the dialogue box spelling out, taking a choice by keys and by number, going on, closing;
+  - ae_story (10): the game's functions and the built-ins (visits, `max`, `round`), a conversation as shown, quest and stage fields;
+  - night garden (22): Wren greeting you back and mending you, the controls screen in French, the journal showing the quest's fields.
+
+  **`examples/ui_gallery`** shows the widgets in a window or a terminal: a pack to use items from, a list of places, sliders, ticks, a name to type, a log, and the theme switched by a button.
+
+  **Tests:**
+  - ae_ui (8 + doctest): focus round and back, widgets taking their keys, mouse focus and clicks (a slider set by a click), a list scrolling and handing on the focus at its ends, typing and editing, an item grid in two dimensions with its tooltip, themes, back;
+  - ae_story (7): branching choices, conditions, `<<stop>>` and jumps, conditional choices, expressions, errors with their lines, quests and the journal, tagged lines translated;
+  - ae_game (4): the stack, settings with defaults and added fields, saves brought up from version 1 (enums whole), strings with fallbacks;
+  - night garden (21, from 17): the controls screen on `ae_ui`, Wren's quest from the script with the journal written, the pause menu and journal by keys, the title loading a save (quest, wolf, health, journal, variables, place), settings switching to French, the French table complete with Wren's first line in French;
+  - the gallery driven by keys.
+
+  **Lessons:**
+  - `Rect::right` and `bottom` are inclusive (a first cut drew one cell off).
+  - `fill` replaces the background (an unfocused text field punched a hole in its panel); widgets now print over what's there.
+  - Full-block slider bars on adjacent rows ran together into one slab; the bars are now drawn as lines.
+  - A figure set by `Transform` alone keeps its old drawn place until the next physics step: at 1000 fps in tests that's many frames, hence `teleport`.
+
 **M10: Art and animation tools** (the old M4)
 - `ae_io`: the native `.aeg` format (layers + frames), REXPaint `.xp` import/export, txt/ANSI/PNG/GIF export.
 - An animation player API: play, loop, ping-pong, events.
