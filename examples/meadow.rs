@@ -424,11 +424,12 @@ impl Game for Meadow {
         ctx.set_backdrop(Some(layer));
         let Some(sc) = &self.scene else { return };
         let on = |b: bool| if b { "on" } else { "off" };
-        let hud = format!(
-            " meadow · [#fff]{}[/] fps · {}k glyph sprites · {} lights in view · [#fff]drag[/] orbit · \
-             [#fff]wheel[/] zoom · [#fff]w[/] wind [#8cf]{}[/] · [#fff]x[/] crosswind [#8cf]{}[/] · [#fff]g[/] grass [#8cf]{}[/] · [#fff]k[/] grass budget [#8cf]{}[/] · \
-             [#fff]l[/] small lights [#8cf]{}[/] · [#fff]e[/] shockwave · [#fff]p[/] stone · [#fff]r[/] resolution [#8cf]{}[/] · [#fff]b[/] bloom [#8cf]{}[/] · \
-             [#fff]f[/] fog [#8cf]{}[/] · [#fff]space[/] pause · [#fff]q[/] quit ",
+        // Two lines (the window is about 150 cells wide): what's going on
+        // first, then the keys.
+        let status = format!(
+            " meadow · [#fff]{}[/] fps · {}k sprites · {} lights · wind [#8cf]{}[/] · \
+             cross [#8cf]{}[/] · grass [#8cf]{}[/] [#8cf]{}[/] · small lights [#8cf]{}[/] · \
+             res [#8cf]{}[/] · bloom [#8cf]{}[/] · fog [#8cf]{}[/]",
             ctx.fps().round(),
             sc.r.stats.sprites / 1000,
             sc.r.stats.point_lights,
@@ -447,9 +448,13 @@ impl Game for Meadow {
             on(self.bloom),
             on(self.fog),
         );
-        let bar = Rect::new(0, 0, s.width(), 1);
+        let keys = " [#fff]drag[/] orbit · [#fff]wheel[/] zoom · [#fff]w[/] wind · [#fff]x[/] cross · [#fff]g[/] grass · \
+                    [#fff]k[/] budget · [#fff]l[/] lights · [#fff]e[/] shockwave · [#fff]p[/] stone · [#fff]r[/] res · \
+                    [#fff]b[/] bloom · [#fff]f[/] fog · [#fff]space[/] pause · [#fff]q[/] quit";
+        let bar = Rect::new(0, 0, s.width(), 2);
         s.fill(bar, Cell::new(' ', Rgba::WHITE, Rgba::new(0, 0, 0, 160)));
-        s.print_markup(pt(1, 0), &hud, rgb(170, 180, 200), Rgba::TRANSPARENT);
+        s.print_markup(pt(1, 0), &status, rgb(170, 180, 200), Rgba::TRANSPARENT);
+        s.print_markup(pt(1, 1), keys, rgb(130, 140, 160), Rgba::TRANSPARENT);
     }
 }
 
@@ -467,6 +472,8 @@ impl Meadow {
         };
         if letters {
             r.fine_letters = fine;
+            // (Grid letters: last frame's cells, the CPU never waits.)
+            r.pipelined_letters = true;
             r.fit_hybrid(view, px);
         } else {
             r.fit_pixels(view, px);

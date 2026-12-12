@@ -411,3 +411,34 @@ fn letters_keep_the_material_hue() {
     assert!(own.z > 0.8 && own.y > 0.8, "grey with the material's hue: {own}");
     assert_eq!(lit_text, own_text, "the same letters");
 }
+
+/// Pipelined grid letters: each frame's grid gets the frame before's
+/// cells (nothing on the first), the same ones the plain path gives.
+#[test]
+fn pipelined_letters_arrive_a_frame_later() {
+    let Ok(ctx) = headless_context() else { return };
+    let shoot = |pipelined: bool| {
+        let mut g = Gpu3D::with_context(&ctx).unwrap();
+        g.camera = Camera3D::looking_at(Vec3::new(2.0, 1.5, 3.0), Vec3::ZERO, 50.0);
+        g.pipelined_letters = pipelined;
+        let view = Rect::new(0, 0, 40, 20);
+        g.fit_hybrid(view, (400, 300));
+        let cube = g.upload(&Mesh::cube(1.5));
+        let mut texts = Vec::new();
+        // Frame k: the cube moved k steps to the right.
+        for k in 0..3 {
+            g.begin(Vec3::ZERO);
+            g.draw(cube, Mat4::from_translation(Vec3::X * 0.4 * k as f32), &Material::color(Vec3::splat(0.6)));
+            let mut grid = Grid::new(40, 20);
+            grid.fill(view, Cell::TRANSPARENT);
+            g.render_hybrid(&mut grid, &Style::letters()).unwrap();
+            texts.push(grid.to_text());
+        }
+        texts
+    };
+    let (now, late) = (shoot(false), shoot(true));
+    assert!(late[0].trim().is_empty(), "nothing on the first frame");
+    assert_ne!(now[0], now[1], "the cube moved");
+    assert_eq!(late[1], now[0], "the second frame shows the first's cells");
+    assert_eq!(late[2], now[1]);
+}

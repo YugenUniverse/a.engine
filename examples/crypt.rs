@@ -641,6 +641,10 @@ struct Look3D {
     /// Fine letters on the creatures.
     body_letters: SurfaceGlyphs,
     orbit: Orbit,
+    /// Changing view (2.5D and free) or turning the 2.5D view, the camera
+    /// eases from the last one drawn (and when) instead of cutting.
+    blend: aengine::raster::CameraBlend,
+    drawn: Option<(aengine::raster::Camera3D, f32)>,
     hero: Figure,
     goblin: Figure,
     rat: Figure,
@@ -767,6 +771,8 @@ impl Look3D {
             stone,
             water,
             orbit: Orbit { distance: 13.0, yaw: 0.3, pitch: -0.95, ..Orbit::default() },
+            blend: aengine::raster::CameraBlend::new(0.5),
+            drawn: None,
             hero: Figure::new(
                 &mut r,
                 Humanoid {
@@ -1128,9 +1134,17 @@ impl Crypt {
             look.orbit.apply(&mut r.camera);
             r.camera.projection = look.perspective;
         }
+        let now = self.sim.time().elapsed() as f32;
+        if look.blend.active() {
+            let dt = look.drawn.map_or(0.0, |(_, t)| (now - t).max(0.0));
+            r.camera = look.blend.apply(r.camera, look.orbit.target, dt);
+        }
+        look.drawn = Some((r.camera, now));
         let toward = (self.view == View::Top).then(|| turn_dir(pt(0, 1), self.quarter));
         cut_walls(&mut self.sim.world, Some(me), toward);
         r.fine_letters = self.fine;
+        // (Grid letters: last frame's cells, the CPU never waits.)
+        r.pipelined_letters = true;
         match px {
             Some(px) => r.fit_hybrid_in(view, (s.width(), s.height()), px),
             None => r.fit(view, look.style.mode.sub(), cell_aspect),
@@ -1346,7 +1360,18 @@ impl Game for Crypt {
         self.cam.set_view(map_rect.inset(1));
         self.sim.world.resource_mut::<GridParticles>().particles.aspect = ctx.cell_aspect() * 2.0;
 
+        // (From the last 3D camera drawn: into the free view, or a turn.)
+        let ease = |look: &mut Option<Look3D>| {
+            if let Some(l) = look.as_mut()
+                && let Some((was, _)) = l.drawn
+            {
+                l.blend.start(was);
+            }
+        };
         if ctx.pressed(Key::Char('v')) {
+            if self.view == View::Top {
+                ease(&mut self.look);
+            }
             let next = match self.view {
                 View::Art => View::Grid,
                 View::Grid => View::Top,
@@ -1373,9 +1398,11 @@ impl Game for Crypt {
         }
         if self.view == View::Top {
             if ctx.pressed(Key::Char('z')) {
+                ease(&mut self.look);
                 self.quarter = (self.quarter + 3) % 4;
             }
             if ctx.pressed(Key::Char('x')) {
+                ease(&mut self.look);
                 self.quarter = (self.quarter + 1) % 4;
             }
         }

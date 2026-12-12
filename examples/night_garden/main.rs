@@ -1321,6 +1321,11 @@ struct Garden {
     /// a swing takes it back). Off at the start: it stands where it's put.
     trail: bool,
     cinematic: bool,
+    /// Changing view, the camera eases from the last one drawn (`drawn`,
+    /// at game time `drawn_t`) instead of cutting.
+    blend: aengine::raster::CameraBlend,
+    drawn: Option<aengine::raster::Camera3D>,
+    drawn_t: f32,
     shot: usize,
     /// When the cinematic last changed shot.
     shot_t: f32,
@@ -1562,6 +1567,9 @@ impl Garden {
             screen: None,
             trail: false,
             cinematic: false,
+            blend: Default::default(),
+            drawn: None,
+            drawn_t: 0.0,
             shot: 1,
             shot_t: 0.0,
             lift: 0.0,
@@ -1951,7 +1959,8 @@ impl Garden {
         if let Some(c) = at(wren + Vec3::Y * 1.85) {
             s.print(pt(c.x - 2, c.y - 1), "Wren", rgb(245, 205, 130), Rgba::BLACK);
             if self.talk.is_none() && self.hero.up() && self.figure.pos.distance(wren) < TALK_RANGE {
-                s.print_markup(pt(c.x - 4, c.y), "[#fff]t[/] talk", pale, Rgba::BLACK);
+                let talk = format!("[#fff]{}[/] talk", self.input.hint("play", Act::Talk, false));
+                s.print_markup(pt(c.x - 4, c.y), &talk, pale, Rgba::BLACK);
             }
         }
         if let Some(w) = &self.wolf
@@ -2216,6 +2225,9 @@ impl Game for Garden {
             self.paused = !self.paused;
         }
         if self.input.pressed(ctx, Act::View) {
+            if let Some(was) = self.drawn {
+                self.blend.start(was);
+            }
             self.view = self.view.next();
             match self.view {
                 // Looking the way the follow camera looked, level.
@@ -2327,24 +2339,44 @@ impl Game for Garden {
             sc.r.stats.sprites / 1000,
             sc.r.stats.point_lights,
         );
+        // (The actions' keys as bound now: a rebinding shows here.)
+        let k = |a| self.input.hint("play", a, false);
+        let walk: Vec<String> = [Act::Forward, Act::Left, Act::Back, Act::Right].map(k).into();
+        let walk = if walk.iter().all(|w| w.len() == 1) { walk.concat() } else { walk.join(" ") };
+        // (Three lines, each within the window's ~160 columns: what's
+        // going on, the play keys, the look's switches.)
         let keys = format!(
-            " [#fff]arrows/wasd[/] walk · [#fff]o[/] trail · [#fff]v[/] view · [#fff]z x[/] turn · [#fff]1 2 3[/] shot · [#fff]c[/] cinematic [#8cf]{}[/] · \
-             [#fff]drag[/] orbit · [#fff]wheel[/] zoom · [#fff]r[/] resolution · [#fff]g[/] grass [#8cf]{}[/] · \
-             [#fff]b[/] bloom [#8cf]{}[/] · [#fff]f[/] fog [#8cf]{}[/] · [#fff]space[/] jump · [#fff]e[/] swing · [#fff]t[/] talk · [#fff]p[/] pause · [#fff]k[/] controls · [#fff]q[/] quit ",
+            " [#fff]{walk}[/] walk · [#fff]{}[/] jump · [#fff]{}[/] swing · [#fff]{}[/] talk · [#fff]{}[/] trail · [#fff]{}[/] view · \
+             [#fff]{} {}[/] turn · [#fff]drag/wheel[/] camera · [#fff]{}[/] pause · [#fff]{}[/] controls · [#fff]{}[/] quit",
+            k(Act::Jump),
+            k(Act::Attack),
+            k(Act::Talk),
+            k(Act::Trail),
+            k(Act::View),
+            k(Act::LookLeft),
+            k(Act::LookRight),
+            k(Act::Pause),
+            k(Act::Controls),
+            k(Act::Quit),
+        );
+        let look = format!(
+            " [#fff]1 2 3[/] shot · [#fff]c[/] cinematic [#8cf]{}[/] · [#fff]r[/] resolution · [#fff]g[/] grass [#8cf]{}[/] · \
+             [#fff]b[/] bloom [#8cf]{}[/] · [#fff]f[/] fog [#8cf]{}[/]",
             on(self.cinematic),
             on(self.grass_on),
             on(self.bloom),
             on(self.fog),
         );
-        let bar = Rect::new(0, 0, s.width(), 2);
+        let bar = Rect::new(0, 0, s.width(), 3);
         s.fill(bar, Cell::new(' ', Rgba::WHITE, Rgba::new(0, 0, 0, 160)));
         s.print_markup(pt(1, 0), &status, rgb(170, 180, 200), Rgba::TRANSPARENT);
         s.print_markup(pt(1, 1), &keys, rgb(140, 150, 170), Rgba::TRANSPARENT);
+        s.print_markup(pt(1, 2), &look, rgb(120, 130, 150), Rgba::TRANSPARENT);
         if let Some((text, at, failed)) = &self.shader_note
             && (*failed || self.t - at < 3.0)
         {
             let bg = if *failed { Rgba::new(120, 25, 25, 220) } else { Rgba::new(30, 60, 90, 200) };
-            s.print(pt(1, 2), &format!(" {text} "), Rgba::WHITE, bg);
+            s.print(pt(1, 3), &format!(" {text} "), Rgba::WHITE, bg);
         }
         self.labels(s, view);
         // The quest, at the foot (and what the wolf is up to, once it's out).
@@ -2409,6 +2441,20 @@ impl Garden {
                 (d, (d * 0.7).max(10.0), (d * 0.8).max(7.0))
             }
         };
+        // Just after a change of view: eased in from the last view (fog
+        // and grass moved by as much as the camera stands off from where
+        // the new view has it).
+        let (fog_start, grass_near) = if self.blend.active() {
+            let focus = self.figure.pos + Vec3::Y * 0.9;
+            let rig = r.camera.position.distance(focus);
+            r.camera = self.blend.apply(r.camera, focus, (self.t - self.drawn_t).max(0.0));
+            let off = r.camera.position.distance(focus) - rig;
+            (fog_start + off, grass_near + off)
+        } else {
+            (fog_start, grass_near)
+        };
+        self.drawn = Some(r.camera);
+        self.drawn_t = self.t;
         r.camera = r.camera.turned(self.shake.rotation());
         r.render_scale = match self.scale {
             None => self.auto.scale(),
@@ -3521,6 +3567,17 @@ mod tests {
         if let Ok(v) = std::env::var("NG_SEP") {
             g.style.separation = v.parse().unwrap();
         }
+        let view = Rect::new(0, 0, 160, 50);
+        // `NG_BLEND=n`: from the follow view into `NG_VIEW`, shot after n
+        // frames of the blend (48 frames = all of it).
+        let frames = match std::env::var("NG_BLEND") {
+            Ok(n) => {
+                let _ = g.render(&mut Grid::new(view.w, view.h), view, (1480, 900));
+                g.blend.start(g.drawn.unwrap());
+                n.parse().unwrap()
+            }
+            Err(_) => 20,
+        };
         // `NG_VIEW`: eyes (looking `NG_YAW`), iso (turned `NG_TURN`
         // quarters), or fly (at `NG_T` seconds).
         match std::env::var("NG_VIEW").as_deref() {
@@ -3542,10 +3599,9 @@ mod tests {
             }
             _ => {}
         }
-        let view = Rect::new(0, 0, 160, 50);
-        for _ in 0..20 {
-            let _ = g.render(&mut Grid::new(view.w, view.h), view, (1480, 900));
+        for _ in 0..frames {
             g.t += 1.0 / 60.0;
+            let _ = g.render(&mut Grid::new(view.w, view.h), view, (1480, 900));
         }
         let sc = g.scene.as_ref().unwrap();
         sc.r.wait();

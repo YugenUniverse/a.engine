@@ -459,6 +459,11 @@ pub struct Gpu3D {
     /// and models get more letters. The finer letters keep the grid's
     /// cell shape; the render is at least 2×4 pixels per letter.
     pub fine_letters: u32,
+    /// Grid letters (`fine_letters` 1): fill the grid with last frame's
+    /// cells, read while this frame renders, so the CPU never waits for
+    /// the GPU (one frame later on screen). Off: this frame's, waited for
+    /// (tests, stills).
+    pub pipelined_letters: bool,
     /// The finer letter grid of this fit (columns, rows), when on.
     fine_grid: Option<(u32, u32)>,
     letters_pass: LettersPass,
@@ -875,6 +880,7 @@ impl Gpu3D {
             metered_at: None,
             place: None,
             fine_letters: 1,
+            pipelined_letters: false,
             fine_grid: None,
             letter_glyphs: None,
             targets_gen: 0,
@@ -1725,7 +1731,9 @@ impl Gpu3D {
         let layer = layer.clone();
         self.queue.submit([encoder.finish()]);
         if self.fine_grid.is_none() {
+            self.ascii.pipelined = self.pipelined_letters;
             self.ascii.apply(&self.device, n, grid, self.view, style)?;
+            self.ascii.pipelined = false;
         }
         Ok(layer)
     }

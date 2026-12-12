@@ -454,6 +454,43 @@ mod tests {
     use super::*;
     use glam::Vec2;
 
+    /// A blend starts at the old camera, ends exactly at the new one, and
+    /// keeps the focus in view on the way (perspective to isometric too:
+    /// the focus stays in the middle, and things around it come out about
+    /// where the isometric view puts them just before it takes over).
+    #[test]
+    fn a_blend_eases_from_one_rig_to_the_next() {
+        let focus = Vec3::new(1.0, 0.0, -2.0);
+        let follow = Camera3D::looking_at(focus + Vec3::new(0.0, 1.5, 4.0), focus, 60.0);
+        let mut iso = Isometric::default();
+        iso.track(focus);
+        iso.snap();
+        let mut ortho = Camera3D::default();
+        iso.apply(&mut ortho);
+        let mut blend = CameraBlend::default();
+        blend.start(follow);
+        let first = blend.apply(ortho, focus, 0.0);
+        assert!(first.position.distance(follow.position) < 1e-4, "starts where it was");
+        let mut last = first;
+        for _ in 0..30 {
+            last = blend.apply(ortho, focus, 1.0 / 60.0);
+            let p = last.project(focus, 1.0).expect("the focus stays in front");
+            assert!(p.x.abs() < 0.05 && p.y.abs() < 0.05, "and in the middle: {p}");
+        }
+        assert!(blend.active());
+        // Nearly there: a point beside the focus lands about where the
+        // isometric view puts it.
+        let side = focus + Vec3::new(1.0, 0.5, 0.0);
+        let near = blend_cameras(&follow, &ortho, 0.999, focus).project(side, 1.0).unwrap();
+        let end = ortho.project(side, 1.0).unwrap();
+        assert!(near.truncate().distance(end.truncate()) < 0.03, "{near} vs {end}");
+        for _ in 0..60 {
+            last = blend.apply(ortho, focus, 1.0 / 60.0);
+        }
+        assert!(!blend.active());
+        assert_eq!(last, ortho, "ends exactly at the new camera");
+    }
+
     #[test]
     fn roll_tilts_the_picture_and_nothing_else() {
         let mut cam = Camera3D::looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 60.0);
@@ -635,4 +672,110 @@ mod tests {
         assert!(wrap.distance(ring[0]) < 1e-3, "{wrap}");
         assert!(path.sample(33.0).unwrap().position.distance(path.sample(1.0).unwrap().position) < 1e-3);
     }
+}
+
+/// A cross-fade between two cameras (a change of rig: follow to first
+/// person, to isometric, to a cinematic path), instead of a cut. Call
+/// [`start`](CameraBlend::start) with the camera as it was when the rig
+/// changes, then pass every frame's camera from the new rig through
+/// [`apply`](CameraBlend::apply): it eases from the old view to the new
+/// one over `duration` (the new rig keeps moving meanwhile).
+///
+/// Perspective to perspective blends position, turn and field of view.
+/// An orthographic end is stood in for by a narrow perspective camera far
+/// back along its view, framing the same height at the focus (what both
+/// look at), and swapped for the real one when the blend ends: the
+/// picture flattens into the isometric view, with no visible step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraBlend {
+    pub duration: f32,
+    from: Option<Camera3D>,
+    t: f32,
+}
+
+impl Default for CameraBlend {
+    fn default() -> Self {
+        Self { duration: 0.8, from: None, t: 0.0 }
+    }
+}
+
+impl CameraBlend {
+    /// One that takes `duration` seconds (0.8 by default).
+    pub fn new(duration: f32) -> Self {
+        Self { duration, ..Self::default() }
+    }
+
+    /// Begin a blend away from `was` (the camera last drawn).
+    pub fn start(&mut self, was: Camera3D) {
+        self.from = Some(was);
+        self.t = 0.0;
+    }
+
+    /// Blending now.
+    pub fn active(&self) -> bool {
+        self.from.is_some()
+    }
+
+    /// This frame's camera: `to` (the new rig's), eased in from the old
+    /// view; `focus` is the point both look at (for an orthographic end).
+    pub fn apply(&mut self, to: Camera3D, focus: Vec3, dt: f32) -> Camera3D {
+        let Some(from) = self.from else { return to };
+        self.t += dt.max(0.0);
+        let k = (self.t / self.duration.max(1e-3)).min(1.0);
+        if k >= 1.0 {
+            self.from = None;
+            return to;
+        }
+        blend_cameras(&from, &to, k * k * (3.0 - 2.0 * k), focus)
+    }
+}
+
+/// `a` to `b` by `k` (0..1), both looking at about `focus`. See
+/// [`CameraBlend`].
+pub fn blend_cameras(a: &Camera3D, b: &Camera3D, k: f32, focus: Vec3) -> Camera3D {
+    // An orthographic camera as a narrow perspective one far back.
+    const NARROW: f32 = 0.12;
+    let as_perspective = |c: &Camera3D| match c.projection {
+        Projection::Perspective { .. } => *c,
+        Projection::Orthographic { height } => {
+            let back = height / (2.0 * (NARROW / 2.0).tan());
+            let d = (focus - c.position).dot(c.forward()).max(0.0);
+            Camera3D {
+                position: c.position + c.forward() * (d - back),
+                projection: Projection::Perspective { fov_y: NARROW },
+                far: c.far + back,
+                ..*c
+            }
+        }
+    };
+    let (a, b) = (as_perspective(a), as_perspective(b));
+    let fov = |c: &Camera3D| match c.projection {
+        Projection::Perspective { fov_y } => fov_y,
+        Projection::Orthographic { .. } => NARROW,
+    };
+    let mut yaw = (b.yaw - a.yaw).rem_euclid(TAU);
+    if yaw > PI {
+        yaw -= TAU;
+    }
+    let lerp = |x: f32, y: f32| x + (y - x) * k;
+    // Round the focus: each camera as a distance along its view and where
+    // that lands beside the focus (its aim), so the focus stays in the
+    // picture all the way (blending positions alone swings it out).
+    let frame = |c: &Camera3D| {
+        let d = (focus - c.position).dot(c.forward()).max(0.05);
+        (d, c.position + c.forward() * d - focus)
+    };
+    let ((da, aim_a), (db, aim_b)) = (frame(&a), frame(&b));
+    let mut cam = Camera3D {
+        position: Vec3::ZERO,
+        yaw: a.yaw + yaw * k,
+        pitch: lerp(a.pitch, b.pitch),
+        roll: lerp(a.roll, b.roll),
+        projection: Projection::Perspective { fov_y: lerp(fov(&a), fov(&b)) },
+        near: lerp(a.near, b.near),
+        far: lerp(a.far, b.far),
+    };
+    let d = (da.ln() + (db.ln() - da.ln()) * k).exp();
+    cam.position = focus + aim_a.lerp(aim_b, k) - cam.forward() * d;
+    cam
 }

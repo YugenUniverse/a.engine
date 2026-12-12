@@ -127,6 +127,16 @@ impl<A: Copy + PartialEq> InputMap<A> {
             .collect()
     }
 
+    /// What to show in an on-screen hint for `a` in `context` ("t",
+    /// "space", "right click"): the first key or mouse button bound to it,
+    /// or with `pad` the first pad button or stick; "?" if none. Hints
+    /// built from this follow a rebinding.
+    pub fn hint(&self, context: &str, a: A, pad: bool) -> String {
+        let all = self.bindings(context, a);
+        let wanted = |b: &Binding| matches!(b, Binding::Pad(_) | Binding::Axis(..)) == pad;
+        all.iter().find(|b| wanted(b)).or(all.first()).map_or_else(|| "?".into(), |b| b.short())
+    }
+
     /// The bindings heard now for `a`: from the top active context down,
     /// stopping below one that blocks.
     fn live(&self, a: A) -> impl Iterator<Item = Binding> + '_ {
@@ -387,6 +397,30 @@ const KEY_NAMES: [(Key, &str); 16] = [
     (Key::Delete, "delete"),
 ];
 
+impl Binding {
+    /// A short name for hints: the key or button alone ("t", "space",
+    /// "right click", "wheel up", "pad south", "left stick").
+    pub fn short(&self) -> String {
+        let full = self.to_string();
+        let (kind, name) = full.split_once(':').unwrap_or(("", full.as_str()));
+        match (kind, self) {
+            ("key", _) => name.to_string(),
+            ("mouse", _) => format!("{name} click"),
+            ("scroll", _) => format!("wheel {name}"),
+            ("pad", _) => format!("pad {name}"),
+            (_, Binding::Axis(a, _)) => {
+                let n = AXIS_NAMES.iter().find(|(x, _)| x == a).map_or("?", |p| p.1);
+                match n.split_once('_') {
+                    Some((side, "trigger")) => format!("{side} trigger"),
+                    Some((side, _)) => format!("{side} stick"),
+                    None => n.to_string(),
+                }
+            }
+            _ => full,
+        }
+    }
+}
+
 impl std::fmt::Display for Binding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
@@ -610,5 +644,24 @@ mod tests {
         assert_eq!(fresh.save(), before);
         fresh.load("# mine\nplay.jump = key:x  # x to jump\n").unwrap();
         assert_eq!(fresh.bindings("play", Act::Jump), [Binding::Key(Key::Char('x'))]);
+    }
+
+    /// Hints name the key bound, and follow a rebinding.
+    #[test]
+    fn hints_show_what_is_bound() {
+        let mut m = InputMap::new()
+            .context("play", false)
+            .context("menu", false)
+            .bind("play", Act::Jump, Binding::Key(Key::Char(' ')))
+            .bind("play", Act::Jump, Binding::Pad(PadButton::South))
+            .bind("play", Act::Back, Binding::Mouse(MouseButton::Right))
+            .bind("play", Act::Back, Binding::Axis(PadAxis::RightTrigger, true));
+        assert_eq!(m.hint("play", Act::Jump, false), "space");
+        assert_eq!(m.hint("play", Act::Jump, true), "pad south");
+        assert_eq!(m.hint("play", Act::Back, false), "right click");
+        assert_eq!(m.hint("play", Act::Back, true), "right trigger");
+        m.rebind("play", Act::Jump, Some(Binding::Key(Key::Char(' '))), Binding::Key(Key::Char('j')));
+        assert_eq!(m.hint("play", Act::Jump, false), "j");
+        assert_eq!(m.hint("menu", Act::Jump, false), "?");
     }
 }

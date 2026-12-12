@@ -69,10 +69,20 @@ pub struct AsciiPass {
     /// Glyph shape data for the last glyph set (by pointer and size).
     glyph_cache: Option<((usize, usize), Vec<f32>)>,
     cells: wgpu::Buffer,
-    readback: wgpu::Buffer,
+    /// Two readback buffers, taken in turn (`slot` is this frame's), and
+    /// how many cells each holds still to be read.
+    readback: [wgpu::Buffer; 2],
+    slot: usize,
+    pending: [Option<usize>; 2],
+    /// Set when each one's map has completed.
+    mapped: [std::sync::Arc<std::sync::atomic::AtomicBool>; 2],
     cells_cap: usize,
     /// Copy the cells for `apply` (off when they are drawn on the GPU).
     pub read_back: bool,
+    /// `apply` writes last frame's cells, read while this frame renders,
+    /// instead of waiting for this frame's: the CPU never stalls on the
+    /// GPU, for one frame of delay in the grid (and nothing on the first).
+    pub pipelined: bool,
     /// What the cell buffer's memory was made under (grid size, mode, ramp
     /// and glyph count); `None` = no usable memory.
     memory: Option<(u32, u32, usize, usize, u32)>,
@@ -180,12 +190,11 @@ impl AsciiPass {
             glyph_cache: None,
             read_back: true,
             cells: storage_buf(device, "ae ascii cells", 16, wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::VERTEX),
-            readback: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ae ascii readback"),
-                size: 16,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            }),
+            readback: [readback_buf(device, 16), readback_buf(device, 16)],
+            slot: 0,
+            pending: [None; 2],
+            mapped: Default::default(),
+            pipelined: false,
             cells_cap: 1,
             memory: None,
         }
@@ -330,12 +339,8 @@ impl AsciiPass {
             let bytes = self.cells_cap * std::mem::size_of::<CellOut>();
             self.cells =
                 storage_buf(device, "ae ascii cells", bytes, wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::VERTEX);
-            self.readback = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ae ascii readback"),
-                size: bytes as u64,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
+            self.readback = [readback_buf(device, bytes as u64), readback_buf(device, bytes as u64)];
+            self.pending = [None; 2];
         }
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ae ascii"),
@@ -377,7 +382,11 @@ impl AsciiPass {
         }
         if self.read_back {
             let bytes = (n * std::mem::size_of::<CellOut>()) as u64;
-            encoder.copy_buffer_to_buffer(&self.cells, 0, &self.readback, 0, bytes);
+            // (Still mapped from a pipelined frame never read: let it go.)
+            if self.pending[self.slot].take().is_some() {
+                self.readback[self.slot].unmap();
+            }
+            encoder.copy_buffer_to_buffer(&self.cells, 0, &self.readback[self.slot], 0, bytes);
         }
         n
     }
@@ -406,9 +415,10 @@ impl AsciiPass {
         &self.cells
     }
 
-    /// After submit: read the cells and write them into `grid` at `view`.
+    /// After submit: read the cells and write them into `grid` at `view`
+    /// (with `pipelined`, last frame's).
     pub fn apply(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         n: usize,
         grid: &mut Grid,
@@ -418,14 +428,43 @@ impl AsciiPass {
         if let Background::Solid(bg) = style.background {
             grid.fill(view, Cell::new(' ', Rgba::WHITE, bg));
         }
-        if n == 0 {
-            return Ok(());
-        }
+        let this = self.slot;
+        let (read, n) = if self.pipelined {
+            // This frame's copy is mapped when the GPU gets to it; last
+            // frame's was asked for then and is ready (or nearly) now.
+            if n > 0 {
+                let bytes = (n * std::mem::size_of::<CellOut>()) as u64;
+                let done = self.mapped[this].clone();
+                done.store(false, std::sync::atomic::Ordering::Release);
+                self.readback[this].map_async(wgpu::MapMode::Read, ..bytes, move |_| {
+                    done.store(true, std::sync::atomic::Ordering::Release)
+                });
+                self.pending[this] = Some(n);
+            }
+            self.slot = 1 - this;
+            let last = 1 - this;
+            let Some(m) = self.pending[last].take() else { return Ok(()) };
+            // Wait only for last frame's copy (normally done): not for the
+            // frame just submitted, as a full wait would.
+            while !self.mapped[last].load(std::sync::atomic::Ordering::Acquire) {
+                device.poll(wgpu::PollType::Poll).map_err(|e| e.to_string())?;
+                if !self.mapped[last].load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            }
+            (last, m)
+        } else {
+            if n == 0 {
+                return Ok(());
+            }
+            let bytes = (n * std::mem::size_of::<CellOut>()) as u64;
+            self.readback[this].map_async(wgpu::MapMode::Read, ..bytes, |_| {});
+            device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+            (this, n)
+        };
         let bytes = (n * std::mem::size_of::<CellOut>()) as u64;
-        self.readback.map_async(wgpu::MapMode::Read, ..bytes, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
         {
-            let data = self.readback.get_mapped_range(..bytes).map_err(|e| e.to_string())?;
+            let data = self.readback[read].get_mapped_range(..bytes).map_err(|e| e.to_string())?;
             let cells: &[CellOut] = bytemuck::cast_slice(&data);
             let cols = view.w.max(1) as usize;
             let unpack = |v: u32| Rgba::new(v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8);
@@ -439,7 +478,16 @@ impl AsciiPass {
                 }
             }
         }
-        self.readback.unmap();
+        self.readback[read].unmap();
         Ok(())
     }
+}
+
+fn readback_buf(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ae ascii readback"),
+        size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    })
 }

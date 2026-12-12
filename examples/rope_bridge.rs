@@ -398,7 +398,7 @@ impl Game for Bridge {
             }
         }
         // Bodies: every cell whose middle is inside the shape.
-        for t in &self.things {
+        for (n, t) in self.things.iter().enumerate() {
             let Some(tr) = self.sim.world.get::<Transform>(t.entity) else { continue };
             let (c, a) = (tr.translation.truncate(), angle_of(tr.rotation));
             let reach = match &t.shape {
@@ -443,8 +443,18 @@ impl Game for Bridge {
                                 Shape::Rect(h) => *h,
                                 _ => Vec2::splat(0.4),
                             };
-                            let rim = q.x.abs() > h.x - 1.0 / view.sx || q.y.abs() > h.y - 1.0 / view.sy;
-                            (if rim { '#' } else { 'x' }, (190.0, 140.0, 80.0))
+                            // A frame of darker boards round each crate, and
+                            // each its own wood: side by side they read as
+                            // two (`|x||x|`), not one block of `#`.
+                            let side = q.x.abs() > h.x - 1.0 / view.sx;
+                            let lid = q.y.abs() > h.y - 1.0 / view.sy;
+                            let wood = [(190.0, 140.0, 80.0), (160.0, 118.0, 72.0), (205.0, 165.0, 105.0)][n % 3];
+                            match (side, lid) {
+                                (true, true) => ('+', (wood.0 * 0.6, wood.1 * 0.6, wood.2 * 0.6)),
+                                (true, false) => ('|', (wood.0 * 0.6, wood.1 * 0.6, wood.2 * 0.6)),
+                                (false, true) => ('-', (wood.0 * 0.6, wood.1 * 0.6, wood.2 * 0.6)),
+                                _ => ('x', wood),
+                            }
                         }
                         Look::Iron => ('@', (120.0, 125.0, 135.0)),
                         Look::Lantern => ('*', (255.0, 210.0, 120.0)),

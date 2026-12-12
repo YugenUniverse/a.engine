@@ -1108,6 +1108,8 @@ impl Caravan {
         };
         if letters {
             r.fine_letters = self.fine;
+            // (Grid letters: last frame's cells, the CPU never waits.)
+            r.pipelined_letters = true;
             r.fit_hybrid(view, px);
         } else {
             r.fit_pixels(view, px);

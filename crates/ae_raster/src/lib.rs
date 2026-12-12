@@ -22,7 +22,7 @@ pub mod texture;
 
 pub use ascii::{AutoExposure, Background, ColorStyle, Glow, GlyphSet, History, Mode, Stability, Style};
 pub use camera::{Camera3D, FlyCam, Follow, Orbit, Projection, Ray};
-pub use camera_rigs::{CameraPath, FirstPerson, Isometric, ShotKey};
+pub use camera_rigs::{CameraBlend, CameraPath, FirstPerson, Isometric, ShotKey, blend_cameras};
 pub use glam;
 pub use lighting::{Fog, Shadow, ShadowMap};
 pub use mesh::{Mesh, Vertex};

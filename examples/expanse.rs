@@ -207,6 +207,8 @@ struct Expanse {
     letters: bool,
     /// Letters across each grid cell when `letters` is on (1 or 2).
     fine: u32,
+    /// Grid letters from last frame's cells (the CPU never waits).
+    pipelined: bool,
     style: aengine::raster::Style,
     scene: Option<Scene>,
     error: Option<String>,
@@ -229,6 +231,7 @@ impl Expanse {
         Self {
             letters: true,
             fine: 2,
+            pipelined: true,
             style: aengine::raster::Style {
                 exposure: 1.0,
                 auto_exposure: Some(Default::default()),
@@ -415,6 +418,8 @@ impl Expanse {
         };
         if letters {
             r.fine_letters = self.fine;
+            // (Grid letters: last frame's cells, the CPU never waits.)
+            r.pipelined_letters = self.pipelined;
             r.fit_hybrid(view, px);
         } else {
             r.fit_pixels(view, px);
@@ -662,6 +667,7 @@ mod bench {
         for (name, cull, letters, fine) in [
             ("fine letters", true, true, 2),
             ("grid letters", true, true, 1),
+            ("grid waited", true, true, 1),
             ("painted", true, false, 1),
             ("no culling", false, true, 2),
         ] {
@@ -671,6 +677,7 @@ mod bench {
             let Some(mut e) = scene() else { return };
             e.scene.as_mut().unwrap().r.cull = cull;
             (e.letters, e.fine) = (letters, fine);
+            e.pipelined = name != "grid waited";
             // `AE_BENCH_RES`: an index into RESOLUTIONS (0 = 100%).
             e.resolution = Some(std::env::var("AE_BENCH_RES").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
             let view = Rect::new(0, 0, 240, 68);
