@@ -341,6 +341,29 @@ impl Contact {
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct ReportContacts;
 
+/// What a collider is made of, for the sounds of steps and knocks on it
+/// (`Surface::STONE`, or a game's own name). Untagged ground is the game's
+/// to decide (grass here, a path there: by where it is).
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Surface(pub &'static str);
+
+impl Surface {
+    pub const STONE: Surface = Surface("stone");
+    pub const WOOD: Surface = Surface("wood");
+    pub const METAL: Surface = Surface("metal");
+    pub const DIRT: Surface = Surface("dirt");
+    pub const GRASS: Surface = Surface("grass");
+    pub const WATER: Surface = Surface("water");
+}
+
+/// What's underfoot at `at`: the first solid thing a short ray down from
+/// just above meets (the entities in `skip` passed through: the walker
+/// itself), and its [`Surface`] if it has one.
+pub fn surface_under(world: &World, at: Vec3, skip: &[Entity]) -> Option<(Entity, Option<Surface>)> {
+    let hit = world.resource::<Physics>().ray(at + Vec3::Y * 0.3, Vec3::NEG_Y, 0.8, skip)?;
+    Some((hit.entity, world.get::<Surface>(hit.entity).copied()))
+}
+
 /// A walking character: a capsule `radius` wide and `height` tall, its
 /// `Transform` at its feet. Moved by [`CharacterMove`] each step.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]

@@ -43,14 +43,18 @@ pub const FADE: f32 = 2.2;
 
 /// The wolf as it's drawn: a dark coat, faint cold sheen, coal eyes.
 pub fn shade_wolf() -> Model {
-    Quadruped {
+    let mut m = Quadruped {
         fur: Vec3::new(0.1, 0.11, 0.16),
         belly: Vec3::new(0.16, 0.17, 0.22),
         skin: Vec3::new(0.08, 0.07, 0.09),
         eyes: Vec3::new(1.0, 0.35, 0.1),
         ..Quadruped::wolf()
     }
-    .build()
+    .build();
+    // (Its paws land on the walk and run: heard.)
+    m.mark_footsteps(clips::WALK);
+    m.mark_footsteps(clips::RUN);
+    m
 }
 
 /// What it's doing.
@@ -278,7 +282,8 @@ impl Wolf {
     }
 
     /// Animate for its velocity over the ground and what it's doing.
-    pub fn animate(&mut self, model: &Model, velocity: Vec3, dt: f32) {
+    /// Returns how many paws landed.
+    pub fn animate(&mut self, model: &Model, velocity: Vec3, dt: f32) -> usize {
         let v = Vec2::new(velocity.x, velocity.z);
         let speed = v.length();
         let now = self.player.current(0).map(|(c, _)| c);
@@ -311,7 +316,8 @@ impl Wolf {
             let k = 1.0 - (-dt * 7.0).exp();
             self.facing = (self.facing + (d - self.facing) * k).normalize_or(d);
         }
-        self.player.update(model, dt);
+        let step = self.player.update(model, dt);
+        step.events.iter().filter(|e| e.name == "footstep" && e.weight > 0.5).count()
     }
 }
 

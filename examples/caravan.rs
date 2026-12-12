@@ -270,6 +270,19 @@ fn footstep_dust(
     }
 }
 
+/// Where feet landed this frame, for the sound (read from the same
+/// animation events as the dust).
+#[derive(Resource, Default)]
+struct StepsHeard(Vec<Vec3>);
+
+fn footstep_sound(mut steps: MessageReader<AnimationEvent>, mut heard: ResMut<StepsHeard>) {
+    for step in steps.read() {
+        if let Some(at) = step.at.filter(|_| step.event.name == "footstep" && step.event.weight > 0.5) {
+            heard.0.push(at);
+        }
+    }
+}
+
 /// ASCII art as a grid: `rows` printed in `fg`, spaces left transparent,
 /// with `eyes` (char, color) recolored.
 fn art(rows: &[&str], fg: Rgba, eyes: (char, Rgba)) -> Grid {
@@ -500,6 +513,8 @@ struct Caravan {
     fly: Option<FlyCam>,
     /// A line for the status bar (after saving).
     notice: Option<String>,
+    /// What it sounds like (`None`: silent, as in the benchmark).
+    sound: Option<sound::CaravanSound>,
 }
 
 impl Caravan {
@@ -507,7 +522,8 @@ impl Caravan {
         let mut sim = Sim::new();
         sim.add_animation();
         sim.add_fixed(((drive, lead).chain(), roll, spin, swing));
-        sim.add_update((pace, flicker, footstep_dust));
+        sim.add_update((pace, flicker, footstep_dust, footstep_sound));
+        sim.world.insert_resource(StepsHeard::default());
         Self {
             letters: true,
             fine: 2,
@@ -535,6 +551,7 @@ impl Caravan {
             field: true,
             fly: None,
             notice: None,
+            sound: None,
         }
     }
 
@@ -1219,6 +1236,33 @@ impl Caravan {
         w.query_filtered::<Entity, With<Lantern>>().iter(w).next()
     }
 
+    /// The frame's sound: steps where the walker's feet landed, the cart
+    /// rumbling and creaking as fast as it goes, heard from the camera.
+    fn hear(&mut self, dt: f32) {
+        let steps = std::mem::take(&mut self.sim.world.resource_mut::<StepsHeard>().0);
+        let paused = self.sim.time().paused;
+        let cart = self.cart_position();
+        let speed = {
+            let w = &mut self.sim.world;
+            w.query::<&Cart>().iter(w).next().map_or(0.0, |c| c.speed)
+        };
+        let mut cam = aengine::raster::Camera3D::default();
+        match &self.fly {
+            Some(fly) => fly.apply(&mut cam),
+            None => self.orbit.apply(&mut cam),
+        }
+        let Some(snd) = &mut self.sound else { return };
+        let rotation = Quat::from_mat3(&aengine::raster::glam::Mat3::from_cols(cam.right(), cam.up(), -cam.forward()));
+        snd.update(
+            &steps,
+            cart,
+            if paused { 0.0 } else { speed },
+            cam.position,
+            rotation,
+            if paused { 0.0 } else { dt },
+        );
+    }
+
     fn cart_position(&mut self) -> Option<Vec3> {
         let w = &mut self.sim.world;
         w.query_filtered::<&GlobalTransform, With<Cart>>().iter(w).next().map(|g| g.translation())
@@ -1355,6 +1399,7 @@ impl Game for Caravan {
         if self.scene.is_some() {
             self.sim.frame(ctx.dt());
         }
+        self.hear(ctx.dt());
         // The camera follows what's drawn (interpolated), so it's as smooth.
         self.orbit.target = match self.follow.then(|| self.cart_position()).flatten() {
             Some(p) => p + Vec3::Y * 1.0,
@@ -1432,7 +1477,132 @@ impl Game for Caravan {
 fn main() -> std::io::Result<()> {
     let config =
         Config { title: "a.engine · caravan".into(), cols: 160, rows: 50, fit_window: true, ..Default::default() };
-    aengine::run(config, Caravan::new())
+    let mut caravan = Caravan::new();
+    match sound::CaravanSound::open() {
+        Ok(s) => caravan.sound = Some(s),
+        Err(e) => eprintln!("caravan: silent: {e}"),
+    }
+    aengine::run(config, caravan)
+}
+
+/// The caravan's sound: wind over the hills, the campfire, the windmill's
+/// sails creaking round, the cart rumbling on the road (its wood creaking,
+/// the lantern clinking), and the walker's steps on the dirt road (from
+/// the walk's animation events, through the ECS).
+mod sound {
+    use super::{CAMP, land_height};
+    use aengine::audio::synth::{self, Pass, Samples};
+    use aengine::audio::{Audio, Bus, Emitter, Sfx, Sound, Spatial};
+    use aengine::raster::glam::{Quat, Vec3};
+
+    const SOUNDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/sounds/kenney_rpg");
+
+    fn load(name: &str) -> Result<Sound, String> {
+        Sound::load(format!("{SOUNDS}/{name}.ogg"))
+    }
+
+    /// Wheels on a dirt road: a low rumble with the bumps of stones (a
+    /// seamless loop).
+    fn rumble(secs: f32, seed: u64) -> Samples {
+        let mut rng = synth::Rng::new(seed);
+        let mut v = synth::brown(secs + 0.5, &mut rng);
+        synth::filter(&mut v, Pass::Low, 260.0, 0.8);
+        let mut out = Samples::mono(v);
+        let mut t = 0.0;
+        while t < secs {
+            t += rng.range(0.08, 0.35);
+            let mut bump = synth::sine(0.08, |x| 70.0 - 200.0 * x);
+            synth::shape(&mut bump, synth::strike(0.002, 0.08));
+            out.mix(&Samples::mono(bump), t, rng.range(0.2, 0.6), rng.signed() * 0.3);
+        }
+        out.looped(0.5).normalized(0.6)
+    }
+
+    pub struct CaravanSound {
+        audio: Audio,
+        steps: Sfx,
+        creak: Sfx,
+        clink: Sfx,
+        cart: Emitter,
+        mill: Emitter,
+        _fire: Emitter,
+        rng: synth::Rng,
+        next_mill: f32,
+        next_cart: f32,
+    }
+
+    impl CaravanSound {
+        pub fn open() -> Result<Self, String> {
+            let mut audio = Audio::open()?;
+            let steps: Vec<Sound> = (0..10).map(|i| load(&format!("footstep0{i}"))).collect::<Result<_, _>>()?;
+            // The road's dirt: the recorded step muffled a little, over grit.
+            let dirt = steps.iter().enumerate().map(|(i, s)| {
+                let mut out = s.samples().filtered(|v| synth::filter(v, Pass::Low, 3000.0, 0.7));
+                out.scale(0.6);
+                out.mix(&synth::gravel_step(i as u64 + 50), 0.0, 0.6, 0.0);
+                out.normalized(0.7)
+            });
+            let steps = Sfx::made(dirt).vary(1.5, 2.0).gain(0.6);
+            let creak = Sfx::new(vec![load("creak1")?, load("creak2")?]).vary(2.0, 3.0).gain(0.5);
+            let clink = Sfx::new(vec![load("metalClick")?, load("metalLatch")?]).vary(2.0, 3.0).gain(0.25);
+            let wind = Sfx::one(Sound::from_samples(&synth::wind(14.0, 9)).looping());
+            audio.play(&wind, Bus::Ambience, 0.35, 0.0);
+            let fire = Sfx::one(Sound::from_samples(&synth::fire(7.0, 31)).looping()).gain(0.7);
+            let camp = CAMP + Vec3::Y * (land_height(CAMP.x, CAMP.z) + 0.3);
+            let mut _fire = audio.emitter(Bus::Ambience, camp, Spatial { near: 1.0, far: 18.0, ..Spatial::default() });
+            _fire.play(&fire);
+            let mill = audio.emitter(
+                Bus::Ambience,
+                Vec3::new(0.0, 4.0, 0.0),
+                Spatial { near: 2.0, far: 30.0, ..Spatial::default() },
+            );
+            let mut cart =
+                audio.emitter(Bus::Effects, Vec3::ZERO, Spatial { near: 1.5, far: 25.0, ..Spatial::default() });
+            cart.play(&Sfx::one(Sound::from_samples(&rumble(5.0, 3)).looping()));
+            cart.set_gain(0.0, 0.0);
+            Ok(Self {
+                audio,
+                steps,
+                creak,
+                clink,
+                cart,
+                mill,
+                _fire,
+                rng: synth::Rng::new(1),
+                next_mill: 2.0,
+                next_cart: 1.0,
+            })
+        }
+
+        pub fn update(&mut self, steps: &[Vec3], cart: Option<Vec3>, speed: f32, ear: Vec3, rotation: Quat, dt: f32) {
+            self.audio.set_listener(ear, rotation);
+            let near = Spatial { near: 1.0, far: 20.0, ..Spatial::default() };
+            for &at in steps {
+                self.audio.play_at(&self.steps, Bus::Effects, at, near, 0.0);
+            }
+            // The cart: rumbling as fast as it rolls; now and then its wood
+            // creaks or the lantern clinks on its hook.
+            if let Some(at) = cart {
+                self.cart.set_position(at + Vec3::Y * 0.4);
+            }
+            self.cart.set_gain((speed / 1.3).clamp(0.0, 1.5) * 0.8, 0.2);
+            self.next_cart -= dt * (speed / 1.3).min(2.0);
+            if self.next_cart <= 0.0 {
+                self.next_cart = self.rng.range(0.8, 3.0);
+                let sfx = if self.rng.unit() < 0.5 { &self.creak } else { &self.clink };
+                if let Some(at) = cart {
+                    self.audio.play_at(sfx, Bus::Effects, at + Vec3::Y * 0.8, near, 0.0);
+                }
+            }
+            // The windmill's sails creak round.
+            self.next_mill -= dt;
+            if self.next_mill <= 0.0 {
+                self.next_mill = self.rng.range(2.5, 5.0);
+                self.mill.play(&self.creak);
+            }
+            self.audio.update();
+        }
+    }
 }
 
 /// Where the frame goes: the scene headless at 1080p, the camera circling,
@@ -1472,6 +1642,25 @@ mod bench {
     /// The waymarkers came from their prefab file; the saved part of the
     /// scene saves and loads back the same; `l` puts back exactly what was
     /// there.
+    /// The walker's footsteps reach the sound through the ECS (the walk's
+    /// animation events), at its feet, about two a second at its pace.
+    #[test]
+    fn the_walker_is_heard() {
+        let Some(mut c) = scene() else { return };
+        let mut heard = 0;
+        for _ in 0..180 {
+            c.sim.frame(1.0 / 60.0);
+            let steps = std::mem::take(&mut c.sim.world.resource_mut::<StepsHeard>().0);
+            let w = &mut c.sim.world;
+            let walker = w.query_filtered::<&GlobalTransform, With<Walker>>().iter(w).next().unwrap().translation();
+            for p in &steps {
+                assert!(Vec2::new(p.x - walker.x, p.z - walker.z).length() < 0.8, "at its feet: {p} vs {walker}");
+            }
+            heard += steps.len();
+        }
+        assert!((4..=12).contains(&heard), "{heard} steps in 3 s");
+    }
+
     #[test]
     fn the_scene_saves_and_reloads() {
         let Some(mut c) = scene() else { return };

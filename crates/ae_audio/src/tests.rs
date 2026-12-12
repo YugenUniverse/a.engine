@@ -189,3 +189,29 @@ fn synth_cost() {
     time("growl 0.9 s", &|| synth::growl(0.9, 1));
     time("chime 2.5 s", &|| synth::chime(880.0, 2.5));
 }
+
+#[test]
+fn footsteps_by_surface_and_knocks_by_speed() {
+    let steps = Footsteps::new()
+        .with("grass", Sfx::made([synth::grass_step(1)]))
+        .with("stone", Sfx::made([synth::knock(synth::Material::STONE, 1)]));
+    assert_eq!(steps.get("stone").unwrap().sounds[0].duration(), synth::knock(synth::Material::STONE, 1).duration());
+    assert_eq!(steps.get("lava").unwrap().sounds[0].duration(), synth::grass_step(1).duration(), "unknown: the first");
+    assert_eq!(steps.surfaces().collect::<Vec<_>>(), ["grass", "stone"]);
+    assert_eq!(impact_gain(0.5, 1.0, 5.0), 0.0);
+    assert!((impact_gain(2.0, 1.0, 5.0) - 0.5).abs() < 1e-6);
+    assert_eq!(impact_gain(9.0, 1.0, 5.0), 1.0);
+}
+
+#[test]
+fn a_speaker_babbles_every_other_letter() {
+    let mut wren = Speaker::new(200.0, 1);
+    let spoken = "Hello, wren.".chars().filter(|&c| wren.letter(c).is_some()).count();
+    // "Hello" speaks on H, l, o; "wren" on w, e.
+    assert_eq!(spoken, 5);
+    let mut a = Audio::offline();
+    let mut s = Speaker::new(150.0, 2);
+    let sfx = s.letter('a').unwrap().clone();
+    a.play(&sfx, Bus::Voice, 1.0, 0.0);
+    assert!(rms(&a.render(0.1).left) > 0.01, "heard");
+}

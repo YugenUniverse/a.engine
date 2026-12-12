@@ -231,6 +231,91 @@ impl Voice {
     }
 }
 
+/// Footstep sounds by what's underfoot (a surface's name: "stone",
+/// "grass"...; a physics `Surface`'s). An unknown surface plays the first
+/// set.
+#[derive(Clone, Default)]
+pub struct Footsteps {
+    sets: Vec<(&'static str, Sfx)>,
+}
+
+impl Footsteps {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with(mut self, surface: &'static str, sfx: Sfx) -> Self {
+        self.sets.push((surface, sfx));
+        self
+    }
+
+    /// The set for `surface` (the first one if it has none).
+    pub fn get(&self, surface: &str) -> Option<&Sfx> {
+        self.sets.iter().find(|(s, _)| *s == surface).or(self.sets.first()).map(|(_, x)| x)
+    }
+
+    pub fn surfaces(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.sets.iter().map(|(s, _)| *s)
+    }
+}
+
+/// How loud a knock is from how fast it hit (m/s): nothing below `soft`,
+/// full at `hard`, rising as the square root between (a light tap is still
+/// heard).
+pub fn impact_gain(speed: f32, soft: f32, hard: f32) -> f32 {
+    ((speed - soft) / (hard - soft).max(1e-3)).clamp(0.0, 1.0).sqrt()
+}
+
+/// A voice that babbles under text as it spells out (talk without words):
+/// a syllable for every other letter, its vowel from the letter, at the
+/// speaker's pitch (each speaker sounds like themself; a question rises).
+pub struct Speaker {
+    syllables: Vec<Sfx>,
+    count: usize,
+    /// Speaks every this many letters.
+    every: usize,
+}
+
+impl Speaker {
+    /// A voice at `hz` (110 a low voice, 220 a high one); `seed` gives its
+    /// manner.
+    pub fn new(hz: f32, seed: u64) -> Self {
+        let syllables = (0..synth::VOWELS.len())
+            .map(|v| Sfx::made((0..3).map(|k| synth::syllable(hz, v, seed * 31 + (v * 3 + k) as u64))).vary(0.8, 1.5))
+            .collect();
+        Self { syllables, count: 0, every: 2 }
+    }
+
+    /// A softer voice: hummed syllables ([`synth::hum`]), every third letter.
+    pub fn soft(hz: f32, seed: u64) -> Self {
+        let syllables = (0..synth::VOWELS.len())
+            .map(|v| Sfx::made((0..3).map(|k| synth::hum(hz, v, seed * 31 + (v * 3 + k) as u64))).vary(0.6, 1.0))
+            .collect();
+        Self { syllables, count: 0, every: 3 }
+    }
+
+    /// The syllable to play as `c` is spelled out, if any (spaces and
+    /// punctuation are pauses; every other letter speaks).
+    pub fn letter(&mut self, c: char) -> Option<&Sfx> {
+        if !c.is_alphabetic() {
+            self.count = 0;
+            return None;
+        }
+        self.count += 1;
+        if !(self.count - 1).is_multiple_of(self.every) {
+            return None;
+        }
+        let v = match c.to_ascii_lowercase() {
+            'a' | 'h' | 'r' => 0,
+            'e' | 'l' | 'n' | 'd' | 't' => 1,
+            'i' | 'y' | 's' | 'z' | 'c' => 2,
+            'o' | 'w' | 'm' | 'g' | 'k' => 3,
+            _ => 4,
+        };
+        Some(&self.syllables[v])
+    }
+}
+
 // ----- the mixer ----------------------------------------------------------------
 
 /// The mixer's buses: every sound plays on one, and each has its own
@@ -267,7 +352,9 @@ pub struct Volumes {
 
 impl Default for Volumes {
     fn default() -> Self {
-        Self { master: 0.8, music: 0.6, effects: 1.0, ambience: 0.9, voice: 1.0, muted: false }
+        // (Quiet by default: louder at the player's wish, never a blast at the
+        // start. The first defaults, 0.8 master, were too loud.)
+        Self { master: 0.5, music: 0.45, effects: 0.8, ambience: 0.7, voice: 0.8, muted: false }
     }
 }
 

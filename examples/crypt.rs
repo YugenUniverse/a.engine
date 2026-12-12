@@ -189,6 +189,19 @@ struct Intent(Option<Point>);
 #[derive(Resource)]
 struct Log(MessageLog);
 
+/// What happened this turn, for the sound (`sound::CryptSound` plays it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Heard {
+    Step { at: Point, water: bool },
+    Hit { at: Point, dead: bool, rat: bool },
+    Bite { at: Point, rat: bool },
+    Gold { at: Point },
+    Died,
+}
+
+#[derive(Resource, Default)]
+struct HeardThisTurn(Vec<Heard>);
+
 #[derive(Resource, Default)]
 struct Score {
     gold: i32,
@@ -213,6 +226,7 @@ fn player_acts(
     mut me: Query<(&mut GridPos, Option<&mut GridSprite>), With<Player>>,
     mut monsters: Query<(&mut Health, &mut Monster), Others>,
     gold: Query<&Gold>,
+    mut heard: ResMut<HeardThisTurn>,
 ) {
     let Ok((mut pos, sprite)) = me.single_mut() else { return };
     score.turns += 1;
@@ -230,6 +244,7 @@ fn player_acts(
         }
         m.awake = true;
         parts.burst(to, 6, &ParticleSpec::blood());
+        heard.0.push(Heard::Hit { at: to, dead: h.hp <= 0, rat: m.name == "rat" });
         if h.hp <= 0 {
             log.0.push(format!("You slay the [#f88]{}[/].", m.name));
             commands.entity(e).despawn();
@@ -243,8 +258,10 @@ fn player_acts(
         return;
     }
     pos.0 = to;
+    heard.0.push(Heard::Step { at: to, water: map.get(to) == Some(Ground::Water) });
     for &e in index.at(to) {
         if let Ok(g) = gold.get(e) {
+            heard.0.push(Heard::Gold { at: to });
             score.gold += g.0;
             log.0.push(format!("You pick up [#fd5]{} gold[/].", g.0));
             parts.burst(to, 8, &ParticleSpec::sparks(rgb(255, 210, 80)));
@@ -262,6 +279,7 @@ fn monsters_act(
     mut parts: ResMut<GridParticles>,
     mut player: Query<(&GridPos, &Viewer, &mut Health), With<Player>>,
     mut monsters: Query<(&mut GridPos, &mut Monster, Option<&mut GridSprite>), Others>,
+    mut heard: ResMut<HeardThisTurn>,
 ) {
     let Ok((me, eye, mut hp)) = player.single_mut() else { return };
     if hp.hp <= 0 {
@@ -290,8 +308,10 @@ fn monsters_act(
                 sp.play_toward("attack", me - pos.0);
             }
             parts.burst(me, 4, &ParticleSpec::blood());
+            heard.0.push(Heard::Bite { at: pos.0, rat: m.name == "rat" });
             log.0.push(format!("The [#f88]{}[/] bites you.", m.name));
             if hp.hp <= 0 {
+                heard.0.push(Heard::Died);
                 log.0.push("[#f44]You die.[/] Press [#fff]r[/] to try again.");
                 return;
             }
@@ -1022,6 +1042,10 @@ struct Crypt {
     look: Option<Look3D>,
     note: Option<String>,
     drag: Option<Point>,
+    /// What was heard since the sound last played it (tests read it), and
+    /// what plays it (`None`: silent, as in tests).
+    heard: Vec<Heard>,
+    sound: Option<sound::CryptSound>,
 }
 
 impl Crypt {
@@ -1034,6 +1058,7 @@ impl Crypt {
         sim.world.insert_resource(Intent::default());
         sim.world.insert_resource(Log(MessageLog::new(50)));
         sim.world.insert_resource(Score::default());
+        sim.world.insert_resource(HeardThisTurn::default());
         sim.world.insert_resource(GridLighting::new(rgb(38, 40, 58)));
         sim.world.insert_resource(GridParticles::new(seed));
         sim.world.insert_resource(GridSpace::new(1.0));
@@ -1054,6 +1079,47 @@ impl Crypt {
             look: None,
             note: None,
             drag: None,
+            heard: Vec::new(),
+            sound: None,
+        }
+    }
+
+    /// The sound's places: the braziers crackling where they stand.
+    fn place_sounds(&mut self) {
+        let w = &mut self.sim.world;
+        let braziers: Vec<Point> = w.query_filtered::<&GridPos, With<Brazier>>().iter(w).map(|p| p.0).collect();
+        let water: Vec<Point> = {
+            let map = w.resource::<GridMap<Ground>>();
+            let size = map.size();
+            (0..size.y)
+                .flat_map(|y| (0..size.x).map(move |x| pt(x, y)))
+                .filter(|&p| map.get(p) == Some(Ground::Water))
+                .collect()
+        };
+        if let Some(snd) = &mut self.sound {
+            snd.place(&braziers, water);
+        }
+    }
+
+    /// The frame's sound: what was heard, from the player's cell (ears
+    /// along the view's right), the braziers muffled out of sight, the
+    /// music tense with monsters awake and near.
+    fn hear(&mut self, dt: f32) {
+        let heard = std::mem::take(&mut self.heard);
+        let Some((me, _)) = self.player() else { return };
+        let w = &mut self.sim.world;
+        let eye = w.query_filtered::<&Viewer, With<Player>>().iter(w).next().cloned();
+        let near = w
+            .query::<(&GridPos, &Monster)>()
+            .iter(w)
+            .filter(|(p, m)| m.awake && p.0.manhattan(me) < 10)
+            .map(|(p, _)| p.0.manhattan(me))
+            .min();
+        let tension = near.map_or(0.0, |d| if d <= 4 { 1.0 } else { 0.6 });
+        let turn = if self.view == View::Top { self.quarter as f32 * FRAC_PI_2 } else { 0.0 };
+        if let Some(snd) = &mut self.sound {
+            let sees = |p: Point| eye.as_ref().is_some_and(|v| v.sees(p));
+            snd.update(&heard, me, Quat::from_rotation_y(-turn), sees, tension, dt);
         }
     }
 
@@ -1065,6 +1131,8 @@ impl Crypt {
     fn turn(&mut self, intent: Option<Point>) {
         self.sim.world.resource_mut::<Intent>().0 = intent;
         self.sim.turn();
+        let now = std::mem::take(&mut self.sim.world.resource_mut::<HeardThisTurn>().0);
+        self.heard.extend(now);
         if self.look.is_some() {
             reveal(&mut self.sim.world);
         }
@@ -1073,6 +1141,7 @@ impl Crypt {
     fn new_cave(&mut self) {
         self.seed = self.seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
         new_cave(&mut self.sim.world, self.seed);
+        self.place_sounds();
         if let Some(look) = &mut self.look {
             look.dress(&mut self.sim.world);
         }
@@ -1457,7 +1526,10 @@ impl Game for Crypt {
             }
         } else if ctx.pressed(Key::Char('r')) {
             let (look, view, quarter) = (self.look.take(), self.view, self.quarter);
+            let sound = self.sound.take();
             *self = Crypt::new(self.seed.wrapping_add(17));
+            self.sound = sound;
+            self.place_sounds();
             if let Some(mut look) = look {
                 look.dress(&mut self.sim.world);
                 self.look = Some(look);
@@ -1483,6 +1555,7 @@ impl Game for Crypt {
             self.cam.visible_tiles()
         };
         self.sim.world.resource_mut::<GridLighting>().area = Some(near);
+        self.hear(dt);
     }
 
     fn draw(&mut self, ctx: &Ctx, s: &mut Grid) {
@@ -1566,7 +1639,182 @@ impl Game for Crypt {
 fn main() -> std::io::Result<()> {
     let config =
         Config { title: "a.engine · crypt".into(), cols: 120, rows: 45, fit_window: true, ..Default::default() };
-    aengine::run(config, Crypt::new(Rng::time_seed()))
+    let mut crypt = Crypt::new(Rng::time_seed());
+    match sound::CryptSound::open() {
+        Ok(s) => crypt.sound = Some(s),
+        Err(e) => eprintln!("crypt: silent: {e}"),
+    }
+    crypt.place_sounds();
+    aengine::run(config, crypt)
+}
+
+/// The crypt's sound: a dripping cave that rings (one reverb for all of
+/// it), braziers crackling where they stand (muffled out of sight), steps
+/// on stone and splashing through water, blows, bites, gold, and a dark
+/// drone that a pulse joins when monsters are awake and near.
+mod sound {
+    use super::{Heard, Point};
+    use aengine::audio::synth::{self, Pass, Samples};
+    use aengine::audio::{Audio, Bus, Emitter, Music, Sfx, Sound, Spatial};
+    use aengine::raster::glam::{Quat, Vec3};
+
+    const SOUNDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/sounds/kenney_rpg");
+
+    fn load(name: &str) -> Result<Sound, String> {
+        Sound::load(format!("{SOUNDS}/{name}.ogg"))
+    }
+
+    /// A cell's place in the world (1 m cells, the map's y along z).
+    fn at(p: Point) -> Vec3 {
+        Vec3::new(p.x as f32, 0.0, p.y as f32)
+    }
+
+    /// A rat's squeak: a quick high chirp, wavering.
+    fn squeak(seed: u64) -> Samples {
+        let mut rng = synth::Rng::new(seed);
+        let (hz, len) = (rng.range(2200.0, 3000.0), rng.range(0.08, 0.14));
+        let mut v = synth::sine(len, |t| hz * (1.0 - 0.3 * t / len) * (1.0 + 0.04 * (t * 60.0).sin()));
+        synth::shape(&mut v, |t| (t / len * std::f32::consts::PI).sin());
+        Samples::mono(v).normalized(0.5)
+    }
+
+    pub struct CryptSound {
+        audio: Audio,
+        step: Sfx,
+        splash: Sfx,
+        hit: Sfx,
+        growl: Sfx,
+        squeak: Sfx,
+        bite: Sfx,
+        gold: Sfx,
+        knell: Sfx,
+        drip: Sfx,
+        fire: Sfx,
+        braziers: Vec<(Point, Emitter)>,
+        water: Vec<Point>,
+        rng: synth::Rng,
+        next_drip: f32,
+        tension: f32,
+    }
+
+    impl CryptSound {
+        pub fn open() -> Result<Self, String> {
+            let mut audio = Audio::open()?;
+            // A cave all round: a long, fairly bright ring.
+            audio.outside.wet = 0.38;
+            audio.outside.size = 0.82;
+            audio.outside.damping = 0.3;
+            let steps: Vec<Sound> = (0..10).map(|i| load(&format!("footstep0{i}"))).collect::<Result<_, _>>()?;
+            let step = Sfx::new(steps).vary(1.0, 2.0).gain(0.7);
+            let splash = Sfx::made((0..4).map(synth::splash)).vary(1.5, 2.0).gain(0.7);
+            let hit = Sfx::new(vec![load("chop")?, load("knifeSlice")?]).vary(1.5, 1.5);
+            let growl = Sfx::made((0..3).map(|i| synth::growl(0.5, 30 + i))).vary(3.0, 1.0).gain(0.7);
+            let squeak = Sfx::made((0..3).map(squeak)).vary(1.0, 1.0).gain(0.6);
+            let bite = Sfx::made((0..3).map(synth::bite)).vary(1.5, 1.0);
+            let gold = Sfx::new(vec![load("handleCoins")?, load("handleCoins2")?]).vary(1.0, 1.0).gain(0.8);
+            let knell = Sfx::made([synth::chime(synth::note(45.0), 4.0)]);
+            let drip = Sfx::made((0..6).map(synth::drip)).vary(2.0, 4.0).gain(0.5);
+            let fire = Sfx::one(Sound::from_samples(&synth::fire(6.0, 21)).looping()).gain(0.6);
+            // A dark drone (low fifths behind a closed filter) and a pulse.
+            let secs = 60.0 / 70.0 * 16.0;
+            let drone =
+                synth::pad(&[33.0, 40.0, 45.0, 48.0], secs, 7).filtered(|v| synth::filter(v, Pass::Low, 900.0, 0.7));
+            let music = Music::new(vec![
+                Sound::from_samples(&drone.normalized(0.5)),
+                Sound::from_samples(&synth::pulse(33.0, 69.0, 70.0, 16)),
+            ]);
+            audio.play_music(&music, &[1.0, 0.0], 3.0);
+            Ok(Self {
+                audio,
+                step,
+                splash,
+                hit,
+                growl,
+                squeak,
+                bite,
+                gold,
+                knell,
+                drip,
+                fire,
+                braziers: Vec::new(),
+                water: Vec::new(),
+                rng: synth::Rng::new(5),
+                next_drip: 1.0,
+                tension: 0.0,
+            })
+        }
+
+        /// A new cave: its braziers (crackling there) and its water (drips).
+        pub fn place(&mut self, braziers: &[Point], water: Vec<Point>) {
+            self.braziers = braziers
+                .iter()
+                .map(|&p| {
+                    let how = Spatial { near: 1.0, far: 14.0, pan: 0.7, reverb: 0.5 };
+                    let mut e = self.audio.emitter(Bus::Ambience, at(p), how);
+                    e.play(&self.fire);
+                    (p, e)
+                })
+                .collect();
+            self.water = water;
+        }
+
+        pub fn update(
+            &mut self,
+            heard: &[Heard],
+            me: Point,
+            facing: Quat,
+            sees: impl Fn(Point) -> bool,
+            tension: f32,
+            dt: f32,
+        ) {
+            self.audio.set_listener(at(me) + Vec3::Y * 0.5, facing);
+            let near = Spatial { near: 1.0, far: 20.0, pan: 0.6, reverb: 0.7 };
+            let a = &mut self.audio;
+            for &h in heard {
+                match h {
+                    Heard::Step { at: p, water: false } => a.play_at(&self.step, Bus::Effects, at(p), near, 0.0),
+                    Heard::Step { at: p, water: true } => a.play_at(&self.splash, Bus::Effects, at(p), near, 0.0),
+                    Heard::Hit { at: p, dead, rat } => {
+                        a.play_at(&self.hit, Bus::Effects, at(p), near, 0.0);
+                        if dead {
+                            a.play_at(if rat { &self.squeak } else { &self.growl }, Bus::Effects, at(p), near, 0.0);
+                        }
+                    }
+                    Heard::Bite { at: p, rat } => {
+                        a.play_at(&self.bite, Bus::Effects, at(p), near, 0.0);
+                        if rat {
+                            a.play_at(&self.squeak, Bus::Effects, at(p), near, 0.0);
+                        }
+                    }
+                    Heard::Gold { at: p } => a.play_at(&self.gold, Bus::Effects, at(p), near, 0.0),
+                    Heard::Died => {
+                        a.play(&self.knell, Bus::Effects, 0.8, 0.0);
+                    }
+                }
+            }
+            // Braziers out of sight are behind rock: muffled.
+            for (p, e) in &mut self.braziers {
+                e.set_occlusion(if sees(*p) { 0.0 } else { 1.0 });
+            }
+            // Now and then a drip into a pool near you.
+            self.next_drip -= dt;
+            if self.next_drip <= 0.0 {
+                self.next_drip = self.rng.range(0.6, 3.0);
+                let close: Vec<Point> = self.water.iter().copied().filter(|p| p.manhattan(me) < 14).collect();
+                if !close.is_empty() {
+                    let p = close[(self.rng.unit() * close.len() as f32) as usize % close.len()];
+                    self.audio.play_at(&self.drip, Bus::Ambience, at(p) + Vec3::Y, near, 0.0);
+                }
+            }
+            let k = if tension > self.tension { 2.0 } else { 0.3 };
+            self.tension += (tension - self.tension) * (1.0 - (-dt * k).exp());
+            let mix = [1.0 - 0.3 * self.tension, self.tension];
+            if mix.iter().zip(self.audio.layers()).any(|(m, l)| (m - l).abs() > 0.02) {
+                self.audio.set_layers(&mix, 0.25);
+            }
+            self.audio.update();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1604,6 +1852,12 @@ mod tests {
         assert!(score.turns > 10);
         assert!(awake > 0 || score.kills > 0, "nothing noticed the player");
         assert_ne!(c.player().unwrap().0, start);
+        // And heard: steps, and the fighting.
+        let steps = c.heard.iter().filter(|h| matches!(h, Heard::Step { .. })).count();
+        let fights = c.heard.iter().filter(|h| matches!(h, Heard::Hit { .. } | Heard::Bite { .. })).count();
+        assert!(steps > 20, "{steps} steps heard");
+        let kills = c.sim.world.resource::<Score>().kills;
+        assert!(fights > 0 || kills == 0, "blows heard");
     }
 
     /// Pictures of both views after some wandering: `CRYPT_SHOT=dir`.

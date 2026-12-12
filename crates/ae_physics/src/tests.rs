@@ -480,3 +480,21 @@ fn hinged_planar_bodies_stay_calm() {
         assert!(fastest < 1.0, "planar {planar}: {fastest} m/s");
     }
 }
+
+#[test]
+fn what_is_underfoot() {
+    let mut sim = sim();
+    let ground = floor(&mut sim);
+    let slab = sim
+        .world
+        .spawn((Transform::from_xyz(3.0, 0.1, 0.0), Collider::cuboid(Vec3::new(1.0, 0.1, 1.0)), Surface::WOOD))
+        .id();
+    let w = walker(&mut sim, Vec3::new(3.0, 0.2, 0.0));
+    run(&mut sim, 0.1);
+    // On the slab: wood (the walker itself passed through).
+    assert_eq!(surface_under(&sim.world, Vec3::new(3.0, 0.2, 0.0), &[w]), Some((slab, Some(Surface::WOOD))));
+    // On the floor: untagged, the game decides.
+    assert_eq!(surface_under(&sim.world, Vec3::new(-3.0, 0.0, 0.0), &[w]), Some((ground, None)));
+    // In the air: nothing.
+    assert_eq!(surface_under(&sim.world, Vec3::new(-3.0, 3.0, 0.0), &[w]), None);
+}

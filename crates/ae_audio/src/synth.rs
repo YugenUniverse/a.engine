@@ -508,6 +508,165 @@ pub fn grass_step(seed: u64) -> Samples {
     out.faded(0.002, 0.03).normalized(0.6)
 }
 
+/// A step on dirt or gravel: a dull thud and a short crunch of small
+/// grains (many tiny clicks over a twentieth of a second).
+pub fn gravel_step(seed: u64) -> Samples {
+    let mut rng = Rng::new(seed);
+    let mut thud = sine(0.07, |t| 110.0 - 300.0 * t);
+    shape(&mut thud, strike(0.003, 0.07));
+    let mut out = Samples::silence(0.2);
+    out.mix(&Samples::mono(thud), 0.0, 0.5, 0.0);
+    let grains = 25 + (rng.unit() * 20.0) as usize;
+    for _ in 0..grains {
+        let at = rng.range(0.0, 0.07).powf(1.3);
+        let dur = rng.range(0.001, 0.004);
+        let mut g = white(dur, &mut rng);
+        filter(&mut g, Pass::Band, rng.range(1500.0, 5000.0), 1.5);
+        shape(&mut g, strike(0.0003, dur));
+        out.mix(&Samples::mono(g), at, rng.range(0.15, 0.5), rng.signed() * 0.3);
+    }
+    out.faded(0.001, 0.03).normalized(0.6)
+}
+
+/// A step in shallow water: a splash (noise through a falling band) and a
+/// slap.
+pub fn splash(seed: u64) -> Samples {
+    let mut rng = Rng::new(seed);
+    let len = rng.range(0.25, 0.35);
+    let mut v = white(len, &mut rng);
+    let top = rng.range(2500.0, 3500.0);
+    Filter::new(Pass::Band, 1.2).run(&mut v, |t| top * (1.0 - t / len * 0.6));
+    shape(&mut v, strike(0.01, len));
+    let mut out = Samples::mono(v);
+    let mut slap = white(0.02, &mut rng);
+    filter(&mut slap, Pass::Low, 1200.0, 0.7);
+    shape(&mut slap, strike(0.001, 0.02));
+    out.mix(&Samples::mono(slap), 0.0, 0.8, 0.0);
+    out.normalized(0.6)
+}
+
+/// A soft pad of a paw (a fox, a wolf): a muffled thump and a whisper of
+/// fur on grass.
+pub fn paw_step(seed: u64) -> Samples {
+    let mut rng = Rng::new(seed);
+    let mut thud = sine(0.06, |t| 80.0 - 200.0 * t);
+    shape(&mut thud, strike(0.006, 0.06));
+    let mut brush = pink(0.08, &mut rng);
+    filter(&mut brush, Pass::Band, rng.range(1800.0, 3000.0), 0.8);
+    shape(&mut brush, |t| (t / 0.08 * PI).sin().max(0.0));
+    let mut out = Samples::mono(thud);
+    out.mix(&Samples::mono(brush), 0.005, 0.5, 0.0);
+    out.faded(0.001, 0.02).normalized(0.5)
+}
+
+/// A drop of water falling into a pool in a cave: a quick rising
+/// "plink" (a bubble's ring) and a tiny splash.
+pub fn drip(seed: u64) -> Samples {
+    let mut rng = Rng::new(seed);
+    let hz = rng.range(900.0, 1700.0);
+    let mut v = sine(0.12, |t| hz * (1.0 + 4.0 * t));
+    shape(&mut v, strike(0.001, 0.08));
+    let mut out = Samples::mono(v);
+    let mut s = white(0.015, &mut rng);
+    filter(&mut s, Pass::High, 3000.0, 0.7);
+    shape(&mut s, strike(0.0005, 0.015));
+    out.mix(&Samples::mono(s), 0.0, 0.2, 0.0);
+    out.normalized(0.5)
+}
+
+/// What a knock sounds like on a material: its ring (Hz), how long it
+/// rings, how much rattle of noise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Material {
+    pub hz: f32,
+    pub ring: f32,
+    pub noise: f32,
+}
+
+impl Material {
+    /// Stone: a low, short, dull knock with grit.
+    pub const STONE: Material = Material { hz: 180.0, ring: 0.09, noise: 0.6 };
+    /// Wood: hollow, a little longer.
+    pub const WOOD: Material = Material { hz: 320.0, ring: 0.16, noise: 0.25 };
+    /// Metal: high and ringing.
+    pub const METAL: Material = Material { hz: 900.0, ring: 0.8, noise: 0.1 };
+}
+
+/// Something knocking on `m` (a block falling, a crate bumped): a body's
+/// few inharmonic modes struck and dying, with a burst of noise.
+pub fn knock(m: Material, seed: u64) -> Samples {
+    let mut rng = Rng::new(seed);
+    let len = (m.ring * 1.5).max(0.12);
+    let mut v = vec![0.0f32; frames(len)];
+    for (ratio, amp) in [(1.0, 1.0), (1.71, 0.6), (2.63, 0.35), (3.9, 0.2)] {
+        let hz = m.hz * ratio * rng.range(0.97, 1.03);
+        let mut p = sine(len, |_| hz);
+        shape(&mut p, strike(0.001, m.ring / ratio.sqrt()));
+        for (o, x) in v.iter_mut().zip(&p) {
+            *o += x * amp;
+        }
+    }
+    let mut n = white(0.04, &mut rng);
+    filter(&mut n, Pass::Band, m.hz * 4.0, 0.8);
+    shape(&mut n, strike(0.0005, 0.04));
+    for (o, x) in v.iter_mut().zip(&n) {
+        *o += x * m.noise * 2.0;
+    }
+    Samples::mono(v).faded(0.0, 0.01).normalized(0.7)
+}
+
+/// The vowels a [`syllable`] can carry: their two formants (Hz), as in
+/// "father", "bed", "see", "go", "too".
+pub const VOWELS: [(f32, f32); 5] = [(800.0, 1200.0), (500.0, 1800.0), (300.0, 2300.0), (500.0, 900.0), (350.0, 800.0)];
+
+/// A syllable of babble (talk without words, under the text as it spells
+/// out): a voiced buzz at `hz` gliding down a little, through the vowel's
+/// formants, a tick of consonant before it.
+pub fn syllable(hz: f32, vowel: usize, seed: u64) -> Samples {
+    let mut rng = Rng::new(seed);
+    let len = rng.range(0.07, 0.11);
+    let glide = rng.range(-0.25, 0.1);
+    let buzz = saw(len, |t| hz * (1.0 + glide * t / len));
+    let (f1, f2) = VOWELS[vowel % VOWELS.len()];
+    let mut a = buzz.clone();
+    filter(&mut a, Pass::Band, f1, 4.0);
+    let mut b = buzz;
+    filter(&mut b, Pass::Band, f2, 5.0);
+    let mut v: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + y * 0.6).collect();
+    shape(&mut v, |t| ((t / 0.012).min(1.0)) * ((len - t) / 0.03).clamp(0.0, 1.0));
+    let mut out = Samples::mono(v);
+    if rng.unit() < 0.7 {
+        let mut c = white(0.012, &mut rng);
+        filter(&mut c, Pass::High, rng.range(2500.0, 5000.0), 0.7);
+        shape(&mut c, strike(0.0005, 0.012));
+        out.mix(&Samples::mono(c), 0.0, 0.25, 0.0);
+    }
+    out.normalized(0.6)
+}
+
+/// A soft hummed syllable (a gentler voice than [`syllable`]): pure
+/// harmonics of `hz`, each as loud as it is near the vowel's formants, no
+/// buzz and no consonant, eased in and out, dull above 1.8 kHz.
+pub fn hum(hz: f32, vowel: usize, seed: u64) -> Samples {
+    let mut rng = Rng::new(seed);
+    let len = rng.range(0.08, 0.12);
+    let glide = rng.range(-0.08, 0.05);
+    let (f1, f2) = VOWELS[vowel % VOWELS.len()];
+    let near = |f: f32, at: f32, width: f32| (-((f - at) / width).powi(2)).exp();
+    let mut v = vec![0.0f32; frames(len)];
+    for k in 1..=6 {
+        let h = hz * k as f32;
+        let amp = (0.6 / k as f32) + near(h, f1, 250.0) + 0.5 * near(h, f2, 400.0);
+        let p = sine(len, |t| h * (1.0 + glide * t / len));
+        for (o, x) in v.iter_mut().zip(&p) {
+            *o += x * amp;
+        }
+    }
+    filter(&mut v, Pass::Low, 1800.0, 0.7);
+    shape(&mut v, |t| ((t / 0.02).min(1.0) * ((len - t) / 0.045).clamp(0.0, 1.0) * PI / 2.0).sin());
+    Samples::mono(v).normalized(0.5)
+}
+
 /// A soft blip (a line of dialogue, a menu): a short sine with a little
 /// upward glide.
 pub fn blip(hz: f32) -> Samples {
@@ -660,5 +819,31 @@ mod tests {
         let p = pulse(38.0, 74.0, 90.0, 8);
         assert!((p.duration() - 8.0 * 60.0 / 90.0).abs() < 0.001, "whole beats");
         assert!(growl(1.0, 1).rms() > 0.05 && whoosh(0.4, 1).rms() > 0.05 && sizzle(0.5, 1).rms() > 0.02);
+        // Knocks ring by material: metal longest and highest, stone shortest.
+        let tail = |s: &Samples| s.left[s.len() * 2 / 3..].iter().map(|x| x * x).sum::<f32>();
+        let (st, wo, me) = (knock(Material::STONE, 1), knock(Material::WOOD, 1), knock(Material::METAL, 1));
+        assert!(me.duration() > wo.duration() && wo.duration() > st.duration());
+        assert!(energy_above(&me.left, 600.0) > energy_above(&st.left, 600.0));
+        assert!(tail(&me) > 0.0);
+        // Steps: gravel crunchier (brighter) than a paw, a splash longer.
+        assert!(energy_above(&gravel_step(1).left, 1500.0) > energy_above(&paw_step(1).left, 1500.0));
+        assert!(splash(1).duration() > gravel_step(1).duration());
+        assert!(drip(1).rms() > 0.02);
+    }
+
+    #[test]
+    fn syllables_carry_their_vowels() {
+        // "ee" has its second formant high, "oo" low: compare the energy
+        // above 1.5 kHz.
+        let ee = syllable(200.0, 2, 1);
+        let oo = syllable(200.0, 4, 1);
+        assert!(energy_above(&ee.left, 1500.0) > energy_above(&oo.left, 1500.0) * 2.0);
+        // The hummed voice is duller than the buzzed one.
+        let (buzz, soft) = (syllable(200.0, 1, 1), hum(200.0, 1, 1));
+        assert!(energy_above(&soft.left, 2000.0) < energy_above(&buzz.left, 2000.0) * 0.3);
+        // Higher voices are higher.
+        let low = syllable(110.0, 0, 3);
+        let high = syllable(260.0, 0, 3);
+        assert!(low.rms() > 0.05 && high.rms() > 0.05);
     }
 }

@@ -84,8 +84,14 @@ impl<D: Copy> Talk<D> {
         self.shown as usize >= self.line().text.chars().count()
     }
 
-    pub fn update(&mut self, dt: f32) {
+    /// Spells on; returns who says the line and the letters newly shown
+    /// (for the talk's sound).
+    pub fn update(&mut self, dt: f32) -> (&'static str, String) {
+        let was = self.shown as usize;
         self.shown += dt * SPELL;
+        let line = self.line();
+        let new = line.text.chars().skip(was).take((self.shown as usize).saturating_sub(was)).collect();
+        (line.who, new)
     }
 
     /// Move the highlighted choice.

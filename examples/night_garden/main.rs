@@ -61,7 +61,10 @@ use aengine::gpu3d::{
 };
 use aengine::gpu3d::{Bloom, DynamicScale, GpuModel};
 use aengine::nav::{NavAgent, NavGrid, NavSettings, Navigation, add_navigation};
-use aengine::physics::{Body, CharacterController, CharacterMove, CharacterState, Collider, Physics, add_physics};
+use aengine::physics::{
+    Body, CharacterController, CharacterMove, CharacterState, Collider, Contact, Physics, ReportContacts, Surface,
+    add_physics, surface_under,
+};
 use aengine::prelude::*;
 use aengine::raster::glam::{Mat4, Quat, Vec2, Vec3};
 use aengine::raster::{CameraPath, FirstPerson, Isometric};
@@ -176,6 +179,17 @@ fn clear_height(land: &Heightmap, target: Vec3, eye: Vec3, margin: f32) -> f32 {
 }
 
 /// Distance from `p` to the trail.
+/// What's underfoot at `at` (for `who`, passed through): a tagged
+/// collider's surface (the ruin's stone, the posts' wood), else the land:
+/// the trail's dirt, or grass.
+fn surface_of(world: &aengine::world::bevy_ecs::world::World, at: Vec3, who: Entity) -> &'static str {
+    match surface_under(world, at, &[who]) {
+        Some((_, Some(s))) => s.0,
+        _ if trail_distance(Vec2::new(at.x, at.z)) < 0.45 => Surface::DIRT.0,
+        _ => Surface::GRASS.0,
+    }
+}
+
 fn trail_distance(p: Vec2) -> f32 {
     (0..TRAIL.len())
         .map(|i| {
@@ -557,11 +571,15 @@ fn build_world(land: &Heightmap, start: Vec3) -> World3 {
     let w = &mut sim.world;
     let ground = w.spawn((Transform::IDENTITY, Collider::terrain(land))).id();
     let top = land.height_at(RUIN.x, RUIN.y);
-    w.spawn((Transform::from_xyz(RUIN.x, top - 0.05, RUIN.y), Collider::cylinder(0.08, RING + 0.5)));
+    w.spawn((Transform::from_xyz(RUIN.x, top - 0.05, RUIN.y), Collider::cylinder(0.08, RING + 0.5), Surface::STONE));
     for (i, &h) in PILLARS.iter().enumerate() {
         if h > 0.0 {
             let at = pillar_at(i);
-            w.spawn((Transform::from_xyz(at.x, top + h / 2.0, at.y), Collider::cylinder(h / 2.0, 0.42)));
+            w.spawn((
+                Transform::from_xyz(at.x, top + h / 2.0, at.y),
+                Collider::cylinder(h / 2.0, 0.42),
+                Surface::STONE,
+            ));
         }
     }
     for &i in &LINTELS {
@@ -572,6 +590,7 @@ fn build_world(land: &Heightmap, start: Vec3) -> World3 {
             Transform::from_xyz(mid.x, top + h + 0.22, mid.y)
                 .with_rotation(Quat::from_rotation_y(-along.y.atan2(along.x))),
             Collider::cuboid(Vec3::new((along.length() + 0.9) / 2.0, 0.22, 0.31)),
+            Surface::STONE,
         ));
     }
     let fallen = pillar_at(1) + Vec2::new(1.0, 0.9);
@@ -579,17 +598,22 @@ fn build_world(land: &Heightmap, start: Vec3) -> World3 {
         Transform::from_translation(land.ground(fallen.x, fallen.y) + Vec3::Y * 0.3)
             .with_rotation(Quat::from_rotation_y(0.7) * Quat::from_rotation_z(PI / 2.0)),
         Collider::cylinder(0.85, 0.42),
+        Surface::STONE,
     ));
     // The fire and its ring of stones: walked around, not through.
     let fire = land.ground(RUIN.x, RUIN.y);
-    w.spawn((Transform::from_translation(fire + Vec3::Y * 0.2), Collider::cylinder(0.25, 0.6)));
+    w.spawn((Transform::from_translation(fire + Vec3::Y * 0.2), Collider::cylinder(0.25, 0.6), Surface::STONE));
     let post = land.ground(SIGN.x, SIGN.y);
-    w.spawn((Transform::from_translation(post + Vec3::Y * 0.6), Collider::cylinder(0.6, 0.08)));
+    w.spawn((Transform::from_translation(post + Vec3::Y * 0.6), Collider::cylinder(0.6, 0.08), Surface::WOOD));
     let posts = POSTS
         .iter()
         .map(|p| {
-            w.spawn((Transform::from_translation(land.ground(p.x, p.y) + Vec3::Y * 0.8), Collider::cylinder(0.8, 0.07)))
-                .id()
+            w.spawn((
+                Transform::from_translation(land.ground(p.x, p.y) + Vec3::Y * 0.8),
+                Collider::cylinder(0.8, 0.07),
+                Surface::WOOD,
+            ))
+            .id()
         })
         .collect();
     // Wren, sitting it out by the fire (a character: walked round).
@@ -620,6 +644,8 @@ fn build_world(land: &Heightmap, start: Vec3) -> World3 {
                     .with_rotation(Quat::from_rotation_y(turn) * Quat::from_rotation_x(tilt)),
                 Body::Dynamic,
                 Collider::cuboid(Vec3::new(0.7, 0.5, 0.5) * size).density(2300.0).friction(0.9),
+                Surface::STONE,
+                ReportContacts,
                 Interpolated::default(),
             ))
             .id();
@@ -1170,7 +1196,8 @@ impl Fox {
     /// Animate for its velocity over the ground: looking about when still,
     /// walking or running at the pace that matches its speed, turning to
     /// where it goes.
-    fn update(&mut self, velocity: Vec3, dt: f32) {
+    /// Returns how many paws landed.
+    fn update(&mut self, velocity: Vec3, dt: f32) -> usize {
         let v = Vec2::new(velocity.x, velocity.z);
         let speed = v.length();
         let now = self.player.current(0).map(|(c, _)| c);
@@ -1201,7 +1228,8 @@ impl Fox {
             let k = 1.0 - (-dt * 7.0).exp();
             self.facing = (self.facing + (d - self.facing) * k).normalize_or(d);
         }
-        self.player.update(&self.model, dt);
+        let step = self.player.update(&self.model, dt);
+        step.events.iter().filter(|e| e.name == "footstep" && e.weight > 0.5).count()
     }
 }
 
@@ -1345,6 +1373,8 @@ struct Garden {
     /// plays it: `None` silent (no sound card, or in tests).
     cues: Vec<sound::Cue>,
     sounds: Option<sound::Sounds>,
+    /// Where the physics' contacts were last read (the rubble's knocks).
+    contacts: aengine::world::bevy_ecs::message::MessageCursor<Contact>,
     /// Why it's silent, if it is; a line about the sound a moment (volume
     /// changed).
     sound_note: Option<(String, f32)>,
@@ -1589,6 +1619,7 @@ impl Garden {
             shader_note: None,
             cues: Vec::new(),
             sounds: None,
+            contacts: Default::default(),
             sound_note: None,
             t: 0.0,
         }
@@ -1674,12 +1705,25 @@ impl Garden {
         agent.goal = goal;
         agent.speed = speed;
         self.sim.world.get_mut::<Senses>(self.fox.entity).unwrap().look = self.fox.look;
+        let phys = self.sim.world.resource::<Physics>();
+        let before: Vec<Vec3> = self.rubble.iter().map(|&(e, _)| phys.velocity(e).unwrap_or(Vec3::ZERO)).collect();
         self.sim.frame(dt);
+        self.knocks(&before);
         let st = *self.sim.world.get::<CharacterState>(self.fox.entity).unwrap();
-        self.fox.update(st.velocity, dt);
+        if self.fox.update(st.velocity, dt) > 0 {
+            let at = self.sim.world.get::<Transform>(self.fox.entity).unwrap().translation;
+            let surface = self.surface_at(at, self.fox.entity);
+            self.cues.push(sound::Cue::Paw { at, big: false, surface });
+        }
         if let Some(w) = &mut self.wolf {
             let st = *self.sim.world.get::<CharacterState>(w.entity).unwrap();
-            w.animate(&self.wolf_model, st.velocity, dt);
+            let paws = w.animate(&self.wolf_model, st.velocity, dt);
+            let (e, at) = (w.entity, self.sim.world.get::<Transform>(w.entity).unwrap().translation);
+            if paws > 0 {
+                let surface = self.surface_at(at, e);
+                self.cues.push(sound::Cue::Paw { at, big: true, surface });
+            }
+            let Some(w) = &mut self.wolf else { unreachable!() };
             if w.gone() {
                 // It comes apart in sparks.
                 let at = self.sim.world.get::<Transform>(w.entity).unwrap().translation;
@@ -1789,11 +1833,13 @@ impl Garden {
                 * Mat4::from_rotation_y(self.figure.facing.x.atan2(self.figure.facing.z));
             let falls: Vec<Vec3> = feet.iter().map(|&f| place.transform_point3(world[f].w_axis.truncate())).collect();
             // Footsteps carry about 7 m: the fox hears the figure behind it.
+            for &at in &falls {
+                let surface = surface_of(&self.sim.world, at, self.walker);
+                self.cues.push(sound::Cue::Step { at, surface });
+            }
             let mut noises = self.sim.world.resource_mut::<aengine::world::bevy_ecs::message::Messages<Noise>>();
             for &at in &falls {
                 noises.write(Noise { at, loudness: 7.0, source: Some(self.walker) });
-                let stone = Vec2::new(at.x, at.z).distance(RUIN) < RING + 0.5;
-                self.cues.push(sound::Cue::Step { at, stone });
             }
             self.footfalls.extend(falls);
         }
@@ -1948,6 +1994,36 @@ impl Garden {
         }
     }
 
+    /// What's underfoot at `at` for `who` (see [`surface_of`]).
+    fn surface_at(&self, at: Vec3, who: Entity) -> &'static str {
+        surface_of(&self.sim.world, at, who)
+    }
+
+    /// Loose stones knocking on the ground or each other as they land:
+    /// louder the faster they were going (`before`: their velocities
+    /// before the physics step).
+    fn knocks(&mut self, before: &[Vec3]) {
+        let messages = self.sim.world.resource::<aengine::world::bevy_ecs::message::Messages<Contact>>();
+        let mut hits = Vec::new();
+        for c in self.contacts.read(messages) {
+            if !c.started || c.sensor {
+                continue;
+            }
+            for (i, &(e, size)) in self.rubble.iter().enumerate() {
+                if c.a == e || c.b == e {
+                    let gain = aengine::audio::impact_gain(before[i].length(), 0.6, 4.0) * (size / 0.45).sqrt();
+                    if gain > 0.05 {
+                        hits.push((e, gain));
+                    }
+                }
+            }
+        }
+        for (e, gain) in hits {
+            let at = self.sim.world.get::<Transform>(e).unwrap().translation;
+            self.cues.push(sound::Cue::Knock { at, gain });
+        }
+    }
+
     /// How the music should go: tense with the wolf about, more so near
     /// it and when it's after you; warm once the lanterns are lit.
     fn mood(&self) -> sound::Mood {
@@ -2000,6 +2076,14 @@ impl Garden {
             let what =
                 if v.muted { "sound off".to_string() } else { format!("volume {}%", (v.master * 100.0).round()) };
             self.sound_note = Some((what, self.t));
+        }
+        // (Works while talking too, to hear the difference.)
+        if self.screen.is_none()
+            && ctx.pressed(Key::Char('n'))
+            && let Some(snd) = self.sounds.as_mut()
+        {
+            snd.talk = snd.talk.next();
+            self.sound_note = Some((format!("talk sound: {}", snd.talk.name()), self.t));
         }
         let cues = std::mem::take(&mut self.cues);
         if self.sounds.is_none() {
@@ -2270,7 +2354,8 @@ impl Garden {
         }
         // Talking: through the lines and choices.
         if let Some(talk) = &mut self.talk {
-            talk.update(ctx.dt());
+            let (who, letters) = talk.update(ctx.dt());
+            self.cues.extend(letters.chars().map(|c| sound::Cue::Letter { c, who }));
             let mut said = None;
             if self.input.pressed(ctx, Act::MenuUp) {
                 talk.step(-1);
@@ -2492,7 +2577,7 @@ impl Garden {
         );
         let look = format!(
             " [#fff]1 2 3[/] shot · [#fff]c[/] cinematic [#8cf]{}[/] · [#fff]r[/] resolution · [#fff]g[/] grass [#8cf]{}[/] · \
-             [#fff]b[/] bloom [#8cf]{}[/] · [#fff]f[/] fog [#8cf]{}[/] · [#fff]m - =[/] sound [#8cf]{}[/]",
+             [#fff]b[/] bloom [#8cf]{}[/] · [#fff]f[/] fog [#8cf]{}[/] · [#fff]m - =[/] sound [#8cf]{}[/] · [#fff]n[/] talk [#8cf]{}[/]",
             on(self.cinematic),
             on(self.grass_on),
             on(self.bloom),
@@ -2502,6 +2587,7 @@ impl Garden {
                 Some(s) if s.audio.volumes().muted => "off".to_string(),
                 Some(s) => format!("{}%", (s.audio.volumes().master * 100.0).round()),
             },
+            self.sounds.as_ref().map_or("none", |s| s.talk.name()),
         );
         let bar = Rect::new(0, 0, s.width(), 3);
         s.fill(bar, Cell::new(' ', Rgba::WHITE, Rgba::new(0, 0, 0, 160)));
@@ -3165,6 +3251,9 @@ mod tests {
         eprintln!("meadow: fox at most {far:.1} m behind, figure ended at {:?}", g.figure.pos);
         assert!(g.figure.pos.distance(start) > 8.0, "went off");
         assert!(far < 5.0, "the fox keeps up across the meadow: {far:.1} m behind at most");
+        // Trotting after, its paws are heard (on the grass).
+        let paws = g.cues.iter().filter(|c| matches!(c, sound::Cue::Paw { big: false, surface: "grass", .. })).count();
+        assert!(paws >= 20, "the fox's paws: {paws}");
     }
 
     /// The fox's choices: it follows the figure walking up, rests beside
@@ -3290,6 +3379,16 @@ mod tests {
     /// Talking to Wren by keys: t opens, enter spells a line out, a number
     /// picks; asking about the lanterns and taking the wolf on starts the
     /// quest, and the wolf comes out at its den.
+    /// A blip as the talk opens (no voice under the lines: the babble
+    /// was tried and not liked).
+    #[test]
+    fn a_blip_as_the_talk_opens() {
+        let mut g = Garden::new();
+        put(&mut g, RUIN + KEEPER_SPOT + Vec2::new(1.2, 0.4));
+        g.talk_to_wren();
+        assert!(g.cues.contains(&sound::Cue::Blip));
+    }
+
     #[test]
     fn wren_gives_the_quest() {
         struct Probe<'a>(&'a mut Garden);
@@ -3406,14 +3505,49 @@ mod tests {
             for _ in 0..90 {
                 g.advance(1.0 / 60.0, dir);
             }
-            let stone = g.cues.iter().filter(|c| matches!(c, Cue::Step { stone: true, .. })).count();
-            let grass = g.cues.iter().filter(|c| matches!(c, Cue::Step { stone: false, .. })).count();
+            let stone = g.cues.iter().filter(|c| matches!(c, Cue::Step { surface: "stone", .. })).count();
+            let grass = g.cues.iter().filter(|c| matches!(c, Cue::Step { surface: "grass", .. })).count();
             (stone, grass)
         };
         let (stone, grass) = steps(&mut g, RUIN + Vec2::new(-1.8, 0.8), Vec3::X);
         assert!(stone >= 2 && grass == 0, "on the paving: {stone} stone, {grass} grass");
         let (stone, grass) = steps(&mut g, Vec2::new(8.0, 4.0), Vec3::X);
         assert!(grass >= 2 && stone == 0, "in the meadow: {stone} stone, {grass} grass");
+        // Along the trail: dirt (from one point toward the next).
+        let (a, b) = (TRAIL[1], TRAIL[2]);
+        let d = (b - a).normalize();
+        steps(&mut g, a, Vec3::new(d.x, 0.0, d.y));
+        let dirt = g.cues.iter().filter(|c| matches!(c, Cue::Step { surface: "dirt", .. })).count();
+        assert!(dirt >= 2, "on the trail: {dirt} dirt steps");
+        let paws =
+            |g: &Garden, big: bool| g.cues.iter().filter(|c| matches!(c, Cue::Paw { big: b, .. } if *b == big)).count();
+        // A stone dropped from a height knocks as it lands; set down, not.
+        let (block, _) = g.rubble[0];
+        let at = g.sim.world.get::<Transform>(block).unwrap().translation;
+        g.cues.clear();
+        for _ in 0..60 {
+            g.advance(1.0 / 60.0, Vec3::ZERO);
+        }
+        assert!(!g.cues.iter().any(|c| matches!(c, Cue::Knock { .. })), "lying still: quiet");
+        // (A new stone: the physics moves a dynamic body, not its transform.)
+        let drop = g
+            .sim
+            .world
+            .spawn((
+                Transform::from_translation(at + Vec3::new(1.5, 1.5, 0.0)),
+                Body::Dynamic,
+                Collider::cuboid(Vec3::new(0.7, 0.5, 0.5) * 0.3).density(2300.0),
+                Surface::STONE,
+                ReportContacts,
+            ))
+            .id();
+        g.rubble.push((drop, 0.3));
+        for _ in 0..90 {
+            g.advance(1.0 / 60.0, Vec3::ZERO);
+        }
+        let knocks: Vec<f32> =
+            g.cues.iter().filter_map(|c| if let Cue::Knock { gain, .. } = c { Some(*gain) } else { None }).collect();
+        assert!(!knocks.is_empty() && knocks[0] > 0.3, "it lands with a knock: {knocks:?}");
         assert_eq!(g.mood().tension, 0.0);
         g.deed(Deed::Hunt);
         assert!(g.mood().tension > 0.0 && g.mood().tension < 0.5, "out, far off: uneasy");
@@ -3422,6 +3556,7 @@ mod tests {
             g.advance(1.0 / 60.0, Vec3::ZERO);
         }
         assert!(g.mood().tension >= 0.6, "near it: tense ({:?})", g.wolf.as_ref().map(|w| w.doing()));
+        assert!(paws(&g, true) >= 2, "the wolf's paws as it comes: {}", paws(&g, true));
         assert_eq!(sound::Mood { tension: 1.0, done: false }.mix(), [0.55, 1.0, 0.0]);
         assert_eq!(sound::Mood { tension: 0.0, done: true }.mix(), [0.0, 0.0, 1.0]);
     }
