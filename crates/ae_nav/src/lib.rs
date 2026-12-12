@@ -616,7 +616,13 @@ fn steer_agents(
         let last = agent.at + 1 == agent.path.len();
         let to = target - here;
         let dist = to.length();
-        if last && dist < agent.arrive {
+        // (Someone else standing on the goal: beside them is there; it
+        // doesn't push them off it.)
+        let taken = last
+            && crowd.iter().any(|&(e, q, r, _)| {
+                e != me && q.distance(target) < r + MARGIN && q.distance(here) < ch.radius + r + MARGIN
+            });
+        if last && (dist < agent.arrive || taken) {
             agent.status = NavStatus::Arrived;
             mv.velocity = Vec3::ZERO;
             continue;
@@ -638,7 +644,11 @@ fn steer_agents(
 /// `want` (velocity) bent around the other characters in `crowd` that a
 /// walker at `p` of `radius` would meet within [`LOOKAHEAD`]: it steps
 /// away from where each will be closest, passing on its right when they
-/// meet head on, and keeps apart from those already close.
+/// meet head on, and keeps apart from those already close. Against one it
+/// touches it never walks further in, only along or away: characters
+/// don't push each other in the physics, but one that keeps walking into
+/// another standing still moves it out of the way bit by bit (a fox
+/// sniffing about shoved a figure metres while it talked).
 fn avoid(me: Entity, p: Vec2, radius: f32, want: Vec2, crowd: &[(Entity, Vec2, f32, Vec2)]) -> Vec2 {
     let speed = want.length();
     if speed < 1e-4 {
@@ -647,6 +657,7 @@ fn avoid(me: Entity, p: Vec2, radius: f32, want: Vec2, crowd: &[(Entity, Vec2, f
     let ahead = want / speed;
     let right = Vec2::new(-ahead.y, ahead.x);
     let mut push = Vec2::ZERO;
+    let mut touching: Vec<Vec2> = Vec::new();
     for &(e, q, r, v) in crowd {
         if e == me {
             continue;
@@ -656,6 +667,9 @@ fn avoid(me: Entity, p: Vec2, radius: f32, want: Vec2, crowd: &[(Entity, Vec2, f
         let d = rel.length();
         if d > 4.0 + reach {
             continue;
+        }
+        if d < radius + r + MARGIN * 0.5 && d > 1e-4 {
+            touching.push(rel / d);
         }
         // Too close already: apart.
         if d < reach {
@@ -685,5 +699,12 @@ fn avoid(me: Entity, p: Vec2, radius: f32, want: Vec2, crowd: &[(Entity, Vec2, f
     let v = want + push;
     // Never faster than wanted, and never straight back.
     let v = if v.length() > speed { v / v.length() * speed } else { v };
-    if v.dot(ahead) < -0.3 * speed { v - ahead * (v.dot(ahead) + 0.3 * speed) } else { v }
+    let mut v = if v.dot(ahead) < -0.3 * speed { v - ahead * (v.dot(ahead) + 0.3 * speed) } else { v };
+    for n in touching {
+        let into = v.dot(n);
+        if into > 0.0 {
+            v -= n * into;
+        }
+    }
+    v
 }

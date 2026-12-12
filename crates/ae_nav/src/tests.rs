@@ -195,6 +195,26 @@ fn agents_pass_each_other_head_on() {
     assert!(closest > 0.55, "kept apart: {closest:.2} m");
 }
 
+/// An agent whose goal lies just past someone standing still (not an
+/// agent: a player) walks round them, and never shoves them aside.
+#[test]
+fn an_agent_does_not_shove_one_standing_in_its_way() {
+    let mut sim = world(&[]);
+    sim.world.insert_resource(Navigation(grid(&sim)));
+    let stand = Vec3::new(0.0, 0.0, 0.0);
+    let still = agent(&mut sim, stand, stand);
+    sim.world.get_mut::<NavAgent>(still).unwrap().goal = None;
+    // Its goal just behind the one standing, so it keeps pressing on.
+    let a = agent(&mut sim, Vec3::new(-3.0, 0.0, 0.0), Vec3::new(0.45, 0.0, 0.0));
+    let start = feet(&sim, still);
+    for _ in 0..(10 * 60) {
+        sim.frame(1.0 / 60.0);
+    }
+    let moved = feet(&sim, still).xz().distance(start.xz());
+    assert!(moved < 0.05, "the one standing stays put: moved {moved:.2} m");
+    assert!(feet(&sim, a).x > -2.0, "the agent came up to it");
+}
+
 #[test]
 fn a_crowd_crosses_a_square() {
     // Ten agents on a circle, each to the opposite side.

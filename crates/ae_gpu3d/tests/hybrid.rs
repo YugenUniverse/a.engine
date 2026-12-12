@@ -280,3 +280,134 @@ fn ascii_art_hides_only_where_it_is_drawn() {
         "and don't dim what shows through (no outline around art): {behind_bright} of {bright}"
     );
 }
+
+/// `Material::figure`: a character in front of a wall in the same light
+/// is set apart by a ring of empty cells, and its letters are pale.
+#[test]
+fn a_figure_stands_out_from_the_wall_behind_it() {
+    let Ok(ctx) = headless_context() else { return };
+    // The grid with a cube in front of a wall of the same color, and
+    // whether the cube is a figure.
+    let shoot = |figure: bool| {
+        let mut g = Gpu3D::with_context(&ctx).unwrap();
+        let mut cam = Camera3D::looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 60.0);
+        cam.projection = Projection::Orthographic { height: 4.0 };
+        g.camera = cam;
+        g.lights.clear();
+        g.ambient = Vec3::splat(0.8);
+        g.rim = Vec3::splat(0.3);
+        g.figure_shade = 0.5;
+        let view = Rect::new(0, 0, 40, 20);
+        g.fit_hybrid(view, (400, 300));
+        let cube = g.upload(&Mesh::cube(1.0));
+        g.begin(Vec3::ZERO);
+        let stone = Material::color(Vec3::new(0.7, 0.6, 0.5));
+        g.draw(
+            cube,
+            Mat4::from_translation(Vec3::new(0.0, 0.0, -2.0)) * Mat4::from_scale(Vec3::new(8.0, 5.0, 1.0)),
+            &stone,
+        );
+        g.draw(cube, Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0)), &Material { figure, ..stone });
+        let mut grid = Grid::new(40, 20);
+        grid.fill(view, Cell::TRANSPARENT);
+        g.render_hybrid(&mut grid, &Style::letters()).unwrap();
+        grid
+    };
+    // The cube covers cells x 16..24, y 7..13 (10 × 15 px cells, 100 px a
+    // unit); a plain one gets an outline of edge glyphs around it.
+    let ring = |grid: &Grid| {
+        [(15, 9), (15, 11), (24, 9), (24, 11), (20, 6), (20, 13)]
+            .iter()
+            .filter(|&&(x, y)| grid.get(ae_core::pt(x, y)).unwrap().glyph == ' ')
+            .count()
+    };
+    let pale = |grid: &Grid| {
+        let c = grid.get(ae_core::pt(20, 10)).unwrap();
+        // Bluish white, not the stone's warm color.
+        c.fg.b as f32 / c.fg.r.max(1) as f32
+    };
+    let (plain, figure) = (shoot(false), shoot(true));
+    assert!(ring(&plain) <= 1, "a plain cube runs into the wall: {} empty", ring(&plain));
+    assert!(ring(&figure) == 6, "a figure has a ring of empty cells: {} empty", ring(&figure));
+    assert!(figure.get(ae_core::pt(20, 10)).unwrap().glyph != ' ', "and letters on it");
+    // (Paler, not white: a character's clothes keep their color.)
+    assert!(pale(&figure) > pale(&plain) + 0.05, "pale letters: {} vs {}", pale(&figure), pale(&plain));
+}
+
+/// `Style::auto_exposure`: a dark scene is exposed up and a bright one down
+/// to the same key (the empty sky left out), and a change of light is
+/// followed over time, not at once.
+#[test]
+fn the_exposure_follows_the_light() {
+    let Ok(ctx) = headless_context() else { return };
+    let mut g = Gpu3D::with_context(&ctx).unwrap();
+    let mut cam = Camera3D::looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 60.0);
+    cam.projection = Projection::Orthographic { height: 4.0 };
+    g.camera = cam;
+    g.lights.clear();
+    let view = Rect::new(0, 0, 40, 20);
+    g.fit_hybrid(view, (400, 300));
+    let cube = g.upload(&Mesh::cube(1.0));
+    let auto = ae_raster::AutoExposure { key: 0.3, min: 0.1, max: 50.0, speed: 1.0 };
+    let style = Style { auto_exposure: Some(auto), ..Style::letters() };
+    let frame = |g: &mut Gpu3D, light: f32, time: f32| {
+        g.ambient = Vec3::splat(light);
+        g.time = time;
+        g.begin(Vec3::ZERO);
+        // A small grey cube on black: most of the frame is empty.
+        g.draw(cube, Mat4::IDENTITY, &Material::color(Vec3::splat(0.5)));
+        let mut grid = Grid::new(40, 20);
+        grid.fill(view, Cell::TRANSPARENT);
+        g.render_hybrid(&mut grid, &style).unwrap();
+        g.exposure().unwrap()
+    };
+    // Dim: luma about 0.05; at once on the first frame.
+    let (e, avg) = frame(&mut g, 0.1, 0.0);
+    assert!((avg - 0.05).abs() < 0.015, "metered the cube, not the black: {avg}");
+    assert!((e * avg - 0.3).abs() < 0.03, "brought to the key: {e} × {avg}");
+    // Twenty times brighter: a tenth of a second later it has gone only a
+    // little of the way down; after some seconds, all of it.
+    let (soon, _) = frame(&mut g, 2.0, 0.1);
+    assert!(soon < e && soon > e * 0.6, "eases down: {e} to {soon}");
+    let mut late = soon;
+    for i in 2..60 {
+        late = frame(&mut g, 2.0, 0.1 * i as f32).0;
+    }
+    assert!((late - e / 20.0).abs() < e / 20.0 * 0.1, "settles: {late} (want {})", e / 20.0);
+}
+
+/// Under colored light, letters keep their material's own hue as much as
+/// `material_hue` asks: a grey cube in orange light gives orange letters
+/// as lit, and grey ones (at the same brightness: the same letters) with
+/// all of the material's hue.
+#[test]
+fn letters_keep_the_material_hue() {
+    let Ok(ctx) = headless_context() else { return };
+    let mut g = Gpu3D::with_context(&ctx).unwrap();
+    g.camera = Camera3D::looking_at(Vec3::new(2.0, 1.5, 3.0), Vec3::ZERO, 50.0);
+    g.lights.clear();
+    g.ambient = Vec3::new(1.0, 0.45, 0.1);
+    let view = Rect::new(0, 0, 40, 20);
+    g.fit_hybrid(view, (400, 300));
+    let cube = g.upload(&Mesh::cube(1.5));
+    let style = Style::letters();
+    let mut frame = |hue: f32| {
+        g.material_hue = hue;
+        g.begin(Vec3::ZERO);
+        g.draw(cube, Mat4::IDENTITY, &Material::color(Vec3::splat(0.6)));
+        let mut grid = Grid::new(40, 20);
+        grid.fill(view, Cell::TRANSPARENT);
+        g.render_hybrid(&mut grid, &style).unwrap();
+        let (mut sum, mut text) = (Vec3::ZERO, String::new());
+        for c in grid.cells().iter().filter(|c| c.glyph != ' ' && c.fg.a > 0) {
+            sum += Vec3::new(c.fg.r as f32, c.fg.g as f32, c.fg.b as f32);
+            text.push(c.glyph);
+        }
+        (sum / sum.max_element().max(1.0), text)
+    };
+    let (lit, lit_text) = frame(0.0);
+    let (own, own_text) = frame(1.0);
+    assert!(lit.z < 0.3, "orange as lit: {lit}");
+    assert!(own.z > 0.8 && own.y > 0.8, "grey with the material's hue: {own}");
+    assert_eq!(lit_text, own_text, "the same letters");
+}

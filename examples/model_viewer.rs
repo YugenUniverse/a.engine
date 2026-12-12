@@ -148,7 +148,11 @@ impl Viewer {
         let mut v = Self {
             letters: true,
             fine: 2,
-            style: aengine::raster::Style { exposure: 6.5, ..aengine::raster::Style::letters() },
+            style: aengine::raster::Style {
+                exposure: 1.0,
+                auto_exposure: Some(Default::default()),
+                ..aengine::raster::Style::letters()
+            },
             path,
             model: None,
             assets: Assets::new(".").hot_reload(true),

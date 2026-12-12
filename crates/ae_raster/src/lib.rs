@@ -20,7 +20,7 @@ pub mod terrain;
 pub mod texgen;
 pub mod texture;
 
-pub use ascii::{Background, ColorStyle, Glow, GlyphSet, History, Mode, Stability, Style};
+pub use ascii::{AutoExposure, Background, ColorStyle, Glow, GlyphSet, History, Mode, Stability, Style};
 pub use camera::{Camera3D, FlyCam, Follow, Orbit, Projection, Ray};
 pub use camera_rigs::{CameraPath, FirstPerson, Isometric, ShotKey};
 pub use glam;

@@ -172,11 +172,15 @@ pub struct Play {
     /// Play once and hold the last frame; on layers above the base the
     /// clip fades out by itself as it ends.
     pub once: bool,
+    /// Start from the beginning even if the clip is already playing (a
+    /// second blow, a second swing); otherwise playing the clip that's
+    /// playing changes only its speed.
+    pub restart: bool,
 }
 
 impl Default for Play {
     fn default() -> Self {
-        Self { fade: 0.25, speed: 1.0, sync: false, once: false }
+        Self { fade: 0.25, speed: 1.0, sync: false, once: false, restart: false }
     }
 }
 
@@ -192,6 +196,9 @@ impl Play {
     }
     pub fn once(self) -> Self {
         Self { once: true, ..self }
+    }
+    pub fn restart(self) -> Self {
+        Self { restart: true, ..self }
     }
 }
 
@@ -278,7 +285,8 @@ impl Player {
     }
 
     /// Fade to `clip` on `layer` (the layer's other clips fade out).
-    /// Playing the clip already playing changes only its speed.
+    /// Playing the clip already playing changes only its speed (unless
+    /// [`Play::restart`]).
     pub fn play(&mut self, model: &Model, layer: usize, clip: usize, play: Play) {
         let Some(l) = self.layers.get_mut(layer) else { return };
         let rate = if play.fade > 0.0 { 1.0 / play.fade } else { f32::INFINITY };
@@ -287,6 +295,10 @@ impl Player {
             && cur.target > 0.0
         {
             cur.speed = play.speed;
+            if play.restart {
+                cur.time = 0.0;
+                cur.once = play.once;
+            }
             return;
         }
         let duration = |c: usize| model.animations.get(c).map_or(0.0, |a| a.duration);
@@ -526,6 +538,21 @@ mod tests {
         let frames = (h.animations[walk].duration * cycles * 60.0).round() as usize;
         let steps: usize = (0..frames).map(|_| p.update(&h, 1.0 / 60.0).events.len()).sum();
         assert_eq!(steps, 6);
+    }
+
+    #[test]
+    fn a_second_blow_flinches_again() {
+        let h = Humanoid::default().build();
+        let hit = crate::humanoid::clips::HIT;
+        let mut p = Player::new();
+        p.play(&h, 0, hit, Play::default().once());
+        p.update(&h, 0.3);
+        // Played again as it is: it goes on.
+        p.play(&h, 0, hit, Play::default().once());
+        assert!(close(&p.pose(&h), &h.animations[hit].pose(&h, 0.3)));
+        // Restarted: from the top.
+        p.play(&h, 0, hit, Play::default().once().restart());
+        assert!(close(&p.pose(&h), &h.animations[hit].pose(&h, 0.0)));
     }
 
     #[test]

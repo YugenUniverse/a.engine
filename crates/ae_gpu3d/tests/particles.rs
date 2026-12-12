@@ -60,9 +60,10 @@ fn flames_rise_from_their_emitter() {
     let style = SpriteStyle::glow(set);
     let img = run(&ctx, &mut g, 45, |g| g.draw_particles(fire, &style));
     let (up, down) = halves(&img);
-    assert!(up > 300, "flames should show above the fire ({up} px)");
+    // (Small tongues, not a blob: a few hundred pixels.)
+    assert!(up > 150, "flames should show above the fire ({up} px)");
     assert!(down < up / 20, "and not sink below it ({down} px under, {up} above)");
-    assert_eq!(g.stats.sprites, 600);
+    assert_eq!(g.stats.sprites, 380);
 }
 
 #[test]

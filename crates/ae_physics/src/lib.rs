@@ -385,6 +385,22 @@ pub struct CharacterMove {
     pub velocity: Vec3,
     /// Jump if on the ground (cleared once used).
     pub jump: bool,
+    /// A shove on top of the walk (knockback, a gust, a blast; m/s): it
+    /// carries the character on and dies away (`PUSH_DRAG` a second), its
+    /// upward part lifts it off the ground at once. Add to it with
+    /// [`CharacterMove::shove`].
+    pub push: Vec3,
+}
+
+/// How fast a [`CharacterMove::push`] dies away (per second): a shove of
+/// v m/s carries a character about v / 7 m.
+pub const PUSH_DRAG: f32 = 7.0;
+
+impl CharacterMove {
+    /// Shove the character: `v` m/s more, dying away.
+    pub fn shove(&mut self, v: Vec3) {
+        self.push += v;
+    }
 }
 
 /// How a character moved in the last step (read by the game: animation,
@@ -768,22 +784,12 @@ fn sync_bodies(world: &mut World) {
 }
 
 /// What moving a character reads and writes.
-type CharacterParts<'a> = (
-    Entity,
-    &'a mut Transform,
-    &'a CharacterController,
-    &'a mut CharacterMove,
-    &'a mut CharacterState,
-    Has<Planar>,
-);
+type CharacterParts<'a> =
+    (Entity, &'a mut Transform, &'a CharacterController, &'a mut CharacterMove, &'a mut CharacterState, Has<Planar>);
 
 /// Walk the characters: their wanted moves, gravity and jumps, through
 /// the world (slopes, ledges, walls), shoving dynamic bodies.
-fn move_characters(
-    time: Res<Time>,
-    mut phys: ResMut<Physics>,
-    mut q: Query<CharacterParts>,
-) {
+fn move_characters(time: Res<Time>, mut phys: ResMut<Physics>, mut q: Query<CharacterParts>) {
     let dt = time.delta();
     if dt <= 0.0 {
         return;
@@ -812,7 +818,13 @@ fn move_characters(
             vertical = ch.jump_speed;
         }
         want.jump = false;
-        let flat = Vec3::new(want.velocity.x, 0.0, want.velocity.z);
+        if want.push.y > 0.0 {
+            vertical = vertical.max(want.push.y);
+            want.push.y = 0.0;
+        }
+        let push = Vec3::new(want.push.x, 0.0, want.push.z);
+        want.push = if push.length_squared() < 1e-4 { Vec3::ZERO } else { push * (-PUSH_DRAG * dt).exp() };
+        let flat = Vec3::new(want.velocity.x, 0.0, want.velocity.z) + push;
         let desired = (flat + Vec3::Y * vertical) * dt;
         let half = (ch.height / 2.0 - ch.radius).max(0.0);
         let shape = rp::Capsule::new_y(half, ch.radius);

@@ -176,6 +176,13 @@ pub struct Material {
     /// ASCII art, signs, anything that should read as it is drawn.
     #[serde(skip_serializing_if = "unchanged::material_painted_full")]
     pub painted_full: bool,
+    /// A character (a hero, a villager, a creature): in letters
+    /// (`Gpu3D::render_hybrid`) it reads as a dark silhouette with pale
+    /// letters on it, never lost in the dark (`Style::figure_floor`), ringed
+    /// in black wherever it stands before the scenery, however close. So
+    /// it stands out from walls and ground in the same light. GPU only.
+    #[serde(skip_serializing_if = "unchanged::material_figure")]
+    pub figure: bool,
     /// Terrain layers ([`Splat`]): the mesh's vertex colors become layer
     /// weights, and each glyph cell takes one layer's glyphs and color.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -401,6 +408,7 @@ impl Default for Material {
             painted: false,
             world_uv: false,
             painted_full: false,
+            figure: false,
             splat: None,
         }
     }
@@ -1084,6 +1092,10 @@ mod unchanged {
 
     pub fn material_painted_full(v: &bool) -> bool {
         *v == Material::default().painted_full
+    }
+
+    pub fn material_figure(v: &bool) -> bool {
+        *v == Material::default().figure
     }
 
     pub fn material_glyphs(v: &Option<SurfaceGlyphs>) -> bool {

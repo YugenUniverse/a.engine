@@ -1,6 +1,6 @@
 //! A four-legged animal made in code: a rigged body (pelvis, spine, chest,
 //! neck, head, a tail of four bones, four legs of three), with idle, walk,
-//! run and attack clips written as functions, at the same clip indices as
+//! run, attack, hit and fall clips written as functions, at the same clip indices as
 //! the [`Humanoid`](crate::Humanoid)'s ([`clips`](crate::humanoid::clips)).
 //! Its proportions make a rat, a wolf or a boar from the same rig.
 //!
@@ -12,7 +12,7 @@ use ae_raster::glam::{Mat4, Quat, Vec2, Vec3};
 use ae_raster::{Material, Mesh};
 
 use crate::anim::Pose;
-use crate::humanoid::limb;
+use crate::humanoid::{FALL_TIME, HIT_TIME, ease, flinch, limb};
 use crate::model::Model;
 use crate::rig::{Bone, Rig};
 
@@ -132,7 +132,7 @@ const RUN: Gait =
 
 impl Quadruped {
     /// The rigged animal with its clips: "Idle", "Walk", "Run", "Attack" (a
-    /// lunge and a bite).
+    /// lunge and a bite), "Hit" (a recoil), "Fall" (onto its side).
     pub fn build(&self) -> Model {
         let l = self.length.max(1e-3);
         let p = |x: f32, y: f32, z: f32| Vec3::new(x, y, z) * l;
@@ -292,7 +292,10 @@ impl Quadruped {
             model.clip("Walk", WALK.cycle, 30.0, |t, pose| gait(pose, &model, &k, &WALK, t / WALK.cycle, &soles, l));
         let run = model.clip("Run", RUN.cycle, 40.0, |t, pose| gait(pose, &model, &k, &RUN, t / RUN.cycle, &soles, l));
         let attack = model.clip("Attack", 0.5, 40.0, |t, pose| attack(pose, &k, t / 0.5, l));
-        model.animations = vec![idle, walk, run, attack];
+        let hit = model.clip("Hit", HIT_TIME, 40.0, |t, pose| hit(pose, &k, t / HIT_TIME, l));
+        let girth = self.girth;
+        let fall = model.clip("Fall", FALL_TIME, 40.0, |t, pose| fall(pose, &k, t / FALL_TIME, l, girth));
+        model.animations = vec![idle, walk, run, attack, hit, fall];
         model
     }
 }
@@ -392,6 +395,45 @@ fn attack(pose: &mut Pose, k: &Skeleton, u: f32, l: f32) {
     sway(pose, k, u * TAU * 2.0, 0.4 * (crouch + lunge));
 }
 
+/// Struck: it recoils, rump down and head up and away, then squares up.
+fn hit(pose: &mut Pose, k: &Skeleton, u: f32, l: f32) {
+    let e = flinch(u);
+    pose.translate(k.root.0, Vec3::new(0.0, -0.03 * l, -0.09 * l) * e);
+    pose.rotate(k.pelvis.0, x(0.12 * e));
+    pose.rotate(k.chest.0, x(-0.1 * e));
+    pose.rotate(k.neck.0, x(-0.35 * e));
+    pose.rotate(k.head.0, x(-0.3 * e) * Quat::from_rotation_y(0.25 * e));
+    for i in 0..4 {
+        let front = i < 2;
+        pose.rotate(k.upper[i].0, x(if front { -0.3 * e } else { 0.25 * e }));
+        pose.rotate(k.lower[i].0, x(if front { 0.2 * e } else { -0.3 * e }));
+    }
+}
+
+/// Down: the legs give, it rolls onto its side (gathering speed), the
+/// legs and head go slack, and it lies still.
+fn fall(pose: &mut Pose, k: &Skeleton, u: f32, l: f32, girth: f32) {
+    let buckle = ease(u / 0.3);
+    let v = ((u - 0.2) / 0.5).clamp(0.0, 1.0);
+    let roll = v * v;
+    let landed = ((u - 0.7) / 0.3).clamp(0.0, 1.0);
+    let bounce = (landed * PI).sin() * (1.0 - landed) * 0.1;
+    pose.rotate(k.root.0, Quat::from_rotation_z(PI / 2.0 * roll - bounce));
+    // Lying on its side, not in the ground.
+    pose.translate(k.root.0, Vec3::new(0.0, 0.5 * girth * roll * l, 0.0));
+    pose.rotate(k.neck.0, x(0.3 * buckle - 0.2 * roll));
+    pose.rotate(k.head.0, x(0.2 * buckle) * Quat::from_rotation_z(0.3 * landed));
+    for i in 0..4 {
+        let front = i < 2;
+        let give = buckle * (1.0 - 0.5 * roll);
+        pose.rotate(k.upper[i].0, x(if front { 0.5 * give } else { -0.4 * give }) * Quat::from_rotation_z(0.2 * roll));
+        pose.rotate(k.lower[i].0, x(if front { -0.7 * give } else { 0.7 * give }));
+    }
+    for (j, t) in k.tail.iter().enumerate() {
+        pose.rotate(t.0, x(0.15 * landed * (j as f32 + 1.0) / 4.0));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,7 +453,7 @@ mod tests {
         for q in [Quadruped::rat(), Quadruped::wolf()] {
             let m = q.build();
             let names: Vec<&str> = m.animations.iter().map(|a| a.name.as_str()).collect();
-            assert_eq!(names, ["Idle", "Walk", "Run", "Attack"]);
+            assert_eq!(names, ["Idle", "Walk", "Run", "Attack", "Hit", "Fall"]);
             let rest = posed(&m, 0, 0.0);
             let (lo, hi) = rest.bounds();
             assert!(lo.y.abs() < 0.03 * q.length, "paws on the ground: {}", lo.y);
@@ -440,5 +482,31 @@ mod tests {
             let bite = posed(&m, 3, 0.25).bounds().1.z;
             assert!(bite > posed(&m, 0, 0.0).bounds().1.z + 0.05 * q.length, "{bite}");
         }
+    }
+
+    /// Struck, it recoils and squares up again; down, it lies on its side
+    /// on the ground, lower than it stood.
+    #[test]
+    fn it_recoils_and_falls_on_its_side() {
+        let q = Quadruped::wolf();
+        let m = q.build();
+        // (At its very end a clip would wrap to its start: just before.)
+        let end = |t: f32, d: f32| t.min(d - 1e-3);
+        let head = |clip: usize, t: f32| {
+            let a = &m.animations[clip];
+            a.pose(&m, end(t, a.duration)).world(&m)[m.node("head").unwrap()].w_axis.truncate()
+        };
+        let snap = head(4, HIT_TIME * 0.18);
+        assert!(snap.z < head(0, 0.0).z - 0.05, "recoils: {snap}");
+        assert!(head(4, HIT_TIME).distance(head(4, 0.0)) < 0.01, "and squares up");
+        let (_, stood) = posed(&m, 0, 0.0).bounds();
+        for i in 0..=20 {
+            let t = FALL_TIME * i as f32 / 20.0;
+            let (lo, _) = posed(&m, 5, end(t, FALL_TIME)).bounds();
+            assert!(lo.y > -0.05 * q.length, "at {t:.2}s the lowest point is {:.3}", lo.y);
+        }
+        let (lo, hi) = posed(&m, 5, end(FALL_TIME, FALL_TIME)).bounds();
+        assert!(hi.y < stood.y * 0.75, "lying lower than it stood: {} vs {}", hi.y, stood.y);
+        assert!(hi.x - lo.x > 0.5 * q.legs * q.length, "its legs out to the side: {lo} {hi}");
     }
 }

@@ -72,6 +72,35 @@ fn a_character_stands_walks_and_jumps() {
     assert!(sim.world.get::<CharacterState>(w).unwrap().grounded, "landed");
 }
 
+/// A shove (knockback) carries a character about v / PUSH_DRAG metres on
+/// top of its walk and dies away; its upward part lifts it off the ground;
+/// a wall stops it like walking does.
+#[test]
+fn a_shoved_character_slides_and_stops() {
+    let mut sim = sim();
+    floor(&mut sim);
+    sim.world.spawn((Transform::from_xyz(-3.0, 1.0, 5.0), Collider::cuboid(Vec3::new(0.2, 1.0, 2.0))));
+    let w = walker(&mut sim, Vec3::ZERO);
+    let walled = walker(&mut sim, Vec3::new(0.0, 0.0, 5.0));
+    run(&mut sim, 0.3);
+    sim.world.get_mut::<CharacterMove>(w).unwrap().shove(Vec3::new(7.0, 0.0, 0.0));
+    sim.world.get_mut::<CharacterMove>(walled).unwrap().shove(Vec3::new(-20.0, 0.0, 0.0));
+    run(&mut sim, 2.0);
+    let x = at(&sim, w).x;
+    assert!((x - 1.0).abs() < 0.15, "slid about 7 / 7 = 1 m: {x}");
+    assert_eq!(sim.world.get::<CharacterMove>(w).unwrap().push, Vec3::ZERO, "and stopped");
+    assert!(at(&sim, walled).x > -2.85, "the wall stopped it: {:?}", at(&sim, walled));
+    // Up and away: off the ground, then down again.
+    sim.world.get_mut::<CharacterMove>(w).unwrap().shove(Vec3::new(0.0, 3.0, 4.0));
+    let mut top = 0.0f32;
+    for _ in 0..60 {
+        sim.frame(1.0 / 60.0);
+        top = top.max(at(&sim, w).y);
+    }
+    assert!(top > 0.15, "lifted: {top}");
+    assert!(sim.world.get::<CharacterState>(w).unwrap().grounded && at(&sim, w).z > 0.4, "landed further on");
+}
+
 #[test]
 fn slopes_up_to_the_limit_and_ledges_up_to_a_step() {
     // A ramp at 30° (walkable), one at 60° (not), a 0.2 m ledge (stepped

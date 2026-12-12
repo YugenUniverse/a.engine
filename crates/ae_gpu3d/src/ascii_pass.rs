@@ -23,6 +23,8 @@ struct Params {
     stab: [f32; 4],
     look: [f32; 4],
     look2: [f32; 4],
+    auto: [f32; 4],
+    auto2: [f32; 4],
 }
 
 #[repr(C)]
@@ -48,6 +50,14 @@ pub struct AsciiPass {
     glow_pipelines: [wgpu::ComputePipeline; 3],
     /// Each cell's nearest depth (`Style::separation`).
     depth_pipeline: wgpu::ComputePipeline,
+    /// The automatic exposure's metering (`Style::auto_exposure`).
+    meter_pipeline: wgpu::ComputePipeline,
+    /// The automatic exposure, kept from frame to frame (exposure, metered,
+    /// last average).
+    meter: wgpu::Buffer,
+    /// How far the automatic exposure eases toward the metered one in the
+    /// next `encode` (0..1: set from the frame's time step).
+    pub ease: f32,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
     /// Read-only tables: ramp, glow weights, glyph shapes.
@@ -83,6 +93,7 @@ impl AsciiPass {
         self.edge_pipeline = fresh.edge_pipeline;
         self.glow_pipelines = fresh.glow_pipelines;
         self.depth_pipeline = fresh.depth_pipeline;
+        self.meter_pipeline = fresh.meter_pipeline;
     }
 
     pub fn new(device: &wgpu::Device) -> Self {
@@ -128,6 +139,7 @@ impl AsciiPass {
                 buf(3, true),
                 buf(4, false),
                 buf(5, false),
+                buf(6, false),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -156,6 +168,9 @@ impl AsciiPass {
             edge_pipeline: make("edges_main"),
             glow_pipelines: [make("glow_extract"), make("glow_blur_x"), make("glow_blur_y")],
             depth_pipeline: make("cell_depth_main"),
+            meter_pipeline: make("meter_main"),
+            meter: storage_buf(device, "ae ascii meter", 16, wgpu::BufferUsages::COPY_SRC),
+            ease: 1.0,
             layout,
             params,
             tables: storage_buf(device, "ae ascii tables", 1024 * 4, wgpu::BufferUsages::empty()),
@@ -305,7 +320,9 @@ impl AsciiPass {
             offs: [glow_off, glyph_off, glow_a, glow_b],
             stab,
             look: [style.scatter, style.saturation, style.shade, style.separation],
-            look2: [style.outline, depth_off as f32, 0.0, 0.0],
+            look2: [style.outline, depth_off as f32, style.figure_pale, style.figure_floor],
+            auto: style.auto_exposure.map_or([0.0; 4], |a| [1.0, a.key, a.min, a.max]),
+            auto2: [self.ease.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         if n > self.cells_cap {
@@ -330,12 +347,17 @@ impl AsciiPass {
                 wgpu::BindGroupEntry { binding: 3, resource: self.tables.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: self.cells.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: self.scratch.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: self.meter.as_entire_binding() },
             ],
         });
         {
             let mut pass = encoder
                 .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ae ascii"), timestamp_writes: None });
             pass.set_bind_group(0, &bind, &[]);
+            if style.auto_exposure.is_some() {
+                pass.set_pipeline(&self.meter_pipeline);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
             if mode == Mode::Edges {
                 pass.set_pipeline(&self.edge_pipeline);
                 pass.dispatch_workgroups(raster_size.0.div_ceil(8), raster_size.1.div_ceil(8), 1);
@@ -358,6 +380,25 @@ impl AsciiPass {
             encoder.copy_buffer_to_buffer(&self.cells, 0, &self.readback, 0, bytes);
         }
         n
+    }
+
+    /// The automatic exposure now and the log-average brightness it was
+    /// metered from (`None` before any metering). Waits for the GPU: for
+    /// tests and tools, not every frame.
+    pub fn exposure(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<(f32, f32)> {
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ae ascii meter readback"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.copy_buffer_to_buffer(&self.meter, 0, &read, 0, 16);
+        queue.submit([encoder.finish()]);
+        read.map_async(wgpu::MapMode::Read, .., |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        let v: [f32; 4] = bytemuck::cast_slice(&read.get_mapped_range(..).ok()?)[..4].try_into().ok()?;
+        (v[1] > 0.5).then_some((v[0], v[2]))
     }
 
     /// The cells the last `encode` writes (also a vertex buffer).

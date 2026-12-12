@@ -143,8 +143,14 @@ pub struct Style {
     /// keep a gradient of letters instead of all turning to the densest.
     /// About linear in the darks; 1 keeps detail up to ~3× full light.
     pub shoulder: f32,
-    /// Brightness multiplier, then gamma (< 1 brightens the darks).
+    /// Brightness multiplier, then gamma (< 1 brightens the darks). With
+    /// `auto_exposure`, a compensation on top of the automatic one (1 =
+    /// as metered).
     pub exposure: f32,
+    /// Exposure set from the frame's own light (`None`: `exposure` alone):
+    /// a scene reads the same from a bright fire to a dark field, and a
+    /// new scene needs no tuning. See [`AutoExposure`].
+    pub auto_exposure: Option<AutoExposure>,
     pub gamma: f32,
     /// Edge sensitivity: lower finds more edges (Edges mode).
     pub edge_threshold: f32,
@@ -159,6 +165,12 @@ pub struct Style {
     /// Shapes mode: cells whose brightness varies less than this are flat
     /// and use the ramp; only cells with structure are shape-matched.
     pub shape_contrast: f32,
+    /// Characters (`Material::figure`, GPU only): how pale their letters
+    /// are (0 = the lit color, as any surface; 1 = near white, the color a
+    /// faint tint), and the least brightness they keep (0..1 of the ramp),
+    /// so one standing in shadow still shows as letters.
+    pub figure_pale: f32,
+    pub figure_floor: f32,
     /// Brightness at which a braille dot turns on (with `dither`, the
     /// dither pattern is spread around it).
     pub dot_threshold: f32,
@@ -251,6 +263,54 @@ impl Default for Glow {
     fn default() -> Self {
         Self { threshold: 0.7, radius: 2.5, strength: 1.0, background: 0.35 }
     }
+}
+
+/// Exposure from the frame's light, as an eye or a camera adapts: the
+/// log-average brightness of what is drawn (empty pixels, the sky, left
+/// out) is brought to `key`, within `min..max` times. On the GPU it eases
+/// there over time (`speed`, per second: a dark field after the fire takes
+/// a moment to see into); on the CPU, which keeps nothing between frames,
+/// each frame is metered on its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutoExposure {
+    /// The log-average brightness a frame is brought to.
+    pub key: f32,
+    /// Least and most the exposure is multiplied by.
+    pub min: f32,
+    pub max: f32,
+    /// How fast it adapts (1/s; ~1.5: most of the way in a second or two).
+    pub speed: f32,
+}
+
+impl Default for AutoExposure {
+    fn default() -> Self {
+        Self { key: 0.6, min: 0.25, max: 40.0, speed: 1.5 }
+    }
+}
+
+impl AutoExposure {
+    /// The exposure for a frame of log-average brightness `average`.
+    pub fn exposure(&self, average: f32) -> f32 {
+        (self.key / average.max(1e-4)).clamp(self.min, self.max)
+    }
+}
+
+/// Log-average brightness of the drawn pixels of `r` (`None`: nothing
+/// drawn), sampled on a grid of at most 64 × 64 (as the GPU meters).
+pub fn meter(r: &Raster) -> Option<f32> {
+    let (w, h) = (r.width(), r.height());
+    let (mut sum, mut n) = (0.0f32, 0usize);
+    for j in 0..64.min(h) {
+        for i in 0..64.min(w) {
+            let (x, y) = (i * w / 64.min(w), j * h / 64.min(h));
+            let k = r.index(x, y);
+            if r.depth[k].is_finite() {
+                sum += r.color[k].dot(LUMA).max(1e-4).ln();
+                n += 1;
+            }
+        }
+    }
+    (n > 0).then(|| (sum / n as f32).exp())
 }
 
 /// Largest blur half-width in cells.
@@ -356,6 +416,7 @@ impl Default for Style {
             outline: 0.0,
             shoulder: 0.0,
             exposure: 1.0,
+            auto_exposure: None,
             gamma: 1.0,
             edge_threshold: 1.0,
             edge_fill: 0.2,
@@ -364,6 +425,8 @@ impl Default for Style {
             min_coverage: 0.5,
             dot_threshold: 0.25,
             shape_contrast: 0.3,
+            figure_pale: 0.0,
+            figure_floor: 0.0,
             glyphs: None,
             glow: None,
             stability: Some(Stability::default()),
@@ -393,10 +456,13 @@ impl Style {
             glyphs: Some(Arc::new(set)),
             background: Background::Keep,
             glow: Some(Glow::default()),
-            // Form comes from shading: the glyph color follows the light
-            // (`shade`), the darks only a little lifted.
+            // Form comes from shading, carried by the letters' density
+            // (sparse to dense); their color only partly follows the light
+            // (`shade`), so a dim surface still shows its hue: thin strokes
+            // on black read grayer than the same color filled in, and color
+            // is much of what tells stone from wood, ground or cloth.
             gamma: 0.8,
-            shade: 0.85,
+            shade: 0.4,
             separation: 0.3,
             outline: 0.3,
             shoulder: 1.0,
@@ -406,10 +472,17 @@ impl Style {
             min_coverage: 0.2,
             // Flat parts: the ramp scattered, so a wall reads `wmdbpq$#@`
             // and not one glyph per row; shapes only where a cell really
-            // has structure (an edge, a crack); muted colors.
+            // has structure (an edge, a crack). Colors a little richer than
+            // the scene's (the same thinning to gray as above).
             scatter: 1.5,
             shape_contrast: 0.45,
-            saturation: 0.85,
+            saturation: 1.5,
+            // Characters: pale letters on a dark body (the reference look),
+            // never gone in the dark.
+            // (Pale, but their clothes keep their color: a red coat and a
+            // slate robe tell two characters apart.)
+            figure_pale: 0.35,
+            figure_floor: 0.3,
             ..Self::default()
         }
     }
@@ -424,7 +497,8 @@ impl Style {
         let k = 0.45 + 0.55 * l.sqrt();
         match self.color {
             ColorStyle::Full => {
-                let c = Vec3::splat(c.dot(LUMA)).lerp(c, self.saturation);
+                // (Saturation above 1 pushes a channel past 0: clamped.)
+                let c = Vec3::splat(c.dot(LUMA)).lerp(c, self.saturation).max(Vec3::ZERO);
                 let m = c.max_element();
                 let even = if m <= 1e-6 { Vec3::splat(k * 0.5) } else { c / m * k };
                 // As lit: exposure and gamma on the color itself.
@@ -589,6 +663,14 @@ fn draw_with(r: &Raster, grid: &mut Grid, view: Rect, style: &Style, mut history
     if view.w <= 0 || view.h <= 0 || r.width() == 0 || r.height() == 0 {
         return;
     }
+    let metered;
+    let style = match (style.auto_exposure, meter(r)) {
+        (Some(a), Some(avg)) => {
+            metered = Style { exposure: style.exposure * a.exposure(avg), ..style.clone() };
+            &metered
+        }
+        _ => style,
+    };
     let sx = (r.width() / view.w as usize).max(1);
     let sy = (r.height() / view.h as usize).max(1);
     let cols = (r.width() / sx).min(view.w as usize);

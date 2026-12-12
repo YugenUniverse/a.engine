@@ -54,15 +54,23 @@ pub struct ModelDraw {
     pub gpu: GpuModel,
     pub model: Arc<Model>,
     pub glyphs: Option<SurfaceGlyphs>,
+    /// A character: drawn with `Material::figure` (a silhouette with pale
+    /// letters and a ring in letters).
+    pub figure: bool,
 }
 
 impl ModelDraw {
     pub fn new(gpu: GpuModel, model: Arc<Model>) -> Self {
-        Self { gpu, model, glyphs: None }
+        Self { gpu, model, glyphs: None, figure: false }
     }
 
     pub fn with_glyphs(self, glyphs: SurfaceGlyphs) -> Self {
         Self { glyphs: Some(glyphs), ..self }
+    }
+
+    /// Mark it a character (see [`ModelDraw::figure`]).
+    pub fn figure(self) -> Self {
+        Self { figure: true, ..self }
     }
 }
 
@@ -260,10 +268,7 @@ pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
             out.meshes += 1;
         }
         if let Some(d) = world.get::<ModelDraw>(e) {
-            let restyle = |m: &Material| match d.glyphs {
-                Some(glyphs) => Material { glyphs: Some(glyphs), ..*m },
-                None => *m,
-            };
+            let restyle = |m: &Material| Material { glyphs: d.glyphs.or(m.glyphs), figure: d.figure || m.figure, ..*m };
             match world.get::<Animator>(e) {
                 Some(a) => {
                     let pose = a.player.pose(&d.model);

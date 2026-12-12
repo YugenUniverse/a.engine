@@ -143,6 +143,8 @@ struct Globals {
     field: [f32; 4],
     field2: [f32; 4],
     winds: [[f32; 4]; 2 * MAX_WINDS],
+    /// Characters' rim light (rgb) and body shade (w).
+    rim: [f32; 4],
 }
 
 #[repr(C)]
@@ -198,7 +200,8 @@ impl MaterialRaw {
             emissive: [m.emissive.x, m.emissive.y, m.emissive.z, m.shininess],
             extra: [
                 if m.unlit { 1.0 } else { 0.0 },
-                0.0,
+                // Style id, read by the ASCII pass (1: a character).
+                if m.figure { 1.0 } else { 0.0 },
                 if m.field_lit { 1.0 } else { 0.0 },
                 match m.field_surface {
                     FieldSurface::Solid => 0.0,
@@ -430,6 +433,25 @@ pub struct Gpu3D {
     /// frame: low keeps the ground dark under the strokes, as in the
     /// reference look (letters and grass on near-black). 1 = as lit.
     pub painted_light: f32,
+    /// Rim light on characters (`Material::figure`): this color at their
+    /// edges, where the surface turns away from the eye, and their body
+    /// darkened toward the middle by `figure_shade` (0 = as lit). Their
+    /// shape reads against walls and ground in the same light, the way a
+    /// back light picks out an actor. Zero: off.
+    pub rim: Vec3,
+    pub figure_shade: f32,
+    /// How much a surface's letters keep its own color under colored
+    /// light (hybrid frames; 0 = as lit, 1 = the material's hue at the
+    /// lit brightness). Firelight turns stone, wood, ground and cloth all
+    /// the same orange; letters are thin strokes on black, so color is
+    /// much of what tells one material from another. The light's
+    /// brightness is kept either way (the letters and their density don't
+    /// change), only the hue moves toward the material's. Half by default:
+    /// firelight still warms what it lights.
+    pub material_hue: f32,
+    /// When the automatic exposure (`Style::auto_exposure`) last adapted
+    /// (`time`), to ease it by the time passed since.
+    metered_at: Option<f32>,
     /// Letters across each grid cell (and down it) in a hybrid frame
     /// (set before `fit_hybrid`): 1 = the converter writes the grid's own
     /// cells; 2 or more = it works on a finer grid whose letters are drawn
@@ -847,6 +869,10 @@ impl Gpu3D {
             hybrid_pass: false,
             letter_px: (10.0, 72.0),
             painted_light: 0.35,
+            rim: Vec3::ZERO,
+            figure_shade: 0.0,
+            material_hue: 0.5,
+            metered_at: None,
             place: None,
             fine_letters: 1,
             fine_grid: None,
@@ -1438,13 +1464,14 @@ impl Gpu3D {
                 if self.glyph_pass { 1.0 } else { 0.0 },
                 if self.hybrid_pass { 1.0 } else { 0.0 },
                 if self.hybrid_pass { self.painted_light } else { 1.0 },
-                0.0,
+                if self.hybrid_pass { self.material_hue } else { 0.0 },
             ],
             time: [self.time, self.winds.len().min(MAX_WINDS) as f32, 0.0, 0.0],
             cluster,
             cluster2: [cluster2[0], cluster2[1], 0.0, 0.0],
             field,
             field2,
+            rim: [self.rim.x, self.rim.y, self.rim.z, self.figure_shade],
             winds: {
                 let mut w = [[0.0; 4]; 2 * MAX_WINDS];
                 for (k, wind) in self.winds.iter().take(MAX_WINDS).enumerate() {
@@ -1619,6 +1646,22 @@ impl Gpu3D {
     /// of them. Fit with [`Gpu3D::fit_hybrid`]. Leave the view's cells
     /// transparent (`Background::Keep`) so the strokes show between
     /// letters; where a solid is, the layer is dark under its letters.
+    /// The automatic exposure now and the log-average brightness it was
+    /// metered from (`None` before a frame with `Style::auto_exposure`).
+    /// Waits for the GPU: for tests and tools.
+    pub fn exposure(&self) -> Option<(f32, f32)> {
+        self.ascii.exposure(&self.device, &self.queue)
+    }
+
+    /// How far the automatic exposure eases this frame: by the time
+    /// passed since it last did (at once the first time, or after a jump).
+    fn ease_exposure(&mut self, style: &Style) {
+        let Some(a) = style.auto_exposure else { return };
+        let dt = self.metered_at.map_or(f32::INFINITY, |t| self.time - t);
+        self.ascii.ease = if (0.0..1.0).contains(&dt) { 1.0 - (-dt * a.speed.max(0.0)).exp() } else { 1.0 };
+        self.metered_at = Some(self.time);
+    }
+
     pub fn render_hybrid(&mut self, grid: &mut Grid, style: &Style) -> Result<Layer, String> {
         self.hybrid_pass = true;
         self.upload_frame();
@@ -1632,6 +1675,7 @@ impl Gpu3D {
         };
         let fine = self.fine_grid.is_some().then(|| self.letter_glyphs(style)).flatten();
         self.ascii.read_back = self.fine_grid.is_none();
+        self.ease_exposure(style);
         let t = self.targets.as_ref().expect("fit_hybrid before rendering");
         let n = self.ascii.encode(
             &self.device,
@@ -1973,6 +2017,7 @@ impl Gpu3D {
         self.upload_frame();
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.encode_scene(&mut encoder);
+        self.ease_exposure(style);
         let t = self.targets.as_ref().unwrap();
         let n = self.ascii.encode(
             &self.device,
@@ -2031,6 +2076,8 @@ impl Gpu3D {
         let staging = Targets::new(&self.device, size);
         staging.upload(&self.queue, raster);
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        // (A picture of its own: metered on its own.)
+        self.ascii.ease = 1.0;
         let n = self.ascii.encode(
             &self.device,
             &self.queue,

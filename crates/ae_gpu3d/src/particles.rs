@@ -97,18 +97,22 @@ impl ParticleEmitter {
     /// A campfire's flames: rising, swirling, yellow cooling to deep red.
     pub fn flame(pos: Vec3) -> Self {
         Self {
-            count: 600,
+            // Few enough, small enough and not so bright that where they
+            // overlap the core stays yellow and orange, not a white blob
+            // that hides what stands behind the fire; tongues narrowing to
+            // tips as they rise.
+            count: 380,
             pos,
-            shape: EmitShape::Disc(0.18),
-            spread: 0.2,
+            shape: EmitShape::Disc(0.16),
+            spread: 0.15,
             speed: (0.6, 1.3),
-            life: (0.5, 1.0),
+            life: (0.45, 0.9),
             gravity: Vec3::Y * 2.6,
             drag: 1.2,
             wind: 0.6,
             turbulence: 2.5,
-            size: (0.2, 0.06),
-            colors: [Vec3::new(3.0, 2.3, 0.9), Vec3::new(2.4, 0.9, 0.2), Vec3::new(0.6, 0.08, 0.02)],
+            size: (0.15, 0.035),
+            colors: [Vec3::new(1.9, 1.35, 0.45), Vec3::new(1.6, 0.55, 0.12), Vec3::new(0.45, 0.06, 0.02)],
             glyphs: 3,
             flicker: 0.25,
             ..Self::default()

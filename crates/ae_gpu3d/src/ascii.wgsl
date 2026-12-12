@@ -19,7 +19,10 @@ struct Params {
     offs: vec4<u32>,      // tables: glow weights, glyphs; scratch: glow a, glow b
     stab: vec4<f32>,      // stability: margin, release, on (memory valid); w = shoulder
     look: vec4<f32>,      // scatter (ramp levels), saturation, shade, separation (m)
-    look2: vec4<f32>,     // x = outline brightness, y = scratch offset of the cells' nearest depths
+    look2: vec4<f32>,     // x = outline brightness, y = scratch offset of the cells' nearest depths,
+                          // z = characters' paleness, w = their least brightness
+    meter1: vec4<f32>,      // automatic exposure: on, key, least, most
+    meter2: vec4<f32>,     // x = how far to ease toward the metered exposure this frame (1 = at once)
 };
 
 // flags
@@ -75,6 +78,15 @@ fn margin() -> f32 { return p.stab.x; }
 @group(0) @binding(3) var<storage, read> tables: array<f32>;
 @group(0) @binding(4) var<storage, read_write> cells: array<CellOut>;
 @group(0) @binding(5) var<storage, read_write> scratch: array<vec4<f32>>;
+// The automatic exposure, kept from frame to frame: x = exposure, y = 1
+// once metered.
+@group(0) @binding(6) var<storage, read_write> meter: array<vec4<f32>>;
+
+// The exposure: the style's, times the metered one when automatic.
+fn expo() -> f32 {
+    if (p.meter1.x > 0.5 && meter[0].y > 0.5) { return p.f0.x * meter[0].x; }
+    return p.f0.x;
+}
 
 fn ramp_char(i: u32) -> u32 { return bitcast<u32>(tables[i]); }
 fn glow_w(i: i32) -> f32 { return tables[p.offs.x + u32(i)]; }
@@ -130,24 +142,45 @@ fn cell_hash(x: i32, y: i32) -> f32 {
     return f32(h >> 8u) / 16777216.0;
 }
 
+// This cell shows a character (`Material::figure`): pale letters, a least
+// brightness, a dark ring around it.
+var<private> figure: bool = false;
+const FIGURE_TOP: f32 = 0.6;
+
 fn tone(c: vec3<f32>) -> f32 {
-    var l = dot(c, LUM) * p.f0.x;
+    var l = dot(c, LUM) * expo();
     let s = p.stab.w;
     if (s > 1e-4) { l = (1.0 - exp(-s * max(l, 0.0))) / min(s, 1.0); }
-    return pow(clamp(l, 0.0, 1.0), max(p.f0.y, 0.01));
+    l = pow(clamp(l, 0.0, 1.0), max(p.f0.y, 0.01));
+    // A character: from its least brightness up to FIGURE_TOP (sparser
+    // letters than walls in the same light: dark shows between them).
+    if (figure) { l = p.look2.w + l * (FIGURE_TOP - p.look2.w); }
+    return l;
 }
 
 fn glyph_fg(c: vec3<f32>, l: f32) -> u32 {
     let k = 0.45 + 0.55 * sqrt(l);
     let cs = color_style();
     if (cs == 0u) {
-        let c = mix(vec3<f32>(dot(c, LUM)), c, p.look.y);
+        // (Saturation above 1 pushes a channel past 0: clamped.)
+        let c = max(mix(vec3<f32>(dot(c, LUM)), c, p.look.y), vec3<f32>(0.0));
         let m = max(c.x, max(c.y, c.z));
         var even = vec3<f32>(k * 0.5);
         if (m > 1e-6) { even = c / m * k; }
         // As lit: exposure and gamma on the color itself.
-        let lit = pow(clamp(c * p.f0.x, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(max(p.f0.y, 0.01)));
-        return pack(to255(mix(even, lit, p.look.z)), 255u);
+        let lit = pow(clamp(c * expo(), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(max(p.f0.y, 0.01)));
+        var fg = mix(even, lit, p.look.z);
+        if (figure) {
+            // Pale: a cool near-white at the cell's brightness, the
+            // character's own color a tint (its light and shade stay).
+            // (Its dark features stay dark: the paleness follows the cell's
+            // brightness within the character's band, so eyes and brows
+            // keep a darker color than the skin around them.)
+            let band = clamp((l - p.look2.w) / max(FIGURE_TOP - p.look2.w, 1e-3), 0.0, 1.0);
+            let pale = vec3<f32>(0.9, 0.93, 1.0) * (0.25 + 0.75 * band);
+            fg = mix(fg, max(pale, fg * 0.8), p.look2.z);
+        }
+        return pack(to255(fg), 255u);
     } else if (cs == 1u) {
         return pack(scale255(p.mono.xyz, k), 255u);
     }
@@ -157,7 +190,7 @@ fn glyph_fg(c: vec3<f32>, l: f32) -> u32 {
 fn block255(c: vec3<f32>) -> vec3<f32> {
     let cs = color_style();
     if (cs == 0u) {
-        let e = clamp(c * p.f0.x, vec3<f32>(0.0), vec3<f32>(1.0));
+        let e = clamp(c * expo(), vec3<f32>(0.0), vec3<f32>(1.0));
         return to255(pow(e, vec3<f32>(max(p.f0.y, 0.01))));
     } else if (cs == 1u) {
         return scale255(p.mono.xyz, tone(c));
@@ -201,9 +234,11 @@ var<private> dim: f32 = 1.0;
 // Occluder depths past this are ASCII art (see `fs_occluder`).
 const ART_OCCLUDER: f32 = 1e8;
 
-// The nearest view depth in cell (cx, cy) (3.4e38: nothing there).
-fn cell_min_depth(cx: u32, cy: u32) -> f32 {
+// The nearest view depth in cell (cx, cy) (3.4e38: nothing there), and
+// the style id of the surface there (1: a character).
+fn cell_min_depth(cx: u32, cy: u32) -> vec2<f32> {
     var m = 3.4e38;
+    var at = vec2<i32>(-1, -1);
     for (var y = cy * p.sub.y; y < (cy + 1u) * p.sub.y; y = y + 1u) {
         for (var x = cx * p.sub.x; x < (cx + 1u) * p.sub.x; x = x + 1u) {
             // Negative: an occluder (drawn behind the cells), counted here,
@@ -212,10 +247,15 @@ fn cell_min_depth(cx: u32, cy: u32) -> f32 {
             let a = texel(x, y).a;
             if (a < -ART_OCCLUDER) { continue; }
             let d = abs(a);
-            if (d > 0.0) { m = min(m, d); }
+            if (d > 0.0 && d < m) {
+                m = d;
+                at = vec2<i32>(i32(x), i32(y));
+            }
         }
     }
-    return m;
+    var id = 0.0;
+    if (at.x >= 0) { id = textureLoad(normal_tex, at, 0).w; }
+    return vec2<f32>(m, id);
 }
 
 // Cell (cx, cy)'s nearest depth, from the `cell_depth_main` pass.
@@ -223,13 +263,19 @@ fn near_depth(cx: u32, cy: u32) -> f32 {
     return scratch[u32(p.look2.y) + cy * u32(p.view.z) + cx].x;
 }
 
-// Pass (separation on): each cell's nearest depth, once, for itself and
-// its neighbours' outline test.
+// Whether a character is the nearest thing in cell (cx, cy).
+fn near_figure(cx: u32, cy: u32) -> bool {
+    return scratch[u32(p.look2.y) + cy * u32(p.view.z) + cx].y > 0.5;
+}
+
+// Pass (separation on): each cell's nearest depth and what is there, once,
+// for itself and its neighbours' outline test.
 @compute @workgroup_size(8, 8)
 fn cell_depth_main(@builtin(global_invocation_id) id: vec3<u32>) {
     let cols = u32(p.view.z);
     if (id.x >= cols || id.y >= u32(p.view.w)) { return; }
-    scratch[u32(p.look2.y) + id.y * cols + id.x] = vec4<f32>(cell_min_depth(id.x, id.y), 0.0, 0.0, 0.0);
+    let d = cell_min_depth(id.x, id.y);
+    scratch[u32(p.look2.y) + id.y * cols + id.x] = vec4<f32>(d.x, d.y, 0.0, 0.0);
 }
 
 fn texel(x: u32, y: u32) -> vec4<f32> {
@@ -308,7 +354,11 @@ fn ramp_from(a: Acc, idx: u32, px: i32, py: i32, prev: u32) -> u32 {
     var v = l * f32(n - 1u) + d;
     // Scatter lit cells only: shadow stays empty.
     if (v >= 0.5) {
-        v = max(v + (cell_hash(px, py) - 0.5) * p.look.x, 1.0);
+        // (Not on a character: its letters follow its features, eyes and
+        // mouth, not a random weight.)
+        var scatter = p.look.x;
+        if (figure) { scatter = 0.0; }
+        v = max(v + (cell_hash(px, py) - 0.5) * scatter, 1.0);
     }
     var k = min(u32(max(rnd(v), 0.0)), n - 1u);
     let pk = held(prev, HOLD_RAMP);
@@ -583,6 +633,15 @@ const TONE_WEIGHT: f32 = 6.0;
 
 // Shapes: last frame's glyph stays while its error is within the margin of
 // the best.
+// How much a cell's brightness must vary to be matched by shape. A
+// character's tone is squeezed into a narrow band (FIGURE_TOP above its
+// floor), so its threshold is scaled to that band, and halved: its
+// details (eyes, brows, a mouth, the hands) are what it is read by.
+fn shape_contrast() -> f32 {
+    if (figure) { return p.f1.z * (FIGURE_TOP - p.look2.w) * 0.5; }
+    return p.f1.z;
+}
+
 fn shape_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32, prev: u32) -> u32 {
     let a = part(cx, cy, 1u, 1u, 0u, 0u);
     if (coverage(a) < p.f1.x * 0.5) { return 0u; }
@@ -597,7 +656,7 @@ fn shape_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32, prev: u32) -> u32 {
         qlo = min(qlo, v);
         qhi = max(qhi, v);
     }
-    if (qhi - qlo < p.f1.z * 0.5) {
+    if (qhi - qlo < shape_contrast() * 0.5) {
         return ramp_from(a, idx, px, py, prev);
     }
     let gsx = u32(glyph_data(0));
@@ -619,7 +678,7 @@ fn shape_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32, prev: u32) -> u32 {
             tsum = tsum + v;
         }
     }
-    if (hi - lo < p.f1.z) {
+    if (hi - lo < shape_contrast()) {
         return ramp_from(a, idx, px, py, prev);
     }
     let nf = f32(max(n, 1u));
@@ -758,11 +817,20 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (sep > 0.0) {
         let me = near_depth(id.x, id.y);
         near_cut = me + sep;
+        figure = near_figure(id.x, id.y);
         var dark = false;
-        if (id.x > 0u) { dark = dark || near_depth(id.x - 1u, id.y) < me - sep; }
-        if (id.x + 1u < cols) { dark = dark || near_depth(id.x + 1u, id.y) < me - sep; }
-        if (id.y > 0u) { dark = dark || near_depth(id.x, id.y - 1u) < me - sep; }
-        if (id.y + 1u < rows) { dark = dark || near_depth(id.x, id.y + 1u) < me - sep; }
+        // Beside a character in front of it (by any depth): black, the
+        // character's silhouette ring.
+        var ring = false;
+        for (var k = 0u; k < 4u; k = k + 1u) {
+            var q = vec2<i32>(i32(id.x), i32(id.y));
+            if (k == 0u) { q.x -= 1; } else if (k == 1u) { q.x += 1; } else if (k == 2u) { q.y -= 1; } else { q.y += 1; }
+            if (q.x < 0 || q.y < 0 || q.x >= i32(cols) || q.y >= i32(rows)) { continue; }
+            let d = near_depth(u32(q.x), u32(q.y));
+            dark = dark || d < me - sep;
+            ring = ring || (!figure && near_figure(u32(q.x), u32(q.y)) && d < me);
+        }
+        if (ring) { return; }
         if (dark) {
             if (p.look2.x <= 0.0) { return; }
             dim = p.look2.x;
@@ -782,4 +850,37 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         default: {}
     }
     cells[idx].hold = now;
+}
+
+
+// Metering for the automatic exposure: one workgroup samples the drawn
+// pixels on a 64 × 64 grid (empty ones, the sky, left out), takes their
+// log-average brightness and eases the exposure toward key / average (in
+// log space, so up and down take as long). Same as ae_raster's `meter`.
+var<workgroup> sums: array<vec2<f32>, 256>;
+
+@compute @workgroup_size(256)
+fn meter_main(@builtin(local_invocation_index) t: u32) {
+    let w = p.counts.y;
+    let h = p.counts.z;
+    var acc = vec2<f32>(0.0);
+    for (var i = t; i < 4096u; i = i + 256u) {
+        let x = (i % 64u) * w / 64u;
+        let y = (i / 64u) * h / 64u;
+        let c = textureLoad(color_tex, vec2<i32>(i32(x), i32(y)), 0);
+        if (c.a > 0.0) { acc += vec2<f32>(log(max(dot(c.rgb, LUM), 1e-4)), 1.0); }
+    }
+    sums[t] = acc;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s = s >> 1u) {
+        if (t < s) { sums[t] += sums[t + s]; }
+        workgroupBarrier();
+    }
+    if (t == 0u && sums[0].y > 0.0) {
+        let avg = exp(sums[0].x / sums[0].y);
+        let want = clamp(p.meter1.y / max(avg, 1e-4), p.meter1.z, p.meter1.w);
+        var e = want;
+        if (meter[0].y > 0.5) { e = exp(mix(log(max(meter[0].x, 1e-4)), log(want), p.meter2.x)); }
+        meter[0] = vec4<f32>(e, 1.0, avg, 0.0);
+    }
 }

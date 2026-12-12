@@ -19,22 +19,40 @@
 //! the rubble, running when far behind. The status line says what it's
 //! doing.
 //!
-//! Arrows / WASD: walk (relative to the camera; the figure walks its trail
-//! by itself after a few idle seconds, or press o) · space: jump · mouse: drag to orbit,
+//! Arrows / WASD: walk (relative to the camera; o: the figure walks its
+//! trail by itself, until you walk it again) · space: jump · mouse: drag to orbit,
 //! wheel to zoom · 1 / 2 / 3: wide / mid / close shot · c: cinematic (the
 //! shot changes by itself) · g: grass · b: bloom · f: fog · r: resolution
 //! (auto by default: fewer pixels where the scene gets heavy, like close to
 //! the ruin, to hold 60 fps; or fixed 100 / 75 / 50%)
 //! · p: pause · q: quit.
 //!
+//! Lanterns (the flagship slice grows here): Wren, the lantern keeper,
+//! sits by the fire. Talk to her (t): the meadow's lanterns went dark when
+//! a shade-wolf came with the fog. Take it on and it comes up out of the
+//! west meadow: it closes in, crouches (eyes flaring), lunges and bites,
+//! stands winded a moment, backs off and comes again. Swing your lantern
+//! (e, or the right mouse button) when it's in reach: four blows. It bites
+//! five times and you wake by the fire. Bring the news back to Wren, and
+//! the lanterns are lit again.
+//!
 //! Needs the GPU window (the picture goes straight to the screen); in a
 //! terminal it says so and quits.
 
+mod talk;
+mod wolf;
+
 use std::f32::consts::{PI, TAU};
+
+use talk::{Said, Talk, bye, line, to};
+#[cfg(test)]
+use wolf::WolfDo;
+use wolf::{WOLF_HP, Wolf, shade_wolf};
 
 use aengine::ai::{Curve, Fsm, Noise, Noticeable, Perception, Senses, Utility, add_perception, consider};
 use aengine::app::actions::{Binding, InputMap};
-use aengine::asset::{Humanoid, Model, Play, Player};
+use aengine::asset::humanoid::clips;
+use aengine::asset::{Held, Humanoid, Model, Play, Player, Pose};
 use aengine::core::{PadAxis, PadButton};
 use aengine::fx::Shake;
 use aengine::gpu3d::{
@@ -72,11 +90,12 @@ const SCALES: [f32; 3] = [1.0, 0.75, 0.5];
 /// Camera distance of the wide, mid and close shots.
 const SHOTS: [f32; 3] = [30.0, 8.5, 2.4];
 const WALK_SPEED: f32 = 1.2;
+/// With the wolf near, the figure hurries (runs).
+const ALERT_SPEED: f32 = 2.6;
+const ALERT_RANGE: f32 = 10.0;
 /// The body's clips (see `Humanoid::build`).
 const IDLE_CLIP: usize = 0;
 const WALK: usize = 1;
-/// Seconds without input before the figure walks its trail again.
-const IDLE: f32 = 4.0;
 /// The trail (xz): up from the meadow, in through the gap, round the fire,
 /// out and back down.
 /// A signpost beside the trail's first bend, facing back down to the meadow.
@@ -201,6 +220,104 @@ const FOX_SCALE: f32 = 0.0065;
 /// Its run is authored slow (a lazy lope at 1x, as the model viewer found).
 const FOX_RUN_PACE: f32 = 1.7;
 
+/// Wren, the lantern keeper: where she sits by the fire (from the ruin's
+/// centre), and how near to talk.
+const KEEPER_SPOT: Vec2 = Vec2::new(-1.0, -1.9);
+const TALK_RANGE: f32 = 2.3;
+/// The shade-wolf's den, in the west meadow.
+const WOLF_DEN: Vec2 = Vec2::new(-11.0, 7.0);
+/// Lantern posts along the lower trail: dark while the wolf hunts.
+const POSTS: [Vec2; 4] = [Vec2::new(6.1, 5.95), Vec2::new(6.4, 0.4), Vec2::new(-5.4, 0.15), Vec2::new(-4.0, 6.7)];
+/// The figure's health, its swing (the attack clip's length; the blow lands
+/// at SWING_HIT) and its reach in front.
+const HERO_HP: i32 = 5;
+const SWING: f32 = 0.55;
+const SWING_HIT: f32 = 0.26;
+const REACH: f32 = 1.75;
+/// Down this long before waking by the fire (s).
+const DOWN: f32 = 3.0;
+
+/// What a choice in a talk does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Deed {
+    /// Take on the wolf (it comes up out of the meadow).
+    Hunt,
+    /// The news brought back: the lanterns are lit again.
+    Thanks,
+}
+
+/// How the quest stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Quest {
+    Unasked,
+    Hunting,
+    /// The wolf is down; Wren doesn't know yet.
+    Slain,
+    Done,
+}
+
+/// What Wren says, by how the quest stands.
+fn wren_says(quest: Quest) -> Vec<talk::Line<Deed>> {
+    const W: &str = "Wren, the lantern keeper";
+    match quest {
+        Quest::Unasked => vec![
+            line(
+                W,
+                "Evening, traveller. Sit by the fire if you like; it's the only light left. The lanterns down the \
+                 meadow went out, one by one, three nights ago.",
+                vec![to("What put them out?", 1), to("Why keep a fire up here?", 4), bye("I'll be on my way.")],
+            ),
+            line(
+                W,
+                "A shade-wolf. It came up with the fog. Where it walks the flames shrink and die. It hates fire, but \
+                 it's hungry enough not to care any more.",
+                vec![to("I'll drive it off.", 2).doing(Deed::Hunt), to("Not my trouble.", 3)],
+            ),
+            line(
+                W,
+                "Then swing that lantern of yours at it: fire bites a shade. Watch it, though. When it crouches and \
+                 its eyes flare, it's about to spring: step aside, then strike while it stands winded. It dens in \
+                 the west meadow.",
+                vec![],
+            ),
+            line(W, "No. Not yet, anyway. The fire will be here if you change your mind.", vec![]),
+            line(
+                W,
+                "Someone has to. The stones remember who kept the light. So do I.",
+                vec![to("What put the lanterns out?", 1), bye("Goodnight, Wren.")],
+            ),
+        ],
+        Quest::Hunting => vec![
+            line(
+                W,
+                "It's still out there. I can hear it at the edge of the light.",
+                vec![to("How do I fight it?", 1), bye("Back to it, then.")],
+            ),
+            line(
+                W,
+                "Wait for it. It crouches, its eyes flare, and it springs. Step back, or take the bite, and while it \
+                 stands winded, strike. Four good blows should do. If it gets the better of you, you'll wake here by \
+                 the fire.",
+                vec![],
+            ),
+        ],
+        Quest::Slain => vec![
+            line(
+                W,
+                "The meadow's gone quiet... You did it. Look: the fog's lifting off the trail.",
+                vec![to("It came apart in sparks.", 1).doing(Deed::Thanks)],
+            ),
+            line(
+                W,
+                "Then the light's taken it back. I'll go down and light the lanterns. Rest by the fire a while; \
+                 you've earned it.",
+                vec![],
+            ),
+        ],
+        Quest::Done => vec![line(W, "Look at them burn. The meadow's ours again. Thank you, traveller.", vec![])],
+    }
+}
+
 /// What the player can do (bound to keys, mouse and gamepad in
 /// `controls()`; rebound on the controls screen, `k`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +327,8 @@ enum Act {
     Left,
     Right,
     Jump,
+    Attack,
+    Talk,
     LookLeft,
     LookRight,
     LookUp,
@@ -230,12 +349,14 @@ enum Act {
 }
 
 /// The actions the controls screen lists (rebindable).
-const PLAY_ACTS: [Act; 16] = [
+const PLAY_ACTS: [Act; 18] = [
     Act::Forward,
     Act::Back,
     Act::Left,
     Act::Right,
     Act::Jump,
+    Act::Attack,
+    Act::Talk,
     Act::LookLeft,
     Act::LookRight,
     Act::LookUp,
@@ -260,6 +381,8 @@ fn controls() -> InputMap<Act> {
         (Act::Left, vec![c('a'), K(Key::Left), Axis(PadAxis::LeftX, false)]),
         (Act::Right, vec![c('d'), K(Key::Right), Axis(PadAxis::LeftX, true)]),
         (Act::Jump, vec![c(' '), Pad(PadButton::South)]),
+        (Act::Attack, vec![c('e'), Mouse(aengine::core::MouseButton::Right), Pad(PadButton::West)]),
+        (Act::Talk, vec![c('t'), K(Key::Enter), Pad(PadButton::East)]),
         (Act::LookLeft, vec![c('z'), Axis(PadAxis::RightX, false)]),
         (Act::LookRight, vec![c('x'), Axis(PadAxis::RightX, true)]),
         (Act::LookUp, vec![Axis(PadAxis::RightY, true)]),
@@ -285,6 +408,8 @@ fn controls() -> InputMap<Act> {
         (Act::Left, "walk left"),
         (Act::Right, "walk right"),
         (Act::Jump, "jump"),
+        (Act::Attack, "swing the lantern"),
+        (Act::Talk, "talk"),
         (Act::LookLeft, "look left"),
         (Act::LookRight, "look right"),
         (Act::LookUp, "look up"),
@@ -306,7 +431,7 @@ fn controls() -> InputMap<Act> {
     for (a, n) in names {
         m = m.action(a, &n.replace(' ', "_"));
     }
-    m = m.context("play", false).context("menu", true);
+    m = m.context("play", false).context("menu", true).context("talk", true);
     for (a, bs) in play {
         for b in bs {
             m = m.bind("play", a, b);
@@ -317,7 +442,23 @@ fn controls() -> InputMap<Act> {
             m = m.bind("menu", a, b);
         }
     }
+    // Talking: up and down through the choices, on, away.
+    let talk = [
+        (Act::MenuUp, vec![K(Key::Up), c('w'), Pad(PadButton::DPadUp), Axis(PadAxis::LeftY, true)]),
+        (Act::MenuDown, vec![K(Key::Down), c('s'), Pad(PadButton::DPadDown), Axis(PadAxis::LeftY, false)]),
+        (
+            Act::MenuPick,
+            vec![K(Key::Enter), c(' '), c('t'), c('e'), Pad(PadButton::South), Mouse(aengine::core::MouseButton::Left)],
+        ),
+        (Act::MenuBack, vec![K(Key::Escape), Pad(PadButton::East)]),
+    ];
+    for (a, bs) in talk {
+        for b in bs {
+            m = m.bind("talk", a, b);
+        }
+    }
     m.set_active("menu", false);
+    m.set_active("talk", false);
     m
 }
 
@@ -401,9 +542,11 @@ struct ControlsScreen {
 struct World3 {
     sim: Sim,
     walker: Entity,
+    keeper: Entity,
     ground: Entity,
     rubble: Vec<(Entity, f32)>,
     fox: Entity,
+    posts: Vec<Entity>,
 }
 
 fn build_world(land: &Heightmap, start: Vec3) -> World3 {
@@ -442,6 +585,22 @@ fn build_world(land: &Heightmap, start: Vec3) -> World3 {
     w.spawn((Transform::from_translation(fire + Vec3::Y * 0.2), Collider::cylinder(0.25, 0.6)));
     let post = land.ground(SIGN.x, SIGN.y);
     w.spawn((Transform::from_translation(post + Vec3::Y * 0.6), Collider::cylinder(0.6, 0.08)));
+    let posts = POSTS
+        .iter()
+        .map(|p| {
+            w.spawn((Transform::from_translation(land.ground(p.x, p.y) + Vec3::Y * 0.8), Collider::cylinder(0.8, 0.07)))
+                .id()
+        })
+        .collect();
+    // Wren, sitting it out by the fire (a character: walked round).
+    let spot = RUIN + KEEPER_SPOT;
+    let keeper = w
+        .spawn((
+            Transform::from_translation(land.ground(spot.x, spot.y)),
+            CharacterController { radius: 0.25, height: 1.55, ..CharacterController::default() },
+            Interpolated::default(),
+        ))
+        .id();
     // Rubble around the ring: loose stone blocks (about 2.3 t a cubic
     // metre) the figure can shove.
     let mut rng = Rng::new(3);
@@ -495,7 +654,21 @@ fn build_world(land: &Heightmap, start: Vec3) -> World3 {
     let (lo, hi) = (land.origin + Vec2::ONE, land.origin + Vec2::splat(land.size - 1.0));
     let grid = NavGrid::from_physics(sim.world.resource::<Physics>(), lo, hi, settings);
     sim.world.insert_resource(Navigation(grid));
-    World3 { sim, walker, ground, rubble, fox }
+    World3 { sim, walker, keeper, ground, rubble, fox, posts }
+}
+
+/// The wolf's body in the world: a character the size of a big wolf that
+/// walks itself, sees well in the dark and hears footsteps.
+fn spawn_wolf(sim: &mut Sim, at: Vec3) -> Entity {
+    sim.world
+        .spawn((
+            Transform::from_translation(at),
+            CharacterController { radius: 0.3, height: 0.85, step: 0.3, mass: 45.0, ..CharacterController::default() },
+            NavAgent::new(2.6).arriving(0.3, 0.8),
+            Senses { range: 13.0, fov: 220f32.to_radians(), near: 3.0, eye: 0.6, memory: 6.0, ..Senses::default() },
+            Interpolated::default(),
+        ))
+        .id()
 }
 
 /// The stand-in figure: walks where it's told, turning smoothly, its
@@ -508,19 +681,29 @@ struct Figure {
     speed: f32,
     /// Next trail point when walking by itself.
     next: usize,
+    /// How fast it goes with the stick all the way (it hurries when
+    /// there's danger near).
+    top: f32,
+    /// How fast it turns (rad/s) and how long it has stood idle (s).
+    turn: f32,
+    rest: f32,
 }
 
 impl Figure {
     /// Walk toward `dir` (horizontal, length 0..1) for `dt` seconds: the
     /// velocity it wants over the ground (the physics moves it).
     fn walk(&mut self, dir: Vec3, dt: f32) -> Vec3 {
-        let want = dir.length().min(1.0) * WALK_SPEED;
+        let want = dir.length().min(1.0) * self.top;
         self.speed += (want - self.speed) * (1.0 - (-dt * 6.0).exp());
         if dir.length_squared() > 1e-6 {
             let d = dir.normalize();
             // Turn toward it (quickly, but not in one frame).
             let k = 1.0 - (-dt * 8.0).exp();
+            let was = self.facing;
             self.facing = (self.facing + (d - self.facing) * k).normalize_or(d);
+            self.turn = was.angle_between(self.facing) / dt.max(1e-4);
+        } else {
+            self.turn = 0.0;
         }
         self.facing * self.speed
     }
@@ -536,7 +719,220 @@ impl Figure {
     }
 }
 
+/// Wren: her body (a Humanoid in a keeper's colors), playing idle, and
+/// where she faces (the fire, or whoever talks to her).
+struct Keeper {
+    entity: Entity,
+    model: Model,
+    player: Player,
+    facing: Vec3,
+    /// How fast she turns (rad/s) and how long she has stood idle (s).
+    turn: f32,
+    rest: f32,
+}
+
+/// The figure in a fight.
+struct Hero {
+    hp: i32,
+    /// Seconds into a swing of the lantern, and whether it has landed.
+    swing: Option<f32>,
+    landed: bool,
+    /// A bite's red flash, and the moment it reels (no walking) (s left).
+    flash: f32,
+    reel: f32,
+    /// Down (s so far), then waking by the fire.
+    down: Option<f32>,
+}
+
+impl Hero {
+    fn new() -> Self {
+        Self { hp: HERO_HP, swing: None, landed: false, flash: 0.0, reel: 0.0, down: None }
+    }
+
+    fn up(&self) -> bool {
+        self.down.is_none()
+    }
+}
+
+/// How long a [`Pop`] floats (s).
+const POP_LIFE: f32 = 0.9;
+
+/// A word that pops up in the world where something happened.
+struct Pop {
+    at: Vec3,
+    text: &'static str,
+    color: Rgba,
+    age: f32,
+}
+
+impl Pop {
+    fn new(at: Vec3, text: &'static str, color: Rgba) -> Self {
+        Self { at, text, color, age: 0.0 }
+    }
+}
+
+/// A lantern at `m` (a unit lantern: about a unit tall, centered): a
+/// glass box in `glass`, its dark iron frame (corner posts, a base, a
+/// cap with a little roof) and a ring to hang it by, so it reads as a
+/// lantern close up, not a glowing cube.
+fn draw_lantern(r: &mut Gpu3D, cube: MeshId, m: Mat4, glass: &Material) {
+    let iron = Material { specular: 0.5, shininess: 24.0, ..Material::color(Vec3::new(0.09, 0.08, 0.08)) };
+    let part = |at: Vec3, size: Vec3| m * Mat4::from_translation(at) * Mat4::from_scale(size);
+    r.draw(cube, part(Vec3::ZERO, Vec3::new(0.66, 0.78, 0.66)), glass);
+    r.draw(cube, part(Vec3::new(0.0, -0.45, 0.0), Vec3::new(0.86, 0.12, 0.86)), &iron);
+    r.draw(cube, part(Vec3::new(0.0, 0.45, 0.0), Vec3::new(0.9, 0.12, 0.9)), &iron);
+    r.draw(cube, part(Vec3::new(0.0, 0.57, 0.0), Vec3::new(0.55, 0.14, 0.55)), &iron);
+    r.draw(cube, part(Vec3::new(0.0, 0.72, 0.0), Vec3::new(0.08, 0.2, 0.3)), &iron);
+    for (x, z) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+        r.draw(cube, part(Vec3::new(0.36 * x, 0.0, 0.36 * z), Vec3::new(0.09, 0.84, 0.09)), &iron);
+    }
+}
+
+/// The sky dome (unit radius, seen from inside): near black overhead, a
+/// deep blue glow down at the horizon, warmer and brighter toward the moon
+/// (behind the ruin, opposite the moonlight's direction), and dark again
+/// below it (under the hills).
+fn sky_dome() -> Mesh {
+    let mut m = Mesh::sphere(1.0, 48, 24);
+    let toward = Vec3::new(-0.12, 0.0, -1.0).normalize();
+    for v in &mut m.vertices {
+        let d = v.pos.normalize_or_zero();
+        let up = d.y;
+        // The glow: strongest just above the horizon, gone by 35° up.
+        let band = (1.0 - (up.max(0.0) / 0.6)).clamp(0.0, 1.0).powf(2.5) * (up + 0.08).clamp(0.0, 0.08) / 0.08;
+        let moon = d.dot(toward).max(0.0).powf(6.0);
+        let horizon = Vec3::new(0.035, 0.05, 0.11) + Vec3::new(0.05, 0.055, 0.07) * moon;
+        v.color = Vec3::new(0.004, 0.005, 0.012) + horizon * band;
+    }
+    m
+}
+
+/// A standing Humanoid's clip: talking (with its hands), stepping round
+/// on the spot while it turns faster than about 45°/s, or idle, breaking
+/// a long idle (`rest`, s) with a fidget.
+fn stand(player: &mut Player, model: &Model, turn: f32, rest: &mut f32, talking: bool, dt: f32) {
+    let now = player.current(0).map(|(c, _)| c);
+    let mut play = |clip: usize, how: Play| {
+        if now != Some(clip) {
+            player.play(model, 0, clip, how);
+        }
+    };
+    if talking {
+        play(clips::TALK, Play::default().fade(0.35));
+        *rest = 0.0;
+    } else if turn > 0.8 {
+        play(clips::TURN, Play::default().fade(0.15));
+        *rest = 0.0;
+    } else if now == Some(clips::LOOK) && !player.finished(0, model) {
+        // (The fidget plays out.)
+    } else {
+        *rest += dt;
+        if *rest > 9.0 {
+            *rest = 0.0;
+            player.play(model, 0, clips::LOOK, Play::default().fade(0.5).once());
+        } else if now != Some(IDLE_CLIP) {
+            player.play(model, 0, IDLE_CLIP, Play::default().fade(0.4));
+        }
+    }
+}
+
 /// The fox's body and how it moves: the model, its clips (Survey, Walk,
+/// Bones of the fox model (the Khronos sample Fox) its sitting moves.
+struct FoxBones {
+    root: usize,
+    hip: usize,
+    neck: usize,
+    head: usize,
+    /// Front legs: upper arm, forearm, paw (left, right).
+    arms: [[usize; 3]; 2],
+    /// Hind legs: thigh, shin, hock, toes (left, right).
+    legs: [[usize; 4]; 2],
+    tail: [usize; 3],
+}
+
+impl FoxBones {
+    fn find(model: &Model) -> Option<Self> {
+        let n = |name: &str| model.nodes.iter().position(|x| x.name == name);
+        Some(Self {
+            root: n("b_Root_00")?,
+            hip: n("b_Hip_01")?,
+            neck: n("b_Neck_04")?,
+            head: n("b_Head_05")?,
+            arms: [
+                [n("b_LeftUpperArm_09")?, n("b_LeftForeArm_010")?, n("b_LeftHand_011")?],
+                [n("b_RightUpperArm_06")?, n("b_RightForeArm_07")?, n("b_RightHand_08")?],
+            ],
+            legs: [
+                [n("b_LeftLeg01_015")?, n("b_LeftLeg02_016")?, n("b_LeftFoot01_017")?, n("b_LeftFoot02_018")?],
+                [n("b_RightLeg01_019")?, n("b_RightLeg02_020")?, n("b_RightFoot01_021")?, n("b_RightFoot02_022")?],
+            ],
+            tail: [n("b_Tail01_012")?, n("b_Tail02_013")?, n("b_Tail03_014")?],
+        })
+    }
+}
+
+/// Model-space transforms of a pose.
+fn pose_world(model: &Model, pose: &Pose) -> Vec<Mat4> {
+    model.world_from_local(&pose.locals.iter().map(|t| t.matrix()).collect::<Vec<_>>())
+}
+
+/// Turn node `i` by `q` in model space (about its own joint).
+fn turn_bone(model: &Model, pose: &mut Pose, i: usize, q: Quat) {
+    let world = pose_world(model, pose);
+    let parent = model.nodes[i].parent.map_or(Quat::IDENTITY, |p| world[p].to_scale_rotation_translation().1);
+    let l = &mut pose.locals[i];
+    l.rotation = (parent.inverse() * q * parent * l.rotation).normalize();
+}
+
+/// Point bone `i` (its +x runs along it, in this model) toward `dir` in
+/// model space, by `k` (0 = as it is, 1 = all the way).
+fn aim_bone(model: &Model, pose: &mut Pose, i: usize, dir: Vec3, k: f32) {
+    let along = pose_world(model, pose)[i].transform_vector3(Vec3::X).normalize_or_zero();
+    let q = Quat::IDENTITY.slerp(Quat::from_rotation_arc(along, dir.normalize()), k);
+    turn_bone(model, pose, i, q);
+}
+
+/// The fox sitting, by `k` (0 = the pose as it is, 1 = sat): its body
+/// tipped back at the hips, which come down to the ground, front legs
+/// straight under the chest, hind legs folded beside it (thigh forward,
+/// shin back, the hock flat on the ground), the head kept level (it still
+/// looks about), the tail laid round its feet. The body is lowered until
+/// the lowest paw is on the ground where it stood.
+fn fox_sit(model: &Model, b: &FoxBones, pose: &mut Pose, k: f32) {
+    if k <= 0.0 {
+        return;
+    }
+    let paws = |pose: &Pose| {
+        let w = pose_world(model, pose);
+        let y = |i: usize| w[i].transform_point3(Vec3::ZERO).y;
+        b.arms.iter().map(|a| y(a[2])).chain(b.legs.iter().map(|l| y(l[3]))).fold(f32::INFINITY, f32::min)
+    };
+    let ground = paws(pose);
+    // (Model space: +z ahead, +y up; a turn about -x lifts the front.)
+    turn_bone(model, pose, b.hip, Quat::from_rotation_x(-0.75 * k));
+    for (side, a) in b.arms.iter().enumerate() {
+        let out = if side == 0 { 0.03 } else { -0.03 };
+        aim_bone(model, pose, a[0], Vec3::new(out, -1.0, 0.06), k);
+        aim_bone(model, pose, a[1], Vec3::new(0.0, -1.0, 0.02), k);
+        aim_bone(model, pose, a[2], Vec3::new(0.0, -0.45, 0.9), k);
+    }
+    for (side, l) in b.legs.iter().enumerate() {
+        let out = if side == 0 { 0.25 } else { -0.25 };
+        aim_bone(model, pose, l[0], Vec3::new(out, -0.35, 0.94), k);
+        aim_bone(model, pose, l[1], Vec3::new(out * 0.5, -0.6, -0.8), k);
+        aim_bone(model, pose, l[2], Vec3::new(0.0, -0.1, 1.0), k);
+        aim_bone(model, pose, l[3], Vec3::new(0.0, -0.05, 1.0), k);
+    }
+    turn_bone(model, pose, b.neck, Quat::from_rotation_x(0.45 * k));
+    turn_bone(model, pose, b.head, Quat::from_rotation_x(0.3 * k));
+    aim_bone(model, pose, b.tail[0], Vec3::new(0.15, -0.35, -0.92), k);
+    aim_bone(model, pose, b.tail[1], Vec3::new(0.6, -0.15, -0.78), k);
+    aim_bone(model, pose, b.tail[2], Vec3::new(0.95, -0.05, -0.2), k);
+    // Down onto the paws (the root's parent is the model's own space).
+    let drop = paws(pose) - ground;
+    pose.locals[b.root].translation.y -= drop;
+}
+
 /// Run: index and the ground speed each keeps its feet planted at), the
 /// player fading between them, and where it faces.
 struct Fox {
@@ -561,6 +957,11 @@ struct Fox {
     /// How long the figure has stood still (s).
     still: f32,
     rng: Rng,
+    /// How far it has sat down (0 standing, 1 sat), and for how long it
+    /// has been resting (it sits after a moment).
+    sit: f32,
+    resting: f32,
+    bones: Option<FoxBones>,
 }
 
 /// What the fox can be doing.
@@ -601,6 +1002,9 @@ struct FoxView {
     still: f32,
     /// Distance to its place by the fire.
     from_home: f32,
+    /// The figure is talking (with Wren): the fox sits by, it doesn't
+    /// wander about underfoot.
+    talking: bool,
 }
 
 impl Fox {
@@ -633,6 +1037,7 @@ impl Fox {
                 0.7,
                 [
                     consider(seen),
+                    consider(|v: &FoxView| (!v.talking) as u8 as f32),
                     consider(|v: &FoxView| Curve::below(4.0).eval(v.dist)),
                     consider(|v: &FoxView| Curve::smooth(1.5, 4.0).eval(v.still)),
                 ],
@@ -663,6 +1068,7 @@ impl Fox {
         at: Vec3,
         figure: &Figure,
         home: Vec3,
+        talking: bool,
         dt: f32,
     ) -> (Option<Vec3>, f32) {
         self.still = if figure.speed < 0.1 { self.still + dt } else { 0.0 };
@@ -673,6 +1079,7 @@ impl Fox {
             dist: target.map_or(f32::INFINITY, |t| t.distance(at)),
             still: self.still,
             from_home: home.distance(at),
+            talking,
         };
         let pick = *self.choices.choose(&view).unwrap_or(&FoxDo::Rest);
         self.mind.go(pick);
@@ -706,8 +1113,23 @@ impl Fox {
         } else {
             self.facing
         };
+        self.resting = if pick == FoxDo::Rest { self.resting + dt } else { 0.0 };
         self.mind.tick(dt);
+        // Sat, it gets up before it goes anywhere.
+        if self.sit > 0.2 && out.0.is_some() {
+            return (None, out.1);
+        }
         out
+    }
+
+    /// The pose to draw: its clip, and sitting as far as it has sat.
+    fn pose(&self) -> Pose {
+        let mut pose = self.player.pose(&self.model);
+        if let Some(b) = &self.bones {
+            let k = self.sit * self.sit * (3.0 - 2.0 * self.sit);
+            fox_sit(&self.model, b, &mut pose, k);
+        }
+        pose
     }
 
     fn new(entity: Entity) -> Self {
@@ -719,6 +1141,7 @@ impl Fox {
         model.mark_footsteps(walk);
         model.mark_footsteps(run);
         let lift = -model.bounds().0.y * FOX_SCALE;
+        let bones = FoxBones::find(&model);
         let mut player = Player::new();
         player.play(&model, 0, idle, Play::default());
         Self {
@@ -738,6 +1161,9 @@ impl Fox {
             glance: 0.0,
             still: 0.0,
             rng: Rng::new(17),
+            sit: 0.0,
+            resting: 0.0,
+            bones,
         }
     }
 
@@ -766,6 +1192,10 @@ impl Fox {
         if now != Some(clip) || clip != self.idle {
             self.player.play(&self.model, 0, clip, play);
         }
+        // Resting a moment by the figure, it sits down (slowly), and gets
+        // up quicker when it's off again.
+        let sit = self.doing() == FoxDo::Rest && self.resting > 0.8 && speed < 0.08;
+        self.sit = if sit { (self.sit + dt / 0.7).min(1.0) } else { (self.sit - dt / 0.35).max(0.0) };
         if speed > 0.1 {
             let d = Vec3::new(v.x, 0.0, v.y) / speed;
             let k = 1.0 - (-dt * 7.0).exp();
@@ -784,6 +1214,9 @@ struct Scene {
     /// Stones of a few shapes (`Mesh::rock`).
     stones: Vec<MeshId>,
     ball: MeshId,
+    /// The sky round the camera: dark overhead, a deep blue glow along the
+    /// horizon, brightest under the moon (vertex colors).
+    sky: MeshId,
     body: GpuModel,
     grass: SpriteBatch,
     flowers: SpriteBatch,
@@ -793,11 +1226,17 @@ struct Scene {
     /// ASCII art standing in the world: the signpost's board.
     sign: AsciiSprite,
     fox: GpuModel,
+    keeper: GpuModel,
+    wolf: GpuModel,
+    /// One-off sprays used in turn: sparks off a blow, the wolf's embers.
+    sparks: Vec<Particles>,
+    next_spark: usize,
     fur: GlyphSetId,
     /// The fire (GPU particles): flames and embers on the wind, their
     /// glyphs cooling `*` `+` `.`.
     fire: [Particles; 2],
     cooling: GlyphSetId,
+    tongues: GlyphSetId,
     /// Dust where the figure's feet land: one-shot puffs used in turn.
     dust: Vec<Particles>,
     next_dust: usize,
@@ -807,6 +1246,8 @@ struct Scene {
     soil: GlyphSetId,
     cloth: GlyphSetId,
     moss: TextureId,
+    /// Wood grain for the lantern posts.
+    grain: TextureId,
 }
 
 struct Garden {
@@ -842,10 +1283,33 @@ struct Garden {
     rubble: Vec<(Entity, f32)>,
     /// The fox: follows the figure about (a navigation agent).
     fox: Fox,
+    /// The lantern posts' colliders (thin: the camera passes them).
+    posts: Vec<Entity>,
+    keeper: Keeper,
+    /// The shade-wolf once it's out (and its body, built once).
+    wolf: Option<Wolf>,
+    wolf_model: Model,
+    quest: Quest,
+    talk: Option<Talk<Deed>>,
+    hero: Hero,
+    /// A blow freezes the world a moment (s left): it reads as weight.
+    hitstop: f32,
+    /// How lit each lantern post is (0..1, lit one after another).
+    lit: [f32; 4],
+    /// Sparks to throw this frame (where a blow landed), embers (where the
+    /// wolf came apart).
+    sparks_at: Vec<Vec3>,
+    embers_at: Vec<Vec3>,
+    /// A line across the screen a few seconds (text, when).
+    note: Option<(String, f32)>,
+    /// Words that pop up where something happened (a blow, a bite, a
+    /// lantern lit) and float up, fading.
+    pops: Vec<Pop>,
     /// The figure's body (`ae_asset::Humanoid`, made in code), its walk
     /// clip's ground speed, and the player fading between its clips.
     body: Model,
     walk_speed: f32,
+    run_speed: f32,
     player: Player,
     /// Where the feet landed since the last frame, for dust.
     footfalls: Vec<Vec3>,
@@ -853,8 +1317,9 @@ struct Garden {
     /// Actions and their bindings; the controls screen when it's open.
     input: InputMap<Act>,
     screen: Option<ControlsScreen>,
-    /// Seconds since the last walk key (the trail resumes after IDLE).
-    idle: f32,
+    /// The figure walks its trail by itself (`o`; any walk key, a jump or
+    /// a swing takes it back). Off at the start: it stands where it's put.
+    trail: bool,
     cinematic: bool,
     shot: usize,
     /// When the cinematic last changed shot.
@@ -875,11 +1340,14 @@ struct Garden {
 }
 
 impl Scene {
-    fn new(mut r: Gpu3D, land: &Heightmap, body: &Model, fox: &Model) -> Result<Self, String> {
+    fn new(mut r: Gpu3D, land: &Heightmap, models: [&Model; 4]) -> Result<Self, String> {
+        let [body, fox, keeper, wolf] = models;
         let grass_set = r.add_glyph_set_ordered("\\|/", -1.5)?; // hairline blades
         let flower_set = r.add_glyph_set_ordered("*.o+", 1.0)?;
         let spark_set = r.add_glyph_set_ordered("*'.^,", 1.2)?;
         let cooling = r.add_glyph_set_ordered("*+.", 1.0)?;
+        // Flames: tongues pointing up, from the hot core to the cooling tips.
+        let tongues = r.add_glyph_set_ordered("A^'.", 1.0)?;
         let font = aengine::font::FontSpec::default_px(32.0).load().map_err(|e| e.to_string())?;
         let wood = Rgba::new(70, 45, 28, 255);
         let sign =
@@ -887,6 +1355,9 @@ impl Scene {
         let fur = r.add_glyph_set_weighted(" .,:;~-=+*#%", 1.3)?;
         let body_gpu = r.upload_model(body);
         let fox = r.upload_model(fox);
+        let keeper = r.upload_model(keeper);
+        let wolf = r.upload_model(wolf);
+        let sparks = (0..6).map(|_| r.add_particles(&ParticleEmitter::sparks(Vec3::ZERO))).collect();
         let puffs = r.add_glyph_set_ordered("o:.", 1.0)?;
         let hearth = land.ground(RUIN.x, RUIN.y) + Vec3::Y * 0.08;
         let fire = [
@@ -899,6 +1370,7 @@ impl Scene {
         let soil = r.add_glyph_set_weighted(" .,'`:;", 1.0)?;
         let cloth = r.add_glyph_set_weighted(" .:-=+xX#", 1.3)?;
         let moss = r.add_texture(&moss_texture());
+        let grain = r.add_texture(&aengine::raster::texgen::planks(128, 3, 7));
         r.set_terrain(Some(land));
 
         let mut rng = Rng::new(11);
@@ -949,6 +1421,7 @@ impl Scene {
             stones: (0..5).map(|k| r.upload(&Mesh::rock(0.17, k + 10))).collect(),
             body: body_gpu,
             ball: r.upload(&Mesh::sphere(1.0, 32, 20)),
+            sky: r.upload(&sky_dome()),
             grass: r.upload_sprites(&grass),
             flowers: r.upload_sprites(&flowers),
             r,
@@ -957,9 +1430,14 @@ impl Scene {
             spark_set,
             sign,
             fox,
+            keeper,
+            wolf,
+            sparks,
+            next_spark: 0,
             fur,
             fire,
             cooling,
+            tongues,
             dust,
             next_dust: 0,
             puffs,
@@ -968,6 +1446,7 @@ impl Scene {
             soil,
             cloth,
             moss,
+            grain,
         })
     }
 }
@@ -994,30 +1473,80 @@ impl Garden {
         let body = Humanoid {
             robe: Some((Vec3::new(0.55, 0.22, 0.15), Vec3::new(0.8, 0.68, 0.5))),
             shirt: Vec3::new(0.45, 0.2, 0.14),
+            hair: Some(Vec3::new(0.24, 0.15, 0.1)),
             ..Humanoid::default()
         }
         .build();
         let walk_speed = body.stride(WALK).speed.max(0.1);
+        let run_speed = body.stride(clips::RUN).speed.max(0.1);
         let mut body = body;
         body.mark_footsteps(WALK);
+        body.mark_footsteps(clips::RUN);
         let mut player = Player::new();
         player.play(&body, 0, IDLE_CLIP, Play::default());
-        let World3 { sim, walker, ground, rubble, fox } = build_world(&land, start);
+        let World3 { sim, walker, keeper, ground, rubble, fox, posts } = build_world(&land, start);
         let fox = Fox::new(fox);
+        let wren = Humanoid {
+            height: 1.6,
+            robe: Some((Vec3::new(0.18, 0.24, 0.3), Vec3::new(0.62, 0.58, 0.45))),
+            shirt: Vec3::new(0.22, 0.26, 0.3),
+            hair: Some(Vec3::new(0.75, 0.74, 0.72)),
+            // Hooded, with a staff: her shape tells her from the figure.
+            hood: Some(Vec3::new(0.3, 0.32, 0.36)),
+            held: Some(Held::Staff(Vec3::new(0.4, 0.3, 0.2))),
+            ..Humanoid::default()
+        }
+        .build();
+        let mut wren_player = Player::new();
+        wren_player.play(&wren, 0, IDLE_CLIP, Play::default());
+        let keeper = Keeper {
+            entity: keeper,
+            model: wren,
+            player: wren_player,
+            facing: Vec3::new(-KEEPER_SPOT.x, 0.0, -KEEPER_SPOT.y).normalize(),
+            turn: 0.0,
+            rest: 0.0,
+        };
         Self {
             sim,
             walker,
             ground,
             rubble,
             fox,
+            keeper,
+            posts,
+            wolf: None,
+            wolf_model: shade_wolf(),
+            quest: Quest::Unasked,
+            talk: None,
+            hero: Hero::new(),
+            hitstop: 0.0,
+            lit: [0.0; 4],
+            sparks_at: Vec::new(),
+            embers_at: Vec::new(),
+            note: None,
+            pops: Vec::new(),
             letters: true,
             fine: 2,
-            style: aengine::raster::Style { exposure: 8.0, ..aengine::raster::Style::letters() },
+            style: aengine::raster::Style {
+                exposure: 1.0,
+                auto_exposure: Some(Default::default()),
+                ..aengine::raster::Style::letters()
+            },
             scene: None,
             error: None,
             body,
             walk_speed,
-            figure: Figure { pos: start, facing: Vec3::new(0.3, 0.0, -1.0).normalize(), speed: 0.0, next: 1 },
+            run_speed,
+            figure: Figure {
+                pos: start,
+                facing: Vec3::new(0.3, 0.0, -1.0).normalize(),
+                speed: 0.0,
+                next: 1,
+                top: WALK_SPEED,
+                turn: 0.0,
+                rest: 0.0,
+            },
             player,
             footfalls: Vec::new(),
             view: View::Follow,
@@ -1031,7 +1560,7 @@ impl Garden {
             drag: None,
             input: controls(),
             screen: None,
-            idle: IDLE,
+            trail: false,
             cinematic: false,
             shot: 1,
             shot_t: 0.0,
@@ -1050,24 +1579,71 @@ impl Garden {
     /// Move the world on by `dt`: the figure walks `dir` (or its trail
     /// when idle), the camera follows.
     fn advance(&mut self, dt: f32, mut dir: Vec3) {
-        if dir.length_squared() > 1e-4 {
-            self.idle = 0.0;
+        // A blow's weight: the world stands still a moment.
+        if self.hitstop > 0.0 {
+            self.hitstop -= dt;
+            return;
+        }
+        for p in &mut self.pops {
+            p.age += dt;
+        }
+        self.pops.retain(|p| p.age < POP_LIFE);
+        self.hero.flash = (self.hero.flash - dt).max(0.0);
+        self.hero.reel = (self.hero.reel - dt).max(0.0);
+        if let Some(d) = self.hero.down.as_mut() {
+            *d += dt;
+            if *d >= DOWN {
+                self.wake();
+            }
+        }
+        // Talking, down or reeling from a bite, the figure stands.
+        let busy = self.talk.is_some() || !self.hero.up() || self.hero.reel > 0.0;
+        if busy {
+            dir = Vec3::ZERO;
+            self.trail = false;
+        } else if dir.length_squared() > 1e-4 {
+            self.trail = false;
             // (A stick pushed part way walks slower.)
             dir = dir.clamp_length_max(1.0);
-        } else {
-            self.idle += dt;
         }
-        let auto = self.idle >= IDLE;
+        // (Not with the wolf about: the figure doesn't wander into it.)
+        let auto = self.trail && self.wolf.as_ref().is_none_or(|w| !w.alive());
         if auto {
             dir = self.figure.autopilot();
         }
-        let v = self.figure.walk(dir, dt);
+        let near = self.wolf.as_ref().is_some_and(|w| {
+            w.alive()
+                && self.sim.world.get::<Transform>(w.entity).unwrap().translation.distance(self.figure.pos)
+                    < ALERT_RANGE
+        });
+        self.figure.top = if near { ALERT_SPEED } else { WALK_SPEED };
+        let mut v = self.figure.walk(dir, dt);
+        if self.hero.swing.is_some() {
+            v *= 0.35; // (a step into the swing, not a stroll)
+        }
         self.sim.world.get_mut::<CharacterMove>(self.walker).unwrap().velocity = v;
+        // The wolf decides from what it knows of the figure.
+        let mut bite = None;
+        if let Some(w) = &mut self.wolf {
+            let at = self.sim.world.get::<Transform>(w.entity).unwrap().translation;
+            let known = self.sim.world.get::<Perception>(w.entity).unwrap().of(self.walker).map(|k| k.at);
+            let hero = self.hero.up().then_some(self.figure.pos);
+            let out = w.think(at, known, hero, dt);
+            let mut agent = self.sim.world.get_mut::<NavAgent>(w.entity).unwrap();
+            agent.goal = if w.alive() { out.goal } else { None };
+            agent.speed = out.speed;
+            self.sim.world.get_mut::<CharacterMove>(w.entity).unwrap().shove(out.shove);
+            self.sim.world.get_mut::<Senses>(w.entity).unwrap().look = w.facing;
+            bite = out.bite;
+        }
+        if let Some(from) = bite {
+            self.bitten(from);
+        }
         // The fox decides what to do from what it sees and hears.
         let fox_at = self.sim.world.get::<Transform>(self.fox.entity).unwrap().translation;
         let known = self.sim.world.get::<Perception>(self.fox.entity).unwrap().of(self.walker).copied();
         let home = self.land.ground(RUIN.x, RUIN.y) + FOX_SPOT;
-        let (goal, speed) = self.fox.think(known, fox_at, &self.figure, home, dt);
+        let (goal, speed) = self.fox.think(known, fox_at, &self.figure, home, self.talk.is_some(), dt);
         let mut agent = self.sim.world.get_mut::<NavAgent>(self.fox.entity).unwrap();
         agent.goal = goal;
         agent.speed = speed;
@@ -1075,6 +1651,42 @@ impl Garden {
         self.sim.frame(dt);
         let st = *self.sim.world.get::<CharacterState>(self.fox.entity).unwrap();
         self.fox.update(st.velocity, dt);
+        if let Some(w) = &mut self.wolf {
+            let st = *self.sim.world.get::<CharacterState>(w.entity).unwrap();
+            w.animate(&self.wolf_model, st.velocity, dt);
+            if w.gone() {
+                // It comes apart in sparks.
+                let at = self.sim.world.get::<Transform>(w.entity).unwrap().translation;
+                self.embers_at.push(at + Vec3::Y * 0.4);
+                self.sim.world.despawn(w.entity);
+                self.wolf = None;
+            }
+        }
+        // Wren watches the fire, or whoever comes near.
+        let wren = self.sim.world.get::<Transform>(self.keeper.entity).unwrap().translation;
+        let fire = self.land.ground(RUIN.x, RUIN.y);
+        let look = if self.figure.pos.distance(wren) < 4.0 { self.figure.pos } else { fire };
+        if let Some(d) = Vec3::new(look.x - wren.x, 0.0, look.z - wren.z).try_normalize() {
+            let k = 1.0 - (-dt * 3.0).exp();
+            let was = self.keeper.facing;
+            self.keeper.facing = (self.keeper.facing + (d - self.keeper.facing) * k).normalize_or(d);
+            self.keeper.turn = was.angle_between(self.keeper.facing) / dt.max(1e-4);
+        }
+        // Talking, she talks with her hands.
+        let kp = &mut self.keeper;
+        stand(&mut kp.player, &kp.model, kp.turn, &mut kp.rest, self.talk.is_some(), dt);
+        self.keeper.player.update(&self.keeper.model, dt);
+        // The lanterns, lit one after another once Wren goes down.
+        if self.quest == Quest::Done
+            && let Some(i) = self.lit.iter().position(|&l| l < 1.0)
+        {
+            if self.lit[i] == 0.0 {
+                let p = POSTS[i];
+                let at = self.land.ground(p.x, p.y) + Vec3::Y * 1.9;
+                self.pops.push(Pop::new(at, "lit", rgb(255, 214, 120)));
+            }
+            self.lit[i] = (self.lit[i] + dt * 0.8).min(1.0);
+        }
         if let Some(g) = self.sim.world.get::<GlobalTransform>(self.walker) {
             self.figure.pos = g.translation();
         }
@@ -1090,17 +1702,52 @@ impl Garden {
         self.iso.track(self.figure.pos);
         self.iso.update(dt);
         self.fly_t += dt;
+        // The lantern's swing: the blow lands partway through.
+        if let Some(t) = self.hero.swing.as_mut() {
+            *t += dt;
+            let t = *t;
+            if !self.hero.landed && t >= SWING_HIT {
+                self.hero.landed = true;
+                self.strike();
+            }
+            if t >= SWING {
+                self.hero.swing = None;
+            }
+        }
         // Walking past a slow amble, standing below a slower one (apart, so
         // it doesn't flicker at the edge); the walk runs with the ground,
         // feet planted at any speed.
         let speed = Vec2::new(st.velocity.x, st.velocity.z).length().min(self.figure.speed);
-        let walking = self.player.current(0).map(|(c, _)| c) == Some(WALK);
+        let now = self.player.current(0).map(|(c, _)| c);
+        let walking = now == Some(WALK) || now == Some(clips::RUN);
         let rate = (speed / self.walk_speed).max(0.35);
-        if walking && speed < 0.12 * WALK_SPEED {
+        // Running above a brisk walk (apart both ways, as for standing).
+        let run = speed > if now == Some(clips::RUN) { 1.5 } else { 1.8 };
+        if !self.hero.up() {
+            // Down: the knees go, onto its back (and it lies there).
+            if now != Some(clips::FALL) {
+                self.player.play(&self.body, 0, clips::FALL, Play::default().fade(0.1).once());
+            }
+        } else if self.hero.swing.is_some() || (now == Some(clips::HIT) && !self.player.finished(0, &self.body)) {
+            // (The swing, or a flinch, plays out.)
+        } else if now == Some(clips::ATTACK) || now == Some(clips::HIT) || now == Some(clips::FALL) {
+            if now != Some(IDLE_CLIP) {
+                self.player.play(&self.body, 0, IDLE_CLIP, Play::default().fade(0.25));
+            }
+        } else if walking && speed < 0.12 * WALK_SPEED {
             self.player.play(&self.body, 0, IDLE_CLIP, Play::default().fade(0.4));
+            self.figure.rest = 0.0;
+        } else if !walking && speed <= 0.25 * WALK_SPEED {
+            // Standing: stepping round as it turns, a fidget now and then.
+            stand(&mut self.player, &self.body, self.figure.turn, &mut self.figure.rest, false, dt);
         } else if walking || speed > 0.25 * WALK_SPEED {
             // (Only the rate changes while it walks on.)
-            self.player.play(&self.body, 0, WALK, Play::default().fade(0.3).speed(rate));
+            if run {
+                let pace = (speed / self.run_speed).clamp(0.5, 1.6);
+                self.player.play(&self.body, 0, clips::RUN, Play::default().fade(0.25).speed(pace));
+            } else {
+                self.player.play(&self.body, 0, WALK, Play::default().fade(0.3).speed(rate));
+            }
         }
         let step = self.player.update(&self.body, dt);
         let feet: Vec<usize> =
@@ -1135,12 +1782,15 @@ impl Garden {
         let back = cam.position - target;
         // A ball the camera's size (never inside the stone) and a wide one
         // (sees a pillar coming from the side, so the camera ramps in).
+        let mut skip = vec![self.walker, self.fox.entity, self.keeper.entity, self.ground];
+        skip.extend(self.wolf.as_ref().map(|w| w.entity));
+        skip.extend(&self.posts);
         let phys = self.sim.world.resource::<Physics>();
         let reach = self.camera.clear_reach();
         let free = |radius: f32| {
             // The hill itself is handled by rising over it (below).
-            phys.sphere_cast(target, back, radius, reach, &[self.walker, self.fox.entity, self.ground])
-                .map(|h| (h.distance - 0.1).max(0.0))
+            // (Nor do the characters or the thin lantern posts stop it.)
+            phys.sphere_cast(target, back, radius, reach, &skip).map(|h| (h.distance - 0.1).max(0.0))
         };
         let (near, wide) = (free(0.25), free(self.camera.clear_width));
         self.camera.keep_clear(near, wide, dt);
@@ -1152,6 +1802,202 @@ impl Garden {
         let need = (clear_height(&self.land, target, cam.position, 0.35) - cam.position.y).max(0.0);
         let lag = if need > self.lift { 0.12 } else { 0.8 };
         self.lift += (need - self.lift) * (1.0 - (-dt / lag).exp());
+    }
+
+    /// Swing the lantern (if not already).
+    fn swing(&mut self) {
+        if self.hero.up() && self.hero.swing.is_none() && self.talk.is_none() {
+            self.hero.swing = Some(0.0);
+            self.hero.landed = false;
+            self.trail = false;
+            self.player.play(&self.body, 0, clips::ATTACK, Play::default().fade(0.06).once());
+        }
+    }
+
+    /// The swing's moment: the wolf in reach, in front, takes the blow.
+    fn strike(&mut self) {
+        let Some(w) = &mut self.wolf else { return };
+        if !w.alive() {
+            return;
+        }
+        let at = self.sim.world.get::<Transform>(w.entity).unwrap().translation;
+        let d = Vec3::new(at.x - self.figure.pos.x, 0.0, at.z - self.figure.pos.z);
+        let ahead = d.normalize_or_zero().dot(self.figure.facing);
+        if d.length() > REACH || (ahead < 0.35 && d.length() > 0.8) {
+            if d.length() < REACH * 2.0 {
+                self.pops.push(Pop::new(
+                    self.figure.pos + self.figure.facing * 0.8 + Vec3::Y,
+                    "miss",
+                    rgb(150, 156, 170),
+                ));
+            }
+            return;
+        }
+        let shove = w.struck(at, self.figure.pos);
+        let dead = !w.alive();
+        let (word, color) = if dead { ("down!", rgb(255, 236, 180)) } else { ("hit", rgb(255, 196, 110)) };
+        self.pops.push(Pop::new(at + Vec3::Y * 1.0, word, color));
+        self.sim.world.get_mut::<CharacterMove>(w.entity).unwrap().shove(shove);
+        self.sparks_at.push(at + Vec3::Y * 0.5 - d.normalize_or_zero() * 0.3);
+        self.shake.add(if dead { 0.5 } else { 0.3 });
+        self.hitstop = if dead { 0.12 } else { 0.07 };
+        if dead {
+            self.quest = Quest::Slain;
+            self.say("The shade-wolf falls. Go back and tell Wren.");
+        }
+    }
+
+    /// The wolf's bite lands (it sprang from `from`).
+    fn bitten(&mut self, from: Vec3) {
+        if !self.hero.up() {
+            return;
+        }
+        self.hero.hp -= 1;
+        self.hero.flash = 0.25;
+        self.pops.push(Pop::new(self.figure.pos + Vec3::Y * 1.8, "-1", rgb(235, 80, 70)));
+        self.hero.reel = 0.35;
+        self.hero.swing = None;
+        // A flinch, from the top even mid-flinch.
+        self.player.play(&self.body, 0, clips::HIT, Play::default().fade(0.05).once().restart());
+        let away = Vec3::new(self.figure.pos.x - from.x, 0.0, self.figure.pos.z - from.z).normalize_or_zero();
+        self.sim.world.get_mut::<CharacterMove>(self.walker).unwrap().shove(away * 5.0 + Vec3::Y * 2.5);
+        self.shake.add(0.45);
+        self.hitstop = 0.05;
+        if self.hero.hp <= 0 {
+            self.hero.down = Some(0.0);
+            self.say("The wolf drags you down...");
+        }
+    }
+
+    /// Up again by the fire, mended; the wolf back at its den, mended too.
+    fn wake(&mut self) {
+        self.hero = Hero::new();
+        let spot = RUIN + KEEPER_SPOT + Vec2::new(1.1, 0.6);
+        let at = self.land.ground(spot.x, spot.y);
+        self.sim.world.get_mut::<Transform>(self.walker).unwrap().translation = at;
+        self.figure.pos = at;
+        if let Some(w) = &mut self.wolf {
+            self.sim.world.get_mut::<Transform>(w.entity).unwrap().translation = w.den;
+            *w = Wolf::new(w.entity, &self.wolf_model, w.den);
+        }
+        self.say("You wake by the fire. Wren has bound your wounds.");
+    }
+
+    /// Talk to Wren, if she's near.
+    fn talk_to_wren(&mut self) {
+        let wren = self.sim.world.get::<Transform>(self.keeper.entity).unwrap().translation;
+        if self.talk.is_none() && self.hero.up() && self.figure.pos.distance(wren) < TALK_RANGE {
+            self.talk = Some(Talk::new(wren_says(self.quest)));
+            self.input.set_active("talk", true);
+        }
+    }
+
+    /// What a choice does.
+    fn deed(&mut self, d: Deed) {
+        match d {
+            Deed::Hunt if self.quest == Quest::Unasked => {
+                self.quest = Quest::Hunting;
+                let den = self.land.ground(WOLF_DEN.x, WOLF_DEN.y);
+                let e = spawn_wolf(&mut self.sim, den);
+                self.wolf = Some(Wolf::new(e, &self.wolf_model, den));
+            }
+            Deed::Thanks => {
+                self.quest = Quest::Done;
+                self.say("Down the meadow, the lanterns are lit again.");
+            }
+            _ => {}
+        }
+    }
+
+    fn say(&mut self, text: &str) {
+        self.note = Some((text.to_string(), self.t));
+    }
+
+    /// What to do next, for the status line.
+    fn quest_line(&self) -> &'static str {
+        match self.quest {
+            Quest::Unasked => "talk to Wren by the fire",
+            Quest::Hunting => "drive off the shade-wolf (west meadow)",
+            Quest::Slain => "tell Wren",
+            Quest::Done => "rest by the fire",
+        }
+    }
+
+    /// Names and health over heads, in the grid's own cells over the 3D
+    /// view: the figure's health, Wren (and how to talk to her, near), the
+    /// wolf's health once it's out.
+    fn labels(&self, s: &mut Grid, view: Rect) {
+        let Some(sc) = &self.scene else { return };
+        if self.view == View::Eyes || self.view == View::Flyover {
+            return self.hearts(s);
+        }
+        let (r, aspect) = (&sc.r, sc.r.aspect());
+        let at = |p: Vec3| -> Option<Point> {
+            let ndc = r.camera.project(p, aspect)?;
+            let x = view.x + ((ndc.x * 0.5 + 0.5) * view.w as f32) as i32;
+            let y = view.y + ((0.5 - ndc.y * 0.5) * view.h as f32) as i32;
+            (x >= view.x && x < view.x + view.w && y >= view.y + 3 && y < view.y + view.h).then_some(pt(x, y))
+        };
+        let pale = rgb(200, 204, 214);
+        let bar = |s: &mut Grid, c: Point, hp: i32, max: i32, lit: Rgba| {
+            let w = max * 2;
+            for i in 0..w {
+                let on = i < hp.max(0) * 2;
+                let fg = if on { lit } else { rgb(60, 60, 70) };
+                s.set(pt(c.x - w / 2 + i, c.y), Cell { glyph: '━', fg, bg: Rgba::BLACK, ..Cell::default() });
+            }
+        };
+        let wren = self.sim.world.get::<Transform>(self.keeper.entity).unwrap().translation;
+        if let Some(c) = at(wren + Vec3::Y * 1.85) {
+            s.print(pt(c.x - 2, c.y - 1), "Wren", rgb(245, 205, 130), Rgba::BLACK);
+            if self.talk.is_none() && self.hero.up() && self.figure.pos.distance(wren) < TALK_RANGE {
+                s.print_markup(pt(c.x - 4, c.y), "[#fff]t[/] talk", pale, Rgba::BLACK);
+            }
+        }
+        if let Some(w) = &self.wolf
+            && w.alive()
+        {
+            let p = self.sim.world.get::<Transform>(w.entity).unwrap().translation;
+            if p.distance(self.figure.pos) < 18.0
+                && let Some(c) = at(p + Vec3::Y * 1.1)
+            {
+                s.print(pt(c.x - 5, c.y - 1), "shade-wolf", pale, Rgba::BLACK);
+                bar(s, c, w.hp, WOLF_HP, rgb(220, 70, 60));
+            }
+        }
+        // What just happened, floating up and fading (dimmer as it goes).
+        for p in &self.pops {
+            let u = p.age / POP_LIFE;
+            let rise = Vec3::Y * (0.6 * (1.0 - (1.0 - u) * (1.0 - u)));
+            if let Some(c) = at(p.at + rise) {
+                let k = 1.0 - u * u;
+                let fg =
+                    Rgba::rgb((p.color.r as f32 * k) as u8, (p.color.g as f32 * k) as u8, (p.color.b as f32 * k) as u8);
+                s.print(pt(c.x - p.text.len() as i32 / 2, c.y), p.text, fg, Rgba::BLACK);
+            }
+        }
+        // The figure's own, once it has something to fear.
+        if self.quest != Quest::Unasked
+            && let Some(c) = at(self.figure.pos + Vec3::Y * 1.95)
+        {
+            bar(s, c, self.hero.hp, HERO_HP, rgb(90, 200, 120));
+        }
+    }
+
+    /// Health in a corner (where no head is seen to put it over).
+    fn hearts(&self, s: &mut Grid) {
+        if self.quest == Quest::Unasked {
+            return;
+        }
+        for i in 0..HERO_HP {
+            let fg = if i < self.hero.hp { rgb(90, 200, 120) } else { rgb(60, 60, 70) };
+            s.print(pt(2 + i * 3, s.height() - 3), "━━", fg, Rgba::BLACK);
+        }
+    }
+
+    /// The models the scene uploads: the figure, the fox, Wren, the wolf.
+    fn models(&self) -> [&Model; 4] {
+        [&self.body, &self.fox.model, &self.keeper.model, &self.wolf_model]
     }
 
     fn set_shot(&mut self, shot: usize) {
@@ -1253,7 +2099,7 @@ impl Game for Garden {
     fn update(&mut self, ctx: &mut Ctx) {
         if self.scene.is_none() && self.error.is_none() {
             match ctx.gpu().map(Gpu3D::with_context) {
-                Some(Ok(r)) => match Scene::new(r, &self.land, &self.body, &self.fox.model) {
+                Some(Ok(r)) => match Scene::new(r, &self.land, self.models()) {
                     Ok(mut s) => {
                         // Shader hot reload while developing.
                         if let Err(e) = s.r.watch_shaders(Gpu3D::SHADER_SOURCE_DIR) {
@@ -1287,8 +2133,45 @@ impl Game for Garden {
                 self.input.set_active("menu", true);
             }
         }
-        // (Keys typed on the controls screen are for it.)
-        let menu = self.screen.is_some();
+        // Talking: through the lines and choices.
+        if let Some(talk) = &mut self.talk {
+            talk.update(ctx.dt());
+            let mut said = None;
+            if self.input.pressed(ctx, Act::MenuUp) {
+                talk.step(-1);
+            }
+            if self.input.pressed(ctx, Act::MenuDown) {
+                talk.step(1);
+            }
+            for (k, i) in [('1', 0), ('2', 1), ('3', 2)] {
+                if ctx.pressed(Key::Char(k)) {
+                    said = Some(talk.next(Some(i)));
+                }
+            }
+            if self.input.pressed(ctx, Act::MenuPick) {
+                said = Some(talk.next(None));
+            }
+            if self.input.pressed(ctx, Act::MenuBack) {
+                talk.over = true;
+            }
+            let over = talk.over;
+            if let Some(Said::Deed(d)) = said {
+                self.deed(d);
+            }
+            if over {
+                self.talk = None;
+                self.input.set_active("talk", false);
+            }
+        } else if self.screen.is_none() {
+            if self.input.pressed(ctx, Act::Talk) {
+                self.talk_to_wren();
+            }
+            if self.input.pressed(ctx, Act::Attack) {
+                self.swing();
+            }
+        }
+        // (Keys typed on the controls screen or in a talk are for them.)
+        let menu = self.screen.is_some() || self.talk.is_some();
         let typed = |k: char| !menu && ctx.pressed(Key::Char(k));
         for (k, shot) in [('1', 0), ('2', 1), ('3', 2)] {
             if typed(k) {
@@ -1303,7 +2186,7 @@ impl Game for Garden {
             self.set_shot(0);
         }
         if self.input.pressed(ctx, Act::Trail) {
-            self.idle = IDLE;
+            self.trail = !self.trail;
         }
         if typed('g') {
             self.grass_on = !self.grass_on;
@@ -1349,7 +2232,7 @@ impl Game for Garden {
             }
         }
         if self.input.pressed(ctx, Act::Jump) {
-            self.idle = 0.0;
+            self.trail = false;
             self.sim.world.get_mut::<CharacterMove>(self.walker).unwrap().jump = true;
         }
         for e in ctx.events() {
@@ -1427,7 +2310,7 @@ impl Game for Garden {
         ctx.set_backdrop(Some(layer));
         let Some(sc) = &self.scene else { return };
         let on = |b: bool| if b { "on" } else { "off" };
-        let walk = if self.idle >= IDLE { "trail" } else { "you" };
+        let walk = if self.trail { "trail" } else { "you" };
         // Two lines, status first, so the numbers stay on screen however
         // narrow the window is.
         let resolution = match self.scale {
@@ -1447,7 +2330,7 @@ impl Game for Garden {
         let keys = format!(
             " [#fff]arrows/wasd[/] walk · [#fff]o[/] trail · [#fff]v[/] view · [#fff]z x[/] turn · [#fff]1 2 3[/] shot · [#fff]c[/] cinematic [#8cf]{}[/] · \
              [#fff]drag[/] orbit · [#fff]wheel[/] zoom · [#fff]r[/] resolution · [#fff]g[/] grass [#8cf]{}[/] · \
-             [#fff]b[/] bloom [#8cf]{}[/] · [#fff]f[/] fog [#8cf]{}[/] · [#fff]space[/] jump · [#fff]p[/] pause · [#fff]k[/] controls · [#fff]q[/] quit ",
+             [#fff]b[/] bloom [#8cf]{}[/] · [#fff]f[/] fog [#8cf]{}[/] · [#fff]space[/] jump · [#fff]e[/] swing · [#fff]t[/] talk · [#fff]p[/] pause · [#fff]k[/] controls · [#fff]q[/] quit ",
             on(self.cinematic),
             on(self.grass_on),
             on(self.bloom),
@@ -1462,6 +2345,22 @@ impl Game for Garden {
         {
             let bg = if *failed { Rgba::new(120, 25, 25, 220) } else { Rgba::new(30, 60, 90, 200) };
             s.print(pt(1, 2), &format!(" {text} "), Rgba::WHITE, bg);
+        }
+        self.labels(s, view);
+        // The quest, at the foot (and what the wolf is up to, once it's out).
+        let wolf =
+            self.wolf.as_ref().map_or(String::new(), |w| format!(" · the wolf is [#8cf]{}[/]", w.doing().name()));
+        let quest = format!(" [#fc8]◆[/] {}{wolf} ", self.quest_line());
+        s.print_markup(pt(1, s.height() - 1), &quest, rgb(215, 205, 185), Rgba::new(0, 0, 0, 160));
+        if let Some((text, at)) = &self.note
+            && self.t - at < 4.5
+        {
+            let w = text.chars().count() as i32 + 4;
+            let p = pt((s.width() - w) / 2, 4);
+            s.print(p, &format!("  {text}  "), rgb(240, 225, 190), Rgba::new(8, 9, 16, 210));
+        }
+        if let Some(talk) = &self.talk {
+            talk.draw(s, view);
         }
         self.draw_controls(s);
     }
@@ -1550,6 +2449,10 @@ impl Garden {
             range: 9.0,
         });
         r.ambient = Vec3::new(0.07, 0.08, 0.13);
+        // Characters: a cool rim of moonlight, darker bodies (they stand
+        // out from the fire-lit stone).
+        r.rim = Vec3::new(0.32, 0.38, 0.55);
+        r.figure_shade = 0.55;
         // The field rides along with the figure.
         r.field = Some(GroundField {
             center: Vec2::new(me.x, me.z),
@@ -1559,6 +2462,7 @@ impl Garden {
             ..GroundField::default()
         });
         let pose = self.player.pose(&self.body);
+        // (Down, its Fall clip lays it on its back.)
         let place =
             Mat4::from_translation(me) * Mat4::from_rotation_y(self.figure.facing.x.atan2(self.figure.facing.z));
         // The lantern hangs below the right hand.
@@ -1567,7 +2471,21 @@ impl Garden {
         let feet = Vec2::new(me.x, me.z);
         r.push_field(FieldPush::radial(feet, 0.4, 6.0).on(FieldLayers::GRASS));
         let glow = 1.0 + 0.05 * (t * 17.0).sin();
-        r.lights.push(Light::Point { pos: lantern, color: Vec3::new(1.6, 1.1, 0.55) * glow, range: 3.2 });
+        // (Wren's lamp oil: it burns brighter once the wolf is gone.)
+        let reach = if self.quest == Quest::Done { 4.5 } else { 3.2 };
+        r.lights.push(Light::Point { pos: lantern, color: Vec3::new(1.6, 1.1, 0.55) * glow, range: reach });
+        // The lantern posts down the meadow: dark while the wolf hunts.
+        for (i, p) in POSTS.iter().enumerate() {
+            if self.lit[i] > 0.0 {
+                let lamp = self.land.ground(p.x, p.y) + Vec3::new(0.15, 1.47, 0.0);
+                let flick = 1.0 + 0.06 * (t * 11.0 + i as f32 * 2.0).sin();
+                r.lights.push(Light::Point {
+                    pos: lamp,
+                    color: Vec3::new(2.0, 1.25, 0.5) * self.lit[i] * flick,
+                    range: 6.0,
+                });
+            }
+        }
 
         r.begin(Vec3::new(0.01, 0.012, 0.03));
         let sg = |set, size| SurfaceGlyphs::new(set, size);
@@ -1601,7 +2519,11 @@ impl Garden {
                 specular: 0.0,
                 field_lit: true,
                 glyphs: Some(sg(sc.stone, 0.08).jitter(2.0).colors(Vec3::splat(1.2), Vec3::splat(0.3))),
-                ..Material::color(Vec3::new(0.32, 0.33, 0.3))
+                // Pale limestone paving: lighter than the dark stones
+                // ringing the fire, the grey-green pillars and the grass,
+                // and less orange than the fox, so in letters they read
+                // apart (warm sandstone hid the fox's fur).
+                ..Material::color(Vec3::new(0.44, 0.42, 0.38))
             },
         );
         for (i, &h) in PILLARS.iter().enumerate() {
@@ -1655,10 +2577,13 @@ impl Garden {
         // (Fur glyphs only in the painted look: in letters it becomes
         // letters like the other solids, its fur's orange their color.)
         let fur = (!self.letters).then(|| sg(sc.fur, 0.03).mapping(GlyphMapping::Surface).jitter(2.0));
-        r.draw_model_posed(&sc.fox, &self.fox.model, &self.fox.player.pose(&self.fox.model), fox_place, |m| Material {
+        r.draw_model_posed(&sc.fox, &self.fox.model, &self.fox.pose(), fox_place, |m| Material {
             emissive: Vec3::splat(0.0),
             specular: 0.05,
             glyphs: fur,
+            // (Not a pale character in letters: low on the paving, its
+            // orange is what picks it out, and sparse pale letters lost it.)
+            figure: !self.letters,
             ..*m
         });
         // Stones ringing the fire.
@@ -1675,15 +2600,124 @@ impl Garden {
                 &Material {
                     specular: 0.0,
                     glyphs: Some(sg(sc.stone, 0.04).jitter(3.0)),
-                    ..Material::color(Vec3::new(0.36, 0.33, 0.3))
+                    // Dark, cool, soot-blackened stone (against the warm
+                    // paving around it).
+                    ..Material::color(Vec3::new(0.17, 0.19, 0.24))
                 },
             );
+        }
+
+        // Wren by the fire, in the same cloth glyphs as the figure.
+        let wren = self.sim.world.get::<GlobalTransform>(self.keeper.entity).map_or(fire, |g| g.translation());
+        let wren_place =
+            Mat4::from_translation(wren) * Mat4::from_rotation_y(self.keeper.facing.x.atan2(self.keeper.facing.z));
+        r.draw_model_posed(
+            &sc.keeper,
+            &self.keeper.model,
+            &self.keeper.player.pose(&self.keeper.model),
+            wren_place,
+            |m| Material {
+                emissive: Vec3::splat(0.05),
+                figure: true,
+                glyphs: Some(
+                    sg(sc.cloth, 0.03).mapping(GlyphMapping::Surface).colors(Vec3::splat(1.4), Vec3::splat(0.4)),
+                ),
+                ..*m
+            },
+        );
+        // The lantern posts: a post, an arm, a lantern hung from it (glass,
+        // dark or lit).
+        for (i, p) in POSTS.iter().enumerate() {
+            let foot = self.land.ground(p.x, p.y);
+            let wood = Material {
+                specular: 0.0,
+                texture: Some(sc.grain),
+                world_uv: true,
+                uv_scale: Vec2::splat(1.5),
+                ..Material::color(Vec3::new(0.34, 0.25, 0.16))
+            };
+            r.draw(
+                sc.cube,
+                Mat4::from_translation(foot + Vec3::Y * 0.85) * Mat4::from_scale(Vec3::new(0.1, 1.7, 0.1)),
+                &wood,
+            );
+            r.draw(
+                sc.cube,
+                Mat4::from_translation(foot + Vec3::Y * 1.68) * Mat4::from_scale(Vec3::new(0.34, 0.06, 0.06)),
+                &wood,
+            );
+            // A brace under the arm.
+            r.draw(
+                sc.cube,
+                Mat4::from_translation(foot + Vec3::new(0.07, 1.6, 0.0))
+                    * Mat4::from_rotation_z(0.8)
+                    * Mat4::from_scale(Vec3::new(0.2, 0.04, 0.04)),
+                &wood,
+            );
+            let lamp = Mat4::from_translation(foot + Vec3::new(0.15, 1.47, 0.0)) * Mat4::from_scale(Vec3::splat(0.2));
+            let lit = self.lit[i];
+            let glass = if lit > 0.0 {
+                Material { unlit: true, ..Material::color(Vec3::new(1.9, 1.3, 0.55) * (0.15 + 0.85 * lit)) }
+            } else {
+                Material { specular: 0.3, ..Material::color(Vec3::new(0.12, 0.12, 0.14)) }
+            };
+            draw_lantern(r, sc.cube, lamp, &glass);
+        }
+        // The shade-wolf: a dark coat with a faint cold sheen (so it reads
+        // on the dark meadow), white for a moment when struck; crouching
+        // low before it springs; on its side when it falls.
+        let mut eyes = Vec::new();
+        if let Some(w) = &self.wolf {
+            let at = self.sim.world.get::<GlobalTransform>(w.entity).map_or(Vec3::ZERO, |g| g.translation());
+            let model = &self.wolf_model;
+            let pose = w.player.pose(model);
+            // (Struck, its Hit clip recoils it; slain, its Fall clip lays
+            // it on its side.)
+            let place = Mat4::from_translation(at - Vec3::Y * 0.08 * w.crouch())
+                * Mat4::from_rotation_y(w.facing.x.atan2(w.facing.z));
+            let flash = w.flash / 0.15;
+            r.draw_model_posed(&sc.wolf, model, &pose, place, |m| Material {
+                emissive: Vec3::new(0.03, 0.035, 0.06) + Vec3::splat(2.5 * flash),
+                specular: 0.15,
+                figure: true,
+                ..*m
+            });
+            // Coal eyes, flaring as it crouches (gone dark when it falls).
+            if w.alive() {
+                let head = place * pose.world(model)[model.node("head").unwrap_or(0)];
+                let burn = 1.2 + 3.0 * w.crouch();
+                for side in [-1.0, 1.0] {
+                    let p = head.transform_point3(Vec3::new(0.055 * side, 0.05, 0.13));
+                    eyes.push(GlyphSprite {
+                        glyph: 0,
+                        ..GlyphSprite::new(p, 0.05 + 0.03 * w.crouch(), Vec3::new(2.6, 0.55, 0.12) * burn)
+                    });
+                }
+                if w.crouch() > 0.0 {
+                    let p = head.transform_point3(Vec3::new(0.0, 0.05, 0.2));
+                    r.lights.push(Light::Point { pos: p, color: Vec3::new(1.5, 0.3, 0.05) * w.crouch(), range: 2.0 });
+                }
+            }
         }
 
         // The moon, far away, glowing a little, beyond the fog. (Not from
         // above, orthographic: no sky in view, and "far away" isn't.)
         let moon = r.camera.position - moon_dir * 110.0;
         if self.view != View::Isometric {
+            // Behind it all, the sky: painted as it is (not letters), so the
+            // hills and the ruin stand dark against the glow at the horizon.
+            r.draw(
+                sc.sky,
+                Mat4::from_translation(r.camera.position) * Mat4::from_scale(Vec3::splat(180.0)),
+                &Material {
+                    unlit: true,
+                    fog: false,
+                    double_sided: true,
+                    painted: true,
+                    painted_full: true,
+                    ..Material::color(Vec3::ONE)
+                },
+            );
             r.draw(
                 sc.ball,
                 Mat4::from_translation(moon) * Mat4::from_scale(Vec3::splat(5.5)),
@@ -1704,15 +2738,18 @@ impl Garden {
         // (Not through its own eyes: its light still lights the way.)
         let cloth = sc.cloth;
         if self.view != View::Eyes {
+            let bite = self.hero.flash / 0.25;
             r.draw_model_posed(&sc.body, &self.body, &pose, place, |m| Material {
-                // (Its colors are vertex colors: the material is white.)
-                emissive: Vec3::splat(0.07),
+                // (Its colors are vertex colors: the material is white;
+                // red for a moment when bitten.)
+                emissive: Vec3::splat(0.07) + Vec3::new(2.0, 0.15, 0.1) * bite,
+                figure: true,
                 // Along the body's UVs: the glyphs ride on the cloth as it bends.
                 glyphs: Some(sg(cloth, 0.03).mapping(GlyphMapping::Surface).colors(Vec3::splat(1.4), Vec3::splat(0.4))),
                 ..*m
             });
-            let lamp = Mat4::from_translation(lantern) * Mat4::from_scale(Vec3::splat(0.09));
-            r.draw(sc.cube, lamp, &Material { unlit: true, ..Material::color(Vec3::new(1.8, 1.2, 0.5)) });
+            let lamp = Mat4::from_translation(lantern) * Mat4::from_scale(Vec3::splat(0.12));
+            draw_lantern(r, sc.cube, lamp, &Material { unlit: true, ..Material::color(Vec3::new(1.8, 1.2, 0.5)) });
         }
 
         if self.grass_on {
@@ -1732,6 +2769,16 @@ impl Garden {
             glyph: 0,
             ..GlyphSprite::new(lantern - Vec3::Y * 0.02, 0.08, Vec3::new(2.5, 1.6, 0.6))
         });
+        for (i, p) in POSTS.iter().enumerate() {
+            if self.lit[i] > 0.0 {
+                let at = self.land.ground(p.x, p.y) + Vec3::new(0.0, 1.5, 0.0);
+                sparks.push(GlyphSprite {
+                    glyph: 0,
+                    ..GlyphSprite::new(at, 0.1 * self.lit[i], Vec3::new(2.6, 1.7, 0.6))
+                });
+            }
+        }
+        sparks.extend(eyes);
         // The flames light the stones around them, flickering on their own.
         for k in 0..3 {
             let a = k as f32 * TAU / 3.0 + t * 0.7;
@@ -1763,7 +2810,7 @@ impl Garden {
         sparks.extend(flies);
         r.draw_sprites(&sparks, &SpriteStyle::glow(sc.spark_set));
         let [flame, embers] = sc.fire;
-        r.draw_particles(flame, &SpriteStyle::glow(sc.cooling));
+        r.draw_particles(flame, &SpriteStyle::glow(sc.tongues));
         r.draw_particles(embers, &SpriteStyle::glow(sc.cooling));
         // A puff of dust where each foot landed.
         for at in self.footfalls.drain(..) {
@@ -1774,6 +2821,28 @@ impl Garden {
         }
         for &d in &sc.dust {
             r.draw_particles(d, &SpriteStyle::glow(sc.puffs));
+        }
+        // Sparks off a blow; the wolf coming apart: cold embers rising.
+        let blows = self.sparks_at.drain(..).map(|at| ParticleEmitter { count: 90, ..ParticleEmitter::sparks(at) });
+        let ends = self.embers_at.drain(..).map(|at| ParticleEmitter {
+            count: 400,
+            shape: aengine::gpu3d::EmitShape::Disc(0.5),
+            spread: 0.8,
+            speed: (0.4, 1.8),
+            life: (1.0, 2.6),
+            gravity: Vec3::Y * 0.8,
+            turbulence: 1.5,
+            colors: [Vec3::new(1.2, 1.6, 2.6), Vec3::new(2.4, 0.8, 0.2), Vec3::new(0.3, 0.05, 0.02)],
+            ..ParticleEmitter::sparks(at)
+        });
+        for e in blows.chain(ends).collect::<Vec<_>>() {
+            let d = sc.sparks[sc.next_spark];
+            sc.next_spark = (sc.next_spark + 1) % sc.sparks.len();
+            r.set_particles(d, &e);
+            r.burst_particles(d);
+        }
+        for &d in &sc.sparks {
+            r.draw_particles(d, &SpriteStyle::glow(sc.cooling));
         }
 
         // Stars on a dome round the camera, twinkling, beyond the fog.
@@ -1828,6 +2897,8 @@ mod tests {
     #[test]
     fn the_walker_does_its_round() {
         let mut g = Garden::new();
+        // (The figure walks its trail by itself, as after o.)
+        g.trail = true;
         let (mut visited, mut stuck, mut last) = (vec![false; TRAIL.len()], 0.0f32, g.figure.pos);
         // The camera around the ruin: how it moves in for the stones.
         g.set_shot(1);
@@ -1883,6 +2954,8 @@ mod tests {
     #[test]
     fn the_fox_follows_into_the_meadow() {
         let mut g = Garden::new();
+        // (The figure walks its trail by itself, as after o.)
+        g.trail = true;
         // Up to the ruin first, until the fox has noticed the figure.
         let mut t = 0;
         while g.sim.world.get::<Perception>(g.fox.entity).unwrap().of(g.walker).is_none() {
@@ -1913,11 +2986,11 @@ mod tests {
     #[test]
     fn controls_rebind_on_the_controls_screen() {
         use aengine::core::{KeyEvent, KeyState, Mods, PadEvent};
-        struct Probe<'a>(&'a mut Garden, &'a mut Vec<(u64, f32, bool)>);
+        struct Probe<'a>(&'a mut Garden, &'a mut Vec<(u64, bool, bool)>);
         impl Game for Probe<'_> {
             fn update(&mut self, ctx: &mut Ctx) {
                 self.0.update(ctx);
-                self.1.push((ctx.frame(), self.0.idle, self.0.screen.is_some()));
+                self.1.push((ctx.frame(), self.0.trail, self.0.screen.is_some()));
             }
             fn draw(&mut self, _: &Ctx, _: &mut Grid) {}
         }
@@ -1935,6 +3008,7 @@ mod tests {
             .with_event(9, key(Key::Enter))
             .with_event(11, pad(PadButton::North))
             .with_event(13, Event::Key(KeyEvent { key: Key::Escape, mods: Mods::empty(), state: KeyState::Pressed }))
+            .with_event(16, key(Key::Char('o')))
             .with_event(20, pad(PadButton::North));
         let mut log = Vec::new();
         let cfg = Config { cols: 80, rows: 30, fps: 1000, ..Default::default() };
@@ -1944,10 +3018,10 @@ mod tests {
         assert!(!open(1) && open(2) && open(12) && !open(13), "opened on k, closed on esc");
         assert_eq!(g.input.bindings("play", Act::Jump), [Binding::Key(Key::Char(' ')), Binding::Pad(PadButton::North)]);
         assert_eq!(g.input.bindings("play", Act::Trail), [Binding::Key(Key::Char('o'))], "taken from the trail");
-        // The north button now jumps (the walker stops idling) and no
-        // longer sends it down the trail.
-        let idle = |f: u64| log.iter().find(|l| l.0 == f + 1).unwrap().1;
-        assert!(idle(19) > 0.25 && idle(20) < 0.01, "{} {}", idle(19), idle(20));
+        // o sends the figure down the trail; the north button now jumps
+        // (taking the figure back) and no longer toggles the trail.
+        let trail = |f: u64| log.iter().find(|l| l.0 == f + 1).unwrap().1;
+        assert!(!trail(15) && trail(16) && trail(19) && !trail(20), "o, then the north button");
         // The screen lists each action with what's bound to it.
         g.screen = Some(ControlsScreen { row: 4, listening: false, note: None });
         let mut s = Grid::new(80, 30);
@@ -1958,6 +3032,243 @@ mod tests {
         }
         assert!(text.contains("jump") && text.contains("key:space  pad:north"), "{text}");
         assert!(text.contains("walk forward") && text.contains("key:w  key:up  axis:left_y+"), "{text}");
+    }
+
+    /// While the figure talks with Wren, the fox comes and sits by: it
+    /// doesn't sniff about underfoot, and never shoves the figure (it did:
+    /// metres in twenty seconds).
+    #[test]
+    fn the_fox_sits_by_while_the_figure_talks() {
+        let mut g = Garden::new();
+        put(&mut g, RUIN + KEEPER_SPOT + Vec2::new(1.2, 0.4));
+        for _ in 0..120 {
+            g.advance(1.0 / 60.0, Vec3::ZERO);
+        }
+        g.talk_to_wren();
+        assert!(g.talk.is_some());
+        let start = g.figure.pos;
+        let (mut most, mut sat) = (0.0f32, 0.0f32);
+        for _ in 0..60 * 30 {
+            g.advance(1.0 / 60.0, Vec3::ZERO);
+            if g.talk.is_none() {
+                g.talk_to_wren();
+            }
+            most = most.max(g.figure.pos.distance(start));
+            sat = sat.max(g.fox.sit);
+            assert_ne!(g.fox.doing(), FoxDo::Sniff, "no sniffing about while it talks");
+        }
+        assert!(most < 0.1, "the figure stays where it stood: moved {most:.2} m");
+        assert!(sat > 0.99 && g.fox.sit > 0.99, "the fox sat down by it");
+        let fox = g.sim.world.get::<Transform>(g.fox.entity).unwrap().translation;
+        assert!(fox.distance(g.figure.pos) < 3.0, "near it");
+    }
+
+    /// Sitting: the paws stay on the ground, the hips come down, the
+    /// shoulders stay up (front legs straight), the tail lies low.
+    #[test]
+    fn the_fox_sits_on_its_haunches() {
+        let fox = Fox::new(Garden::new().fox.entity);
+        let b = fox.bones.as_ref().expect("the fox's bones");
+        let at = |pose: &Pose, i: usize| pose_world(&fox.model, pose)[i].transform_point3(Vec3::ZERO) * FOX_SCALE;
+        let stand = fox.player.pose(&fox.model);
+        let mut sat = stand.clone();
+        fox_sit(&fox.model, b, &mut sat, 1.0);
+        let paws = |p: &Pose| {
+            let ys: Vec<f32> =
+                [b.arms[0][2], b.arms[1][2], b.legs[0][3], b.legs[1][3]].iter().map(|&i| at(p, i).y).collect();
+            ys.iter().copied().fold(f32::INFINITY, f32::min)
+        };
+        assert!((paws(&sat) - paws(&stand)).abs() < 0.005, "paws on the ground");
+        assert!(
+            at(&sat, b.hip).y < at(&stand, b.hip).y - 0.08,
+            "hips down: {} from {}",
+            at(&sat, b.hip).y,
+            at(&stand, b.hip).y
+        );
+        assert!(at(&sat, b.neck).y > at(&stand, b.neck).y - 0.03, "shoulders up");
+        assert!(at(&sat, b.tail[2]).y < 0.08, "tail on the ground: {}", at(&sat, b.tail[2]).y);
+    }
+
+    /// Put the figure at `p` (on the ground).
+    fn put(g: &mut Garden, p: Vec2) {
+        let at = g.land.ground(p.x, p.y);
+        g.sim.world.get_mut::<Transform>(g.walker).unwrap().translation = at;
+        g.figure.pos = at;
+    }
+
+    fn wolf_at(g: &Garden) -> Vec3 {
+        g.sim.world.get::<Transform>(g.wolf.as_ref().unwrap().entity).unwrap().translation
+    }
+
+    /// Talking to Wren by keys: t opens, enter spells a line out, a number
+    /// picks; asking about the lanterns and taking the wolf on starts the
+    /// quest, and the wolf comes out at its den.
+    #[test]
+    fn wren_gives_the_quest() {
+        struct Probe<'a>(&'a mut Garden);
+        impl Game for Probe<'_> {
+            fn update(&mut self, ctx: &mut Ctx) {
+                self.0.update(ctx);
+            }
+            fn draw(&mut self, _: &Ctx, _: &mut Grid) {}
+        }
+        let mut g = Garden::new();
+        put(&mut g, RUIN + KEEPER_SPOT + Vec2::new(1.2, 0.4));
+        // (Settled there: the figure is drawn between physics steps.)
+        for _ in 0..3 {
+            g.advance(1.0 / 60.0, Vec3::ZERO);
+        }
+        let key = |c| Event::press(Key::Char(c));
+        let mut b = aengine::render::headless::Headless::new(30)
+            .with_event(2, key('t'))
+            .with_event(4, Event::press(Key::Enter))
+            .with_event(6, key('1'))
+            .with_event(8, Event::press(Key::Enter))
+            .with_event(10, key('1'))
+            .with_event(12, Event::press(Key::Enter))
+            .with_event(14, Event::press(Key::Enter));
+        let cfg = Config { cols: 80, rows: 30, fps: 1000, ..Default::default() };
+        aengine::run_with(&cfg, Probe(&mut g), &mut b).unwrap();
+        assert_eq!(g.quest, Quest::Hunting);
+        assert!(g.talk.is_none(), "closed");
+        assert_eq!(g.shot, 1, "the number keys picked choices, not camera shots");
+        let den = g.land.ground(WOLF_DEN.x, WOLF_DEN.y);
+        assert!(wolf_at(&g).distance(den) < 1.0, "the wolf is out at its den");
+        // The box: who speaks, the line, the choices.
+        let mut t = Talk::new(wren_says(Quest::Unasked));
+        t.next(None);
+        let mut s = Grid::new(100, 30);
+        let area = s.rect();
+        t.draw(&mut s, area);
+        let text = s.to_text();
+        if std::env::var_os("NG_PRINT").is_some() {
+            eprintln!("{text}");
+        }
+        assert!(text.contains("Wren, the lantern keeper") && text.contains("1. What put them out?"), "{text}");
+        assert_eq!(t.picked(), 0);
+    }
+
+    /// The fight, played the way Wren says: keep back while it closes in
+    /// and crouches, strike while it stands winded. The wolf goes down in
+    /// four blows and comes apart; the figure stays up.
+    #[test]
+    fn the_wolf_can_be_beaten() {
+        let mut g = Garden::new();
+        g.deed(Deed::Hunt);
+        put(&mut g, WOLF_DEN + Vec2::new(5.0, -2.0));
+        let (mut blows, mut bites, mut low) = (0, 0, HERO_HP);
+        let mut hp = WOLF_HP;
+        for f in 0..60 * 60 {
+            let Some(w) = &g.wolf else { break };
+            let d = wolf_at(&g) - g.figure.pos;
+            let flat = Vec3::new(d.x, 0.0, d.z);
+            let dir = match w.doing() {
+                // Open: in and swing.
+                WolfDo::Winded | WolfDo::Hurt if flat.length() > 1.2 => flat.normalize() * 0.6,
+                WolfDo::Winded => {
+                    g.swing();
+                    flat.normalize() * 0.05
+                }
+                // Springing: a step aside out of the lunge's line, just
+                // as it comes (watching the crouch).
+                WolfDo::Crouch if w.time() > 0.3 => Vec3::new(-flat.z, 0.0, flat.x).normalize(),
+                WolfDo::Strike if w.time() < 0.45 => Vec3::new(-flat.z, 0.0, flat.x).normalize(),
+                _ => flat.normalize() * 0.05,
+            };
+            g.advance(1.0 / 60.0, dir);
+            if let Some(w) = &g.wolf
+                && w.hp < hp
+            {
+                hp = w.hp;
+                blows += 1;
+            }
+            if g.hero.hp < low {
+                low = g.hero.hp;
+                bites += 1;
+            }
+            assert!(g.hero.up(), "kept on its feet (frame {f})");
+        }
+        eprintln!("fight: {blows} blows, {bites} bites taken");
+        assert!(g.wolf.is_none(), "the wolf is gone ({:?})", g.wolf.as_ref().map(|w| (w.doing(), w.hp)));
+        assert_eq!(blows, WOLF_HP);
+        assert!(bites <= 1, "dodging the lunges works: {bites} bites taken");
+        assert_eq!(g.quest, Quest::Slain);
+    }
+
+    /// Standing there, the figure is bitten down (each bite knocks it
+    /// back), wakes by the fire mended, and the wolf is back at its den.
+    #[test]
+    fn bitten_down_you_wake_by_the_fire() {
+        let mut g = Garden::new();
+        g.deed(Deed::Hunt);
+        put(&mut g, WOLF_DEN + Vec2::new(4.0, 0.0));
+        let mut knocked = 0.0f32;
+        let mut went_down = None;
+        for f in 0..60 * 40 {
+            let before = g.figure.pos;
+            g.advance(1.0 / 60.0, Vec3::ZERO);
+            if g.hero.up() && went_down.is_none() {
+                knocked = knocked.max(g.figure.pos.distance(before) * 60.0);
+            }
+            if went_down.is_none() && !g.hero.up() {
+                went_down = Some(f);
+            }
+            if went_down.is_some() && g.hero.up() {
+                break;
+            }
+        }
+        let f = went_down.expect("bitten down");
+        eprintln!("down after {:.1} s; knocked back at up to {knocked:.1} m/s", f as f32 / 60.0);
+        assert!(knocked > 2.0, "bites knock it back: {knocked}");
+        assert!(g.hero.up() && g.hero.hp == HERO_HP, "woke mended");
+        let wren = g.sim.world.get::<Transform>(g.keeper.entity).unwrap().translation;
+        assert!(g.figure.pos.distance(wren) < 2.0, "by the fire, near Wren");
+        let den = g.land.ground(WOLF_DEN.x, WOLF_DEN.y);
+        assert!(wolf_at(&g).distance(den) < 1.0 && g.wolf.as_ref().unwrap().hp == WOLF_HP, "the wolf went home");
+    }
+
+    /// The news brought back, the lanterns are lit one after another.
+    #[test]
+    fn the_lanterns_are_lit_again() {
+        let mut g = Garden::new();
+        g.quest = Quest::Slain;
+        put(&mut g, RUIN + KEEPER_SPOT + Vec2::new(1.2, 0.4));
+        g.talk_to_wren();
+        let t = g.talk.as_mut().expect("talking");
+        t.next(None);
+        let Said::Deed(d) = t.next(Some(0)) else { panic!("a deed") };
+        g.deed(d);
+        assert_eq!(g.quest, Quest::Done);
+        g.advance(1.0 / 60.0, Vec3::ZERO);
+        assert!(g.lit[0] > 0.0 && g.lit[1] == 0.0, "one after another");
+        assert!(g.pops.iter().any(|p| p.text == "lit"), "\"lit\" pops up over it");
+        for _ in 0..60 * 6 {
+            g.advance(1.0 / 60.0, Vec3::ZERO);
+        }
+        assert_eq!(g.lit, [1.0; 4]);
+        // Talking doesn't let the figure wander off down the trail.
+        assert!(!g.trail);
+    }
+
+    /// Blows, misses and bites say so where they happen, and the words
+    /// float away.
+    #[test]
+    fn what_happens_pops_up() {
+        let mut g = Garden::new();
+        g.deed(Deed::Hunt);
+        let at = wolf_at(&g);
+        put(&mut g, Vec2::new(at.x, at.z) + Vec2::new(1.0, 0.0));
+        g.figure.facing = Vec3::NEG_X;
+        g.strike();
+        g.figure.facing = Vec3::X;
+        g.strike();
+        g.bitten(at);
+        let words: Vec<&str> = g.pops.iter().map(|p| p.text).collect();
+        assert_eq!(words, ["hit", "miss", "-1"]);
+        for _ in 0..60 {
+            g.advance(1.0 / 60.0, Vec3::ZERO);
+        }
+        assert!(g.pops.is_empty(), "gone after a moment: {}", g.pops.len());
     }
 
     #[test]
@@ -2039,6 +3350,8 @@ mod tests {
     #[test]
     fn the_fox_chooses_what_to_do() {
         let mut g = Garden::new();
+        // (The figure walks its trail by itself, as after o.)
+        g.trail = true;
         let mut log: Vec<FoxDo> = Vec::new();
         let note = |g: &Garden, log: &mut Vec<FoxDo>| {
             if log.last() != Some(&g.fox.doing()) {
@@ -2057,10 +3370,10 @@ mod tests {
         }
         // Standing still (holding a key's worth of nothing: by hand, so the
         // trail doesn't resume) for 8 s.
-        g.idle = 0.0;
+        g.trail = false;
         for _ in 0..60 * 8 {
             g.advance(1.0 / 60.0, Vec3::ZERO);
-            g.idle = 0.0;
+            g.trail = false;
             note(&g, &mut log);
         }
         // Then off down the hill.
@@ -2088,7 +3401,7 @@ mod tests {
         let Ok(dir) = std::env::var("NG_SHOT") else { return };
         let ctx = aengine::render::gpu::headless_context().unwrap();
         let mut g = Garden::new();
-        g.scene = Some(Scene::new(Gpu3D::with_context(&ctx).unwrap(), &g.land, &g.body, &g.fox.model).unwrap());
+        g.scene = Some(Scene::new(Gpu3D::with_context(&ctx).unwrap(), &g.land, g.models()).unwrap());
         let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         let fire = g.land.ground(RUIN.x, RUIN.y);
         let fox = fire + FOX_SPOT;
@@ -2124,6 +3437,76 @@ mod tests {
             g.fox.walk.1,
             g.fox.run.1
         );
+        // `NG_FIGHT`: the wolf out in the meadow, crouching to spring at the
+        // figure (`NG_WREN`: at Wren by the fire instead).
+        if std::env::var("NG_FIGHT").is_ok() {
+            g.deed(Deed::Hunt);
+            put(&mut g, WOLF_DEN + Vec2::new(4.0, -1.0));
+            for _ in 0..60 * 20 {
+                let w = g.wolf.as_ref().unwrap();
+                if w.doing() == WolfDo::Crouch && w.time() > 0.3 {
+                    break;
+                }
+                let d = wolf_at(&g) - g.figure.pos;
+                g.advance(1.0 / 60.0, Vec3::new(d.x, 0.0, d.z).normalize() * 0.02);
+            }
+            // `NG_END`: then the last blow lands (the wolf falls), and the
+            // figure is bitten down too (both lying where they fell).
+            if std::env::var("NG_END").is_ok() {
+                let at = wolf_at(&g);
+                let w = g.wolf.as_mut().unwrap();
+                w.hp = 1;
+                w.struck(at, g.figure.pos);
+                g.hero.hp = 1;
+                g.bitten(at);
+                for _ in 0..90 {
+                    g.advance(1.0 / 60.0, Vec3::ZERO);
+                }
+            }
+            g.camera.orbit.target = (wolf_at(&g) + g.figure.pos) / 2.0 + Vec3::Y * 0.5;
+        }
+        if std::env::var("NG_WREN").is_ok() {
+            put(&mut g, RUIN + KEEPER_SPOT + Vec2::new(1.2, 0.4));
+            for _ in 0..60 {
+                g.advance(1.0 / 60.0, Vec3::ZERO);
+            }
+            // `NG_TALK`: talking with her.
+            if std::env::var("NG_TALK").is_ok() {
+                g.talk_to_wren();
+                for _ in 0..50 {
+                    g.advance(1.0 / 60.0, Vec3::ZERO);
+                }
+            }
+            let wren = g.sim.world.get::<Transform>(g.keeper.entity).unwrap().translation;
+            g.camera.orbit.target = (wren + g.figure.pos) / 2.0 + Vec3::Y * 0.8;
+        }
+        // `NG_FACE`: look the figure in the face (`NG_FACE=wren`: Wren).
+        if let Ok(who) = std::env::var("NG_FACE") {
+            let at = if who == "wren" {
+                g.sim.world.get::<Transform>(g.keeper.entity).unwrap().translation + Vec3::Y * 1.38
+            } else {
+                // (Facing +z, so `NG_YAW` 0 looks it in the face.)
+                g.figure.facing = Vec3::Z;
+                g.figure.pos + Vec3::Y * 1.5
+            };
+            g.camera.orbit.target = at;
+        }
+        // `NG_POST`: look at the first lantern post (`NG_POST=lit`: lit).
+        if let Ok(how) = std::env::var("NG_POST") {
+            if how == "lit" {
+                g.lit = [1.0; 4];
+            }
+            let p = POSTS[0];
+            g.camera.orbit.target = g.land.ground(p.x, p.y) + Vec3::Y * 1.3;
+        }
+        // `NG_WOLF`: look at the wolf itself.
+        if std::env::var("NG_WOLF").is_ok() {
+            g.camera.orbit.target = wolf_at(&g) + Vec3::Y * 0.3;
+        }
+        // `NG_SIT`: the fox sat (0..1).
+        if let Ok(v) = std::env::var("NG_SIT") {
+            g.fox.sit = v.parse().unwrap();
+        }
         // `NG_FOX`: look at the fox itself.
         if std::env::var("NG_FOX").is_ok() {
             g.camera.orbit.target = g.sim.world.get::<Transform>(g.fox.entity).unwrap().translation + Vec3::Y * 0.3;
@@ -2133,7 +3516,7 @@ mod tests {
         g.camera.orbit.distance = env("NG_DIST", 2.2);
         g.camera.clear = f32::INFINITY;
         g.lift = 0.0;
-        g.idle = 0.0;
+        g.trail = false;
         g.paused = true;
         if let Ok(v) = std::env::var("NG_SEP") {
             g.style.separation = v.parse().unwrap();
@@ -2168,5 +3551,65 @@ mod tests {
         sc.r.wait();
         let img = aengine::render::gpu::read_texture(&ctx.device, &ctx.queue, sc.r.layer_texture().unwrap()).unwrap();
         img.save_png(&format!("{dir}/ng_shot.png")).unwrap();
+    }
+
+    /// Letters in motion: how much of the picture changes from frame to
+    /// frame in letters, against the painted look in the same motion (what
+    /// the motion itself changes): standing, a slow pan, walking with the
+    /// follow camera. `cargo test --release --example night_garden
+    /// letters_in_motion -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn letters_in_motion() {
+        let ctx = aengine::render::gpu::headless_context().unwrap();
+        type Step = fn(&mut Garden, usize) -> Vec3;
+        let runs: [(&str, Step); 3] = [
+            ("standing", |_, _| Vec3::ZERO),
+            ("slow pan", |g, _| {
+                g.camera.orbit.yaw += 0.15 / 60.0;
+                Vec3::ZERO
+            }),
+            ("walking", |_, _| Vec3::new(-1.0, 0.0, 0.3).normalize()),
+        ];
+        for (name, step) in runs {
+            let mut churn = [0.0f32; 2];
+            for (k, letters) in [true, false].into_iter().enumerate() {
+                let mut g = Garden::new();
+                g.scene = Some(Scene::new(Gpu3D::with_context(&ctx).unwrap(), &g.land, g.models()).unwrap());
+                g.letters = letters;
+                let view = Rect::new(0, 0, 160, 50);
+                let mut last: Option<Vec<u8>> = None;
+                let (mut changed, mut frames) = (0.0, 0);
+                for f in 0..70 {
+                    let d = step(&mut g, f);
+                    g.advance(1.0 / 60.0, d);
+                    g.t += 1.0 / 60.0;
+                    let _ = g.render(&mut Grid::new(view.w, view.h), view, (1480, 900));
+                    if f < 30 {
+                        continue;
+                    }
+                    let sc = g.scene.as_ref().unwrap();
+                    sc.r.wait();
+                    let img =
+                        aengine::render::gpu::read_texture(&ctx.device, &ctx.queue, sc.r.layer_texture().unwrap())
+                            .unwrap();
+                    let luma: Vec<u8> = (0..img.h)
+                        .flat_map(|y| (0..img.w).map(move |x| (x, y)))
+                        .map(|(x, y)| {
+                            let p = img.pixel(x, y);
+                            ((p.r as u32 * 2 + p.g as u32 * 5 + p.b as u32) / 8) as u8
+                        })
+                        .collect();
+                    if let Some(l) = &last {
+                        let n = l.iter().zip(&luma).filter(|(a, b)| a.abs_diff(**b) > 16).count();
+                        changed += n as f32 / luma.len() as f32;
+                        frames += 1;
+                    }
+                    last = Some(luma);
+                }
+                churn[k] = changed / frames as f32 * 100.0;
+            }
+            eprintln!("{name:<9} letters {:5.2}% · painted {:5.2}% of pixels change a frame", churn[0], churn[1]);
+        }
     }
 }

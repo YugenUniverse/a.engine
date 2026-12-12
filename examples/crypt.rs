@@ -787,7 +787,7 @@ impl Look3D {
             bowl: r.upload(&brazier_mesh()),
             coin: r.upload(&Mesh::cylinder(1.0, 1.0, 12)),
             flames: r.add_glyph_set_ordered("*'.^,", 1.2)?,
-            style: Style { exposure: 2.3, ..Style::letters() },
+            style: Style { exposure: 0.5, auto_exposure: Some(Default::default()), ..Style::letters() },
             // Rubble and moss on the floor: free strokes between the cells.
             // Blades by lean (left, upright, right), eroded into hairlines
             // (a negative weight).
@@ -927,7 +927,7 @@ impl Look3D {
         let mut anim = aengine::asset::Player::new();
         anim.play(&f.model, 0, IDLE, Play::default());
         let lift = -f.ground * f.scale;
-        let draw = ModelDraw::new(gpu, f.model.clone()).with_glyphs(self.body_letters);
+        let draw = ModelDraw::new(gpu, f.model.clone()).with_glyphs(self.body_letters).figure();
         world.spawn((
             Transform::from_xyz(0.0, lift, 0.0).with_scale(Vec3::splat(f.scale)),
             draw,
@@ -1137,6 +1137,9 @@ impl Crypt {
         }
         r.time = self.sim.time().elapsed() as f32;
         r.ambient = Vec3::new(0.07, 0.07, 0.09);
+        // Characters: a cool rim, darker bodies (they stand out).
+        r.rim = Vec3::new(0.3, 0.34, 0.45);
+        r.figure_shade = 0.45;
         // Creature letters: about the size of the fine letters (at least
         // two per grid cell, so the figures keep their detail).
         if let Some(px) = px {
@@ -1155,6 +1158,24 @@ impl Crypt {
             dir: Vec3::new(0.55, -0.75, 0.35).normalize(),
             color: Vec3::new(0.42, 0.44, 0.58),
         }];
+        // The torch and the braziers light the 3D view as they light the
+        // map: warm pools against the cold, flickering as on the map.
+        let t = r.time;
+        let seen = self.sim.world.iter_entities().find_map(|e| e.get::<Viewer>().cloned());
+        let mut torches = self.sim.world.query::<(&GridPos, Option<&Transform>, &GridLight, Has<Player>)>();
+        for (i, (pos, at, light, player)) in torches.iter(&self.sim.world).enumerate() {
+            if !player && !seen.as_ref().is_some_and(|v| v.sees(pos.0)) {
+                continue;
+            }
+            let at = at.map_or(space.center(pos.0, 0.0), |t| t.translation);
+            let c = light.color;
+            let flick = 1.0 + light.flicker * ((t * 13.0 + i as f32 * 1.7).sin() + 0.5 * (t * 29.0 + i as f32).sin());
+            r.lights.push(Light::Point {
+                pos: at + Vec3::Y * if player { 0.9 } else { 0.7 },
+                color: Vec3::new(c.r as f32, c.g as f32, c.b as f32) / 255.0 * light.intensity * flick,
+                range: light.radius * space.cell * 0.75,
+            });
+        }
         r.begin(Vec3::new(0.005, 0.005, 0.01));
         draw_world(&mut self.sim.world, r);
         floor_cover(&self.sim.world, r, &mut look.moss, (&look.cover, &look.specks), me);
@@ -1196,7 +1217,10 @@ fn labels(world: &mut World, r: &Gpu3D, s: &mut Grid, view: Rect) {
         let Some(ndc) = r.camera.project(t.translation + Vec3::Y * head, aspect) else { continue };
         let cx = view.x + ((ndc.x * 0.5 + 0.5) * view.w as f32) as i32;
         let cy = view.y + ((0.5 - ndc.y * 0.5) * view.h as f32) as i32;
-        if cy - 2 < view.y || cy >= view.y + view.h {
+        // Only inside the view (out of it, nothing clears them: the panel
+        // beside it would keep stale names).
+        let half = (name.len() as i32).max(6) / 2 + 1;
+        if cy - 2 < view.y || cy >= view.y + view.h || cx - half < view.x || cx + half > view.x + view.w {
             continue;
         }
         let pale = Rgba::rgb(200, 204, 214);

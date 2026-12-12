@@ -12,7 +12,7 @@ struct Globals {
     shadow2: vec4<f32>,   // x = shadowed light index, y = map size, z = edge fade
     fog: vec4<f32>,       // rgb, w = density
     fog2: vec4<f32>,      // x = start, y = on
-    glyph: vec4<f32>,     // x = surface glyphs on (pixel output), y = hybrid frame (Object letters on), z = painted brightness
+    glyph: vec4<f32>,     // x = surface glyphs on (pixel output), y = hybrid frame (Object letters on), z = painted brightness, w = material hue (letters)
     time: vec4<f32>,      // x = time (s), y = wind count
     cluster: vec4<f32>,   // tiles x, tiles y, depth slices, slices per ln(depth / near)
     cluster2: vec4<f32>,  // x = near, y = guard band (NDC halves)
@@ -21,6 +21,7 @@ struct Globals {
     // Per wind, two rows: (direction xz, strength, gust scale) and
     // (speed, flutter, waves, wavelength).
     winds: array<vec4<f32>, 8>,
+    rim: vec4<f32>,       // characters: rim light rgb, w = how much their body is darkened
 };
 
 struct LightG {
@@ -531,6 +532,28 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
         }
     }
     var color = lit;
+    // Letters keep the material's own hue under colored light (at the lit
+    // brightness): not on painted or unlit surfaces.
+    if (g.glyph.w > 0.0 && m.glyph_uv.w < 0.5 && m.extra.x < 0.5) {
+        // (The letters converter's weights: the same brightness, the same
+        // letters.)
+        let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
+        let la = dot(base_c, lum);
+        if (la > 1e-4) {
+            color = mix(color, base_c * (dot(color, lum) / la), g.glyph.w);
+        }
+    }
+    // A character: darker toward its middle, a rim of light at its edges.
+    if (m.extra.y > 0.5) {
+        let v = normalize(g.eye.xyz - i.world);
+        let facing = clamp(dot(n, v), 0.0, 1.0);
+        let edge = pow(1.0 - facing, 2.5);
+        // (The rim tinted by the material's own hue, so it brightens the
+        // edge without washing a red coat or an orange fox to blue-grey.)
+        let hue = base_c / max(max(base_c.r, max(base_c.g, base_c.b)), 1e-3);
+        let rim = g.rim.rgb * mix(vec3<f32>(1.0), hue, 0.6);
+        color = color * (1.0 - g.rim.w * facing) + rim * edge;
+    }
     if (glyphs) {
         // Brightness picks the glyph (sparse to dense), jitter varies it.
         // Glyphs take the cell's light (one color per glyph).

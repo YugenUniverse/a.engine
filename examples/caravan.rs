@@ -511,7 +511,11 @@ impl Caravan {
         Self {
             letters: true,
             fine: 2,
-            style: aengine::raster::Style { exposure: 6.0, ..aengine::raster::Style::letters() },
+            style: aengine::raster::Style {
+                exposure: 0.6,
+                auto_exposure: Some(Default::default()),
+                ..aengine::raster::Style::letters()
+            },
             scene: None,
             error: None,
             sim,
@@ -1061,7 +1065,7 @@ impl Caravan {
             Transform::from_xyz(ROAD, 0.0, 0.0),
             OnGround::at(-stride.ground),
             Moving,
-            ModelDraw::new(walker_gpu, walker_model.clone()).with_glyphs(SurfaceGlyphs {
+            ModelDraw::new(walker_gpu, walker_model.clone()).figure().with_glyphs(SurfaceGlyphs {
                 gain: 2.5,
                 ..SurfaceGlyphs::new(letters, 7.0)
                     .mapping(GlyphMapping::Screen)
@@ -1110,6 +1114,9 @@ impl Caravan {
         }
         r.time = self.sim.time().elapsed() as f32;
         r.ambient = Vec3::new(0.08, 0.09, 0.15);
+        // Characters: a cool rim, darker bodies (they stand out).
+        r.rim = Vec3::new(0.3, 0.34, 0.45);
+        r.figure_shade = 0.45;
         r.winds = vec![Wind { strength: 0.2, ..Wind::default() }];
         r.bloom = self.bloom.then_some(Bloom { threshold: 0.55, radius: 0.045, strength: 2.0 });
         r.fog = self.fog.then_some(Fog { color: Vec3::new(0.02, 0.025, 0.06), density: 0.045, start: 8.0 });

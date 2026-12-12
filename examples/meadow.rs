@@ -210,7 +210,11 @@ impl Meadow {
         Self {
             letters: true,
             fine: 2,
-            style: aengine::raster::Style { exposure: 5.0, ..aengine::raster::Style::letters() },
+            style: aengine::raster::Style {
+                exposure: 1.0,
+                auto_exposure: Some(Default::default()),
+                ..aengine::raster::Style::letters()
+            },
             scene: None,
             error: None,
             orbit: Orbit {
