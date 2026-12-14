@@ -20,6 +20,9 @@
 //! open; ctrl+q quit.
 
 use std::path::Path;
+use std::sync::Arc;
+
+use aengine::script::{Script, ScriptInput, Scripts};
 
 use aengine::world::Time;
 use aengine::world::bevy_ecs;
@@ -85,7 +88,8 @@ type Stamp = (std::path::PathBuf, Option<std::time::SystemTime>);
 struct App {
     sim: Sim,
     ed: Editor,
-    gpu: Option<(Gpu3D, SceneRegistry, Parts)>,
+    gpu: Option<(Gpu3D, Arc<SceneRegistry>, Parts)>,
+    was_playing: bool,
     file: Option<String>,
     error: Option<String>,
     style: Style,
@@ -206,6 +210,31 @@ impl Parts {
                 ));
                 post
             }),
+            item("firefly", &move |w: &mut World| {
+                w.spawn((
+                    Transform::from_xyz(0.0, 1.2, 0.0).with_scale(Vec3::splat(0.15)),
+                    Name::new("firefly"),
+                    MeshDraw::new(
+                        p.ball,
+                        Material {
+                            emissive: Vec3::new(0.8, 1.0, 0.3),
+                            ..mat(Vec3::new(0.9, 1.0, 0.4), p.letters, 0.05)
+                        },
+                    ),
+                    LightSource(Light::Point { pos: Vec3::ZERO, color: Vec3::new(0.9, 1.0, 0.35), range: 3.0 }),
+                    Script::new("firefly.rhai"),
+                ))
+                .id()
+            }),
+            item("sentry", &move |w: &mut World| {
+                w.spawn((
+                    Transform::from_xyz(0.0, 0.6, 0.0).with_scale(Vec3::new(0.5, 1.2, 0.5)),
+                    Name::new("sentry"),
+                    MeshDraw::new(p.cube, mat(Vec3::new(0.75, 0.3, 0.3), p.letters, 0.08)),
+                    Script::new("sentry.rhai").with("reach", 4.0),
+                ))
+                .id()
+            }),
             item("light", &|w: &mut World| {
                 w.spawn((Transform::from_xyz(0.0, 1.5, 0.0), Name::new("light"), LightSource::default())).id()
             }),
@@ -215,7 +244,7 @@ impl Parts {
 
 impl App {
     /// Meshes and glyph sets onto the GPU, named for the scene file.
-    fn setup(ctx: &Ctx) -> Result<(Gpu3D, SceneRegistry, Parts), String> {
+    fn setup(ctx: &Ctx) -> Result<(Gpu3D, Arc<SceneRegistry>, Parts), String> {
         let gpu = ctx.gpu().ok_or("ae_editor needs the GPU window (run without --term)")?;
         let mut r = Gpu3D::with_context(gpu)?;
         let parts = Parts {
@@ -249,7 +278,8 @@ impl App {
         {
             reg.name_glyph_set(id, name);
         }
-        Ok((r, reg, parts))
+        aengine::script::register(&mut reg);
+        Ok((r, Arc::new(reg), parts))
     }
 
     /// Reads the prefab files again when they change (every second).
@@ -353,6 +383,28 @@ impl App {
         ));
         w.spawn((Transform::from_xyz(0.0, 1.6, 1.2), Name::new("lamp"), InScene, LightSource::default()));
         w.spawn((Transform::default(), Name::new("air"), InScene, Environment::default()));
+        // Two fireflies by the lamp and a sentry pacing the path (scripts:
+        // F5 plays them).
+        for (i, (x, z)) in [(-0.8, 1.8), (1.0, 2.2)].into_iter().enumerate() {
+            w.spawn((
+                on(x, z, 1.2).with_scale(Vec3::splat(0.15)),
+                Name::new(format!("firefly {}", i + 1)),
+                InScene,
+                MeshDraw::new(
+                    p.ball,
+                    Material { emissive: Vec3::new(0.8, 1.0, 0.3), ..mat(Vec3::new(0.9, 1.0, 0.4), p.letters, 0.05) },
+                ),
+                LightSource(Light::Point { pos: Vec3::ZERO, color: Vec3::new(0.9, 1.0, 0.35), range: 3.0 }),
+                Script::new("firefly.rhai"),
+            ));
+        }
+        w.spawn((
+            on(-4.0, 3.5, 0.6).with_scale(Vec3::new(0.5, 1.2, 0.5)).with_rotation(Quat::from_rotation_y(-1.4)),
+            Name::new("sentry"),
+            InScene,
+            MeshDraw::new(p.cube, mat(Vec3::new(0.75, 0.3, 0.3), p.letters, 0.08)),
+            Script::new("sentry.rhai").with("reach", 6.0),
+        ));
         // A slow fly-around (select it, v plays it).
         let track =
             w.spawn((Transform::default(), Name::new("fly-around"), InScene, CameraTrack { looped: Some(3.0) })).id();
@@ -374,11 +426,29 @@ impl Game for App {
         if ctrl_q || ctx.events().iter().any(|e| matches!(e, Event::Quit)) {
             ctx.quit();
         }
-        // The scene runs only while playing; editing, it holds still.
-        if self.ed.playing() {
+        // The scene runs only while playing; editing, it holds still. Each
+        // play starts the scripts afresh, and the keys are theirs.
+        let playing = self.ed.playing();
+        if playing
+            && !self.was_playing
+            && let Some(mut sc) = self.sim.world.get_resource_mut::<Scripts>()
+        {
+            sc.restart();
+        }
+        self.was_playing = playing;
+        if playing {
+            if let Some(mut input) = self.sim.world.get_resource_mut::<ScriptInput>() {
+                input.feed(ctx.events());
+            }
             self.sim.frame(ctx.dt());
         } else {
             self.sim.propagate();
+        }
+        if let Some(mut sc) = self.sim.world.get_resource_mut::<Scripts>() {
+            let said: Vec<String> = sc.take_errors().into_iter().chain(sc.take_log()).collect();
+            if let Some(last) = said.last() {
+                self.ed.say(last.clone());
+            }
         }
         self.rescan_prefabs(ctx.dt());
     }
@@ -393,6 +463,20 @@ impl Game for App {
                     let dir = dir.filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| ".".into()).join("prefabs");
                     self.prefabs = Some((dir, Vec::new(), palette.len()));
                     self.ed.palette = palette;
+                    // Scripts: the scene's `scripts` folder (else the engine's
+                    // examples), and the mods beside it.
+                    let here = self.file.as_ref().and_then(|f| Path::new(f).parent().map(Path::to_path_buf));
+                    let here = here.filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| ".".into());
+                    let root = match here.join("scripts") {
+                        d if d.is_dir() => d,
+                        _ => concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/scripts").into(),
+                    };
+                    let mut scripts = Scripts::new(root, reg.clone());
+                    let mods = scripts.load_mods(here.join("mods"));
+                    if !mods.is_empty() {
+                        self.ed.say(format!("mods: {}", mods.join(", ")));
+                    }
+                    aengine::script::install(&mut self.sim, scripts);
                     self.gpu = Some((r, reg, parts));
                     let file = self.file.clone();
                     match file {
@@ -458,5 +542,18 @@ fn main() -> std::io::Result<()> {
         ..Default::default()
     };
     let style = Style { exposure: 0.6, auto_exposure: Some(Default::default()), ..Style::letters() };
-    aengine::run(config, App { sim, ed: Editor::new(), gpu: None, file, error: None, style, prefabs: None, scan: 0.0 })
+    aengine::run(
+        config,
+        App {
+            sim,
+            ed: Editor::new(),
+            gpu: None,
+            file,
+            error: None,
+            style,
+            prefabs: None,
+            scan: 0.0,
+            was_playing: false,
+        },
+    )
 }

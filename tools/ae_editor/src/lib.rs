@@ -599,6 +599,13 @@ impl Editor {
     }
 
     fn keys(&mut self, s: &mut Scene, input: &EditInput) {
+        // Playing, the keys are the game's (but F5, which stops).
+        if self.playing() {
+            if input.keys().any(|(k, _)| k == Key::F(5)) {
+                self.stop(s);
+            }
+            return;
+        }
         for (key, mods) in input.keys() {
             let ctrl = mods.contains(Mods::CTRL);
             let shift = mods.contains(Mods::SHIFT);

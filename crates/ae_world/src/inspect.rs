@@ -60,7 +60,8 @@ impl Val {
     }
 
     /// The value at a path of field names and list indices (`"color.0"`,
-    /// `"glyphs.size"`).
+    /// `"glyphs.size"`); an enum variant may be named in it or left out
+    /// (`"Point.range"` or `"range"`).
     pub fn at(&self, path: &str) -> Option<&Val> {
         let mut v = self;
         for part in path.split('.').filter(|p| !p.is_empty()) {
@@ -82,6 +83,8 @@ impl Val {
         match (self, i) {
             (Val::List(v) | Val::Tuple(v), Some(i)) => v.get(i),
             (Val::Option(Some(v)), _) => v.child(part),
+            // A variant may be named in a path (`Point.range`) or passed through (`range`).
+            (Val::Variant(n, v), _) if n == part => Some(v),
             (Val::Variant(_, v), _) => v.child(part),
             (Val::Struct(_), _) => self.field(part),
             (Val::Map(m), _) => m.iter().find(|(k, _)| k.label() == part).map(|(_, v)| v),
@@ -94,7 +97,13 @@ impl Val {
         match (self, i) {
             (Val::List(v) | Val::Tuple(v), Some(i)) => v.get_mut(i),
             (Val::Option(Some(v)), _) => v.child_mut(part),
-            (Val::Variant(_, v), _) => v.child_mut(part),
+            (Val::Variant(n, v), _) => {
+                if n == part {
+                    Some(v)
+                } else {
+                    v.child_mut(part)
+                }
+            }
             (s @ Val::Struct(_), _) => s.field_mut(part),
             (Val::Map(m), _) => m.iter_mut().find(|(k, _)| k.label() == part).map(|(_, v)| v),
             _ => None,

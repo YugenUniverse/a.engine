@@ -35,6 +35,7 @@ pub use ae_physics as physics;
 pub use ae_raster as raster;
 pub use ae_render as render;
 pub use ae_rogue as rogue;
+pub use ae_script as script;
 pub use ae_story as story;
 pub use ae_ui as ui;
 pub use ae_world as world;

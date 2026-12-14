@@ -23,6 +23,7 @@ ae_ui = { path = "crates/ae_ui" }
 ae_story = { path = "crates/ae_story" }
 ae_game = { path = "crates/ae_game" }
 ae_io = { path = "crates/ae_io" }
+ae_script = { path = "crates/ae_script" }
 
 [workspace]
 members = ["crates/*", "tools/*"]

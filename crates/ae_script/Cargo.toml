@@ -1,0 +1,14 @@
+[package]
+name = "ae_script"
+description = "Scripts on entities for a.engine, in Rhai: hooks, bindings to the world, hot reload, mods"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ae_core = { path = "../ae_core" }
+ae_world = { path = "../ae_world" }
+serde = { version = "1", features = ["derive"] }
+rhai = { version = "1.27.0", features = ["sync"] }
+
+[dev-dependencies]
+ae_raster = { path = "../ae_raster" }

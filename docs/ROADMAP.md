@@ -623,6 +623,31 @@ Plan:
     - The standalone palette reads its `prefabs` folder again when a file there changes.
     - Art: `ae_asset` loads `ae_io::Document`s (`.aeg`, `.xp`, `.ans`, `.txt`), hot reload included. The crypt watches `goblin.aeg`: save it in ae_paint while the crypt runs and the goblins are redrawn. Scripts come with part 4.
   - 3 more editor tests (play and stop, camera keys taken, previewed, looked through, retaken and undone; the scene file reloaded or asked about), a camera track test, and a crypt test of the art reloading (on a copy).
+- ✅ Part 4 (2026-12-14), `ae_script` on Rhai:
+  - A `Script` component (a `.rhai` file and parameters: numbers, switches, text) runs the file's hooks on its entity, each only if the file has it: `on_start(me)`, `on_update(me, dt)`, `on_turn(me)`, `on_event(me, name, value)`, `on_reload(me)`. `this` is the entity's own state, kept between calls and across reloads. It saves with scenes and the inspector edits it like anything else.
+  - Bindings:
+    - The transform: `position`, `x y z`, `yaw`, `scale`, `forward`, `world_position`, `move_by`, `move_toward`, `turn`, `look_at`, `distance`. `vec3` with arithmetic, `length`, `normalized`, `dot`, `cross`, `lerp`.
+    - Any registered component, through the same value trees as the inspector: `me.get("LightSource")` gives a map, `me.set("LightSource", "Point.range", 3)` sets one field, plus `has`, `add`, `remove`. Integers are taken as floats where the field is one; fields left out keep their values. Paths may now name an enum variant (`Point.range`).
+    - The entity: `name`, `hidden`, `parent`, `children`, `despawn`, `param`.
+    - Others: `other.send(name, value)` to another script's `on_event`; `find`, `find_all`, `place(prefab, at)` (`spawn` is a Rhai keyword).
+    - Input (`key_down`, `key_pressed`, fed by `ScriptInput::feed`), `time()`, `rand`.
+  - Audio, UI and story are reached the same way: `emit(name, value)` sends the game a `ScriptEvent` message, and the game plays the sound, shows the line or sets the story variable. `Scripts::send` sends events the other way.
+  - World scripts (`on_start()`, `on_update(dt)`, `on_turn()`, `on_event(name, value)`) need no entity.
+  - Mods: `Scripts::load_mods(dir)` reads each folder in name order; its scripts run as world scripts and its `prefabs/*.ron` can be `place`d.
+  - `Scripts::eval` runs a snippet against the world, for a console.
+  - Safety and reloading:
+    - Files are checked twice a second and recompiled when they change, `on_reload` called.
+    - A file that fails to compile keeps its last good version running.
+    - A hook that throws, or loops past 2 million operations, stops with an error and the rest run on.
+    - Errors and prints are kept for the game to show (`take_errors`, `take_log`).
+  - `install(sim, scripts)` adds it all to a `Sim`.
+  - In the standalone editor:
+    - Scripts run while playing and start afresh on each play.
+    - While playing, the keys are the game's (F5 still stops).
+    - Errors and prints show in the status bar.
+    - Scripts come from a `scripts` folder beside the scene (else `assets/scripts`); mods come from a `mods` folder beside it.
+    - Shipped scripts: `firefly.rhai` (wanders round home, its light breathing) and `sentry.rhai` (paces where it faced and `emit`s at each end). They are in the palette and the starter scene.
+  - 8 tests: hooks, state and parameters; components read and written; events both ways; reload keeping state, and a broken save keeping the last good version; mods with a prefab and a turn; a runaway loop and a syntax error not stopping the rest; input and the console; the shipped scripts.
 
 **M12: Performance, platforms and shipping**
 - Profiling: a frame timeline overlay, `tracy` integration, GPU timings, a memory view.
