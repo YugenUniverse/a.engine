@@ -76,6 +76,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae_editor"
+version = "0.1.0"
+dependencies = [
+ "aengine",
+ "serde",
+]
+
+[[package]]
 name = "ae_font"
 version = "0.1.0"
 dependencies = [

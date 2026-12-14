@@ -48,6 +48,7 @@ use ae_raster::names::{NameTable, with_names};
 use ae_raster::{GlyphSetId, TextureId};
 
 use crate::Transform;
+pub use crate::inspect::Val;
 use crate::render::{FieldPusher, Hidden, LightSource, MeshDraw};
 
 /// A component value held by a prefab, ready to insert (a copy each spawn).
@@ -73,6 +74,8 @@ struct Entry {
     name: String,
     load: Load,
     capture: Capture,
+    remove: fn(&mut EntityWorldMut),
+    default: Option<fn() -> Box<dyn Stored>>,
 }
 
 /// The components a prefab may hold, by the name they're saved under, and
@@ -95,15 +98,15 @@ impl SceneRegistry {
     /// A registry with the engine's components.
     pub fn new() -> Self {
         let mut r = Self { entries: Vec::new(), by_name: HashMap::new(), names: NameTable::default() };
-        r.register::<MeshDraw>("MeshDraw");
-        r.register::<LightSource>("LightSource");
+        r.register_default::<MeshDraw>("MeshDraw");
+        r.register_default::<LightSource>("LightSource");
         r.register::<FieldPusher>("FieldPusher");
-        r.register::<Hidden>("Hidden");
-        r.register::<crate::ground::OnGround>("OnGround");
-        r.register::<crate::grid::GridPos>("GridPos");
+        r.register_default::<Hidden>("Hidden");
+        r.register_default::<crate::ground::OnGround>("OnGround");
+        r.register_default::<crate::grid::GridPos>("GridPos");
         r.register::<crate::grid::GridGlyph>("GridGlyph");
-        r.register::<crate::grid::BlocksMove>("BlocksMove");
-        r.register::<crate::grid::BlocksSight>("BlocksSight");
+        r.register_default::<crate::grid::BlocksMove>("BlocksMove");
+        r.register_default::<crate::grid::BlocksSight>("BlocksSight");
         r.register::<crate::grid::GridLight>("GridLight");
         r.register::<crate::grid::Viewer>("Viewer");
         r
@@ -118,6 +121,10 @@ impl SceneRegistry {
             name: name.to_string(),
             load: |d| erased_serde::deserialize::<T>(d).map(|t| Box::new(t) as Box<dyn Stored>),
             capture: |e| e.get::<T>().map(|t| Box::new(t.clone()) as Box<dyn Stored>),
+            remove: |e| {
+                e.remove::<T>();
+            },
+            default: None,
         };
         match self.by_name.get(name) {
             Some(&i) => self.entries[i] = entry,
@@ -127,6 +134,82 @@ impl SceneRegistry {
             }
         }
         self
+    }
+
+    /// Register `T` with its default, so an editor can add it to an
+    /// entity from nothing.
+    pub fn register_default<T>(&mut self, name: &str) -> &mut Self
+    where
+        T: Component + Clone + Serialize + DeserializeOwned + Default + Send + Sync,
+    {
+        self.register::<T>(name);
+        let i = self.by_name[name];
+        self.entries[i].default = Some(|| Box::new(T::default()) as Box<dyn Stored>);
+        self
+    }
+
+    /// The registered components' names, in the order registered.
+    pub fn component_names(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|e| e.name.as_str())
+    }
+
+    /// Whether `name` can be added from nothing (registered with a default).
+    pub fn has_default(&self, name: &str) -> bool {
+        self.by_name.get(name).is_some_and(|&i| self.entries[i].default.is_some())
+    }
+
+    /// The registered components `e` has, each as a [`Val`] tree (ids by
+    /// their names, as in files).
+    pub fn inspect(&self, world: &World, e: Entity) -> Vec<(String, Val)> {
+        let Ok(r) = world.get_entity(e) else { return Vec::new() };
+        with_names(&self.names, || {
+            self.entries
+                .iter()
+                .filter_map(|en| {
+                    let c = (en.capture)(&r)?;
+                    Val::of(c.as_serialize()).ok().map(|v| (en.name.clone(), v))
+                })
+                .collect()
+        })
+    }
+
+    /// Component `name` of `e` as a [`Val`], if it has it.
+    pub fn inspect_one(&self, world: &World, e: Entity, name: &str) -> Option<Val> {
+        let en = &self.entries[*self.by_name.get(name)?];
+        let r = world.get_entity(e).ok()?;
+        let c = (en.capture)(&r)?;
+        with_names(&self.names, || Val::of(c.as_serialize()).ok())
+    }
+
+    /// The default of component `name` as a [`Val`] (registered with
+    /// [`register_default`](Self::register_default)).
+    pub fn default_val(&self, name: &str) -> Option<Val> {
+        let make = self.entries[*self.by_name.get(name)?].default?;
+        let c = make();
+        with_names(&self.names, || Val::of(c.as_serialize()).ok())
+    }
+
+    /// Sets component `name` on `e` from a [`Val`] (adding it if it has
+    /// none): an inspector's edit.
+    pub fn apply(&self, world: &mut World, e: Entity, name: &str, val: &Val) -> Result<(), SceneError> {
+        let en = &self.entries[*self.by_name.get(name).ok_or_else(|| SceneError(format!("no component {name}")))?];
+        let ron = val.to_ron();
+        let c = with_names(&self.names, || {
+            let mut d = ron::Deserializer::from_str_with_options(&ron, &ron_options())
+                .map_err(|err| SceneError(err.to_string()))?;
+            let mut erased = <dyn erased_serde::Deserializer>::erase(&mut d);
+            (en.load)(&mut erased).map_err(|err| SceneError(format!("{name}: {err} in {ron}")))
+        })?;
+        let mut ent = world.get_entity_mut(e).map_err(|err| SceneError(err.to_string()))?;
+        c.insert(&mut ent);
+        Ok(())
+    }
+
+    /// Removes component `name` from `e`.
+    pub fn remove(&self, world: &mut World, e: Entity, name: &str) {
+        if let (Some(&i), Ok(mut ent)) = (self.by_name.get(name), world.get_entity_mut(e)) {
+            (self.entries[i].remove)(&mut ent);
+        }
     }
 
     pub fn name_mesh(&mut self, id: MeshId, name: &str) -> &mut Self {

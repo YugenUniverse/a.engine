@@ -32,6 +32,13 @@ pub struct MeshDraw {
     pub material: Material,
 }
 
+/// The first mesh uploaded, plain (what an editor adds before a mesh is chosen).
+impl Default for MeshDraw {
+    fn default() -> Self {
+        Self { mesh: MeshId::from_index(0), material: Material::default() }
+    }
+}
+
 impl MeshDraw {
     pub fn new(mesh: MeshId, material: Material) -> Self {
         Self { mesh, material }
@@ -44,6 +51,13 @@ impl MeshDraw {
 #[derive(Component, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[require(Transform)]
 pub struct LightSource(pub Light);
+
+/// A warm point light reaching 6 m.
+impl Default for LightSource {
+    fn default() -> Self {
+        Self(Light::Point { pos: Vec3::ZERO, color: Vec3::new(1.0, 0.85, 0.6), range: 6.0 })
+    }
+}
 
 /// A model drawn at the entity: at rest, or posed by the entity's
 /// [`Animator`]. `glyphs` replaces every material's surface glyphs (the

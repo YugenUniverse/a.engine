@@ -1,5 +1,6 @@
 use ae_gpu3d::MeshId;
 use ae_raster::{GlyphSetId, Light, Material, SurfaceGlyphs, TextureId};
+use ae_world::Val;
 use ae_world::bevy_ecs::name::Name;
 use ae_world::glam::{Quat, Vec3};
 use ae_world::prelude::*;
@@ -160,4 +161,67 @@ fn mistakes_say_what_and_where() {
     assert!(e.0.contains("barrel"), "{e}");
     let e = reg.load("(entities: [(\n  nmae: \"x\")])").unwrap_err();
     assert!(e.0.contains("nmae") && e.0.contains('2'), "{e}");
+}
+
+#[test]
+fn components_are_inspected_and_edited_as_values() {
+    let mut reg = registry();
+    reg.register_default::<Hidden>("Hidden");
+    let mut w = World::new();
+    let wood = Material {
+        color: Vec3::new(0.4, 0.3, 0.2),
+        glyphs: Some(SurfaceGlyphs::new(GlyphSetId(3), 0.035)),
+        ..Material::default()
+    };
+    let cart = w
+        .spawn((
+            Transform::default(),
+            MeshDraw::new(MeshId::from_index(0), wood),
+            Cargo::Sacks(3),
+            Spin { rate: 2.0 },
+            LightSource(Light::Point { pos: Vec3::ZERO, color: Vec3::new(1.0, 0.8, 0.5), range: 6.0 }),
+        ))
+        .id();
+    let all = reg.inspect(&w, cart);
+    let names: Vec<&str> = all.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["MeshDraw", "LightSource", "Spin", "Cargo"]);
+    // Fields by name, ids by their names, enum variants by theirs.
+    let mesh = &all[0].1;
+    assert_eq!(mesh.at("mesh"), Some(&Val::Str("cube".into())));
+    assert_eq!(mesh.at("material.glyphs.set"), Some(&Val::Str("grain".into())));
+    assert_eq!(mesh.at("material.color.1").and_then(Val::as_f64), Some(0.3));
+    let light = &all[1].1;
+    assert!(matches!(light, Val::Variant(n, _) if n == "Point"), "{light:?}");
+    assert_eq!(light.at("range").and_then(Val::as_f64), Some(6.0));
+    assert_eq!(all[3].1, Val::Variant("Sacks".into(), Box::new(Val::Int(3))));
+    // Edit and write back.
+    let mut mesh = mesh.clone();
+    mesh.at_mut("material.color.0").unwrap().set_number(0.9);
+    *mesh.at_mut("mesh").unwrap() = Val::Str("rod".into());
+    reg.apply(&mut w, cart, "MeshDraw", &mesh).unwrap();
+    let m = w.get::<MeshDraw>(cart).unwrap();
+    assert_eq!((m.mesh, m.material.color.x), (MeshId::from_index(1), 0.9));
+    let mut light = light.clone();
+    light.at_mut("range").unwrap().set_number(9.0);
+    reg.apply(&mut w, cart, "LightSource", &light).unwrap();
+    assert!(matches!(w.get::<LightSource>(cart).unwrap().0, Light::Point { range: 9.0, .. }));
+    reg.apply(&mut w, cart, "Cargo", &Val::Variant("Empty".into(), Box::new(Val::Unit))).unwrap();
+    assert_eq!(w.get::<Cargo>(cart), Some(&Cargo::Empty));
+    // A wrong value says what and where.
+    let err = reg.apply(&mut w, cart, "Spin", &Val::Struct(vec![("rate".into(), Val::Str("fast".into()))]));
+    assert!(err.unwrap_err().0.contains("Spin"));
+    // Added from its default, removed.
+    assert!(reg.has_default("Hidden") && !reg.has_default("Spin"));
+    let hidden = reg.default_val("Hidden").unwrap();
+    reg.apply(&mut w, cart, "Hidden", &hidden).unwrap();
+    assert!(w.get::<Hidden>(cart).is_some());
+    reg.remove(&mut w, cart, "Spin");
+    assert!(w.get::<Spin>(cart).is_none());
+    // The RON a value writes reads back the same.
+    for (name, v) in reg.inspect(&w, cart) {
+        let again = reg.inspect_one(&w, cart, &name).unwrap();
+        assert_eq!(v, again);
+        reg.apply(&mut w, cart, &name, &v).unwrap();
+        assert_eq!(reg.inspect_one(&w, cart, &name).unwrap(), v, "{name}: {}", v.to_ron());
+    }
 }

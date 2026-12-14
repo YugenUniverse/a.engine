@@ -1,0 +1,15 @@
+[package]
+name = "ae_editor"
+description = "a.engine's world editor: a hierarchy, an inspector for any registered component, gizmos, undo, scene files; embedded in a game or on its own"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ae_editor"
+path = "src/main.rs"
+
+[dependencies]
+aengine = { path = "../.." }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }

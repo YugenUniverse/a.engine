@@ -585,6 +585,23 @@ Plan:
   - set up lights, glyph styles and materials, with an inspector, a hierarchy and gizmos
   - play in the editor, undo/redo, hot reload
 - Scripting for gameplay and mods, with Rhai recommended (pure Rust) or Lua through `mlua`. It gets bindings to the ECS, input, audio and UI, and reloads while the game runs.
+- **The plan (2026-12-14), in five parts:**
+  1. **Inspecting and editing any component.** Every registered component can be read as a tree of values (fields, enum variants, lists) and written back by the `SceneRegistry`, so an inspector works on a game's own components without code per type. On top of that: an `ae_editor` crate a game embeds, with a hierarchy, an inspector, selection, move/turn/scale (keys, mouse, gizmos), undo/redo, and saving the scene as a prefab file. Plus a standalone editor for scenes made of the engine's own parts.
+  2. **Building worlds:** place prefabs from a palette, paint terrain height and ground, scatter foliage, set up lights, glyph styles and materials with live previews.
+  3. **Play and reload:** play the scene in the editor and stop back to the edited state; the camera path editor (`CameraPath` keys placed, previewed, timed); hot reload of scene files, art and scripts while running.
+  4. **`ae_script` on Rhai** (pure Rust, no C toolchain): scripts attached to entities (`on_start`, `on_update`, `on_turn`, events), with bindings to entities and components, input, audio, UI, story and time; reloaded while the game runs; a mods folder.
+  5. **Proving it:** a game's area built in the editor and loaded by the game, with some of its behaviour in scripts.
+- ✅ Part 1 (2026-12-14), inspecting and editing:
+  - Any registered component is read as a tree of values (`ae_world::Val`: fields, enum variants, lists, maps) and written back (`SceneRegistry::inspect`, `inspect_one`, `apply`, `remove`), with no code per type. `register_default` lets an editor add a component from nothing; the engine's own `MeshDraw`, `LightSource`, `Hidden`, `OnGround` and grid markers have defaults.
+  - `tools/ae_editor`: an `Editor` a game embeds. Each frame it gets the game's world, registry and camera (`Scene`) and the input; it draws its panels around the 3D view (`Editor::viewport` says where the game renders) and its marks over it.
+  - The hierarchy lists the scene's entities as a tree (fold, pick, new, copy, delete, hide); `a` shows the game's own entities too. The scene is what's marked `InScene` (what the editor loaded or made), so a running game's entities stand around it unsaved.
+  - The inspector shows the name, the transform (rotation in degrees: yaw, pitch, roll) and every registered component. Numbers drag sideways (a step a cell; shift finer, ctrl coarser) or take typed values when clicked; switches click; anything else, and a whole group, is typed as RON (a mistake changes nothing and says why). Meshes and glyph sets show by their registry names. Components are removed (✕) and added (`+`, from those with a default).
+  - In the view: click to pick (the nearest entity's origin), `w e r` move, turn, scale. Move drags along an arrow or, from the centre, over the ground; turn twists round the centre like a wheel; scale stretches along the entity's own axis, or all of it from the centre. Arrows and pgup/pgdn nudge along the ground as the camera sees it. Right drag orbits, middle pans, the wheel zooms, `f` looks at the selection.
+  - Undo and redo of everything, one step per drag or typed value; a deleted entity comes back with what was under it, and later undos find it under its new id.
+  - ctrl+s saves the scene as a prefab file, ctrl+shift+s saves as, ctrl+o opens (the game's own entities stay).
+  - The standalone `ae_editor` binary edits a scene of the engine's own parts (named meshes cube, ball, ground, pillar, ring, rock; glyph sets grain, stones, letters), drawn in letters behind the panels.
+  - 6 tests drive it headlessly with the mouse and keys.
+  - Known limits: fields at their defaults aren't saved, so they aren't shown (type the group as RON to set them); picking goes by entity origins, not mesh shapes.
 
 **M12: Performance, platforms and shipping**
 - Profiling: a frame timeline overlay, `tracy` integration, GPU timings, a memory view.

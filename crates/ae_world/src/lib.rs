@@ -28,6 +28,7 @@
 
 pub mod grid;
 pub mod grid_art;
+pub mod inspect;
 pub mod ground;
 pub mod render;
 pub mod scene;
@@ -48,6 +49,7 @@ pub use grid_art::{
     Clip, GridArt, GridSlide, GridSprite, SpriteEvent, SpriteSheet, TileSpot, art, art_bg, draw_grid_art,
 };
 pub use ground::{OnGround, Terrain};
+pub use inspect::Val;
 pub use scene::{Prefab, SceneError, SceneRegistry};
 pub use sim::Sim;
 pub use spatial::{Indexed, SpatialIndex};
