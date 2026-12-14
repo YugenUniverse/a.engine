@@ -48,4 +48,6 @@ debug = "line-tables-only"
 debug = false
 
 [dev-dependencies]
+# The hollow example embeds the editor (which builds on this crate).
+ae_editor = { path = "tools/ae_editor" }
 serde = { version = "1", features = ["derive"] }

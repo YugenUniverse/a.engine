@@ -199,6 +199,7 @@ name = "ae_script"
 version = "0.1.0"
 dependencies = [
  "ae_core",
+ "ae_gpu3d",
  "ae_raster",
  "ae_world",
  "rhai",
@@ -247,6 +248,7 @@ dependencies = [
  "ae_asset",
  "ae_audio",
  "ae_core",
+ "ae_editor",
  "ae_font",
  "ae_fx",
  "ae_game",

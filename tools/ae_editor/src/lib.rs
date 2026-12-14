@@ -35,6 +35,7 @@ mod inspector;
 mod play;
 mod view;
 
+pub mod parts;
 pub use build::{Brush, PaletteItem, Sculpt, ground_height, ground_hit};
 pub use view::Layout;
 

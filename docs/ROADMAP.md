@@ -578,7 +578,7 @@ Plan:
   - `SpriteSheet::from_animation` plays it. `Clip` has events, and `animate_sprites` sends them as `SpriteEvent` messages (`Sim::add_grid` registers them) as a sprite enters their frames.
   - The crypt hears them: a soft patter under each goblin's steps and a cloth whoosh as its club comes up, placed where it stands.
 
-**M11: Editor and scripting**
+**M11: Editor and scripting** (started and closed 2026-12-14)
 - `tools/ae_editor`: a world editor built on the engine with a live ASCII viewport.
   - a camera path editor (`CameraPath` keys: placed, previewed, timed; from M7)
   - place and transform entities, paint terrain and foliage
@@ -648,6 +648,33 @@ Plan:
     - Scripts come from a `scripts` folder beside the scene (else `assets/scripts`); mods come from a `mods` folder beside it.
     - Shipped scripts: `firefly.rhai` (wanders round home, its light breathing) and `sentry.rhai` (paces where it faced and `emit`s at each end). They are in the palette and the starter scene.
   - 8 tests: hooks, state and parameters; components read and written; events both ways; reload keeping state, and a broken save keeping the last good version; mods with a prefab and a turn; a runaway loop and a syntax error not stopping the rest; input and the console; the shipped scripts.
+- ✅ Part 5 (2026-12-14), proving it: **the hollow** (`cargo run --release --example hollow`):
+  - The game: light three shrine lanterns, keep out of the sentry's sight, and leave by the gate in the north cut once it sinks.
+  - The area is `assets/scenes/hollow.ron`, a scene file in the editor's format: the ground shaped and painted, trees, bushes, stones, the lanterns, the gate, the sentry, fireflies, the night, and an intro camera track.
+    - Its first draft was made once by an ignored test (`make_the_area`), using the editor's palette items as the place tool puts them down and the terrain brushes. From then on the file is the area: `ae_editor assets/scenes/hollow.ron` opens it, and saving it reloads it in the running game.
+  - In the game, F1 edits the area in place: the game embeds `ae_editor::Editor` and loads the area through it. The player is the game's own entity, so it stays out of the saved file.
+  - Behaviour in scripts (`assets/scripts`):
+    - `lantern.rhai` lights its `flame` child when the player comes near (glow and light set through `MeshDraw` and `LightSource`) and sends `gate` "lit".
+    - `gate.rhai` counts to its `needs` parameter, sinks, then removes its own `Solid`.
+    - `sentry.rhai` paces and now `emit`s "spotted" when a `player` is near and ahead.
+    - `exit.rhai` says "escaped"; `firefly.rhai` wanders.
+  - The game, in Rust:
+    - It moves the player relative to the camera, keeps it off ground steeper than 1.1 and out of `Solid` things.
+    - It answers what the scripts emit: the HUD's lantern count and lines, chimes and a gong (`ae_audio` synth), and the player sent back to the start when spotted.
+    - It plays the area's intro track, then eases into the follow camera (`CameraBlend`).
+  - Shared with the editor (`ae_editor::parts`):
+    - The named meshes, glyph sets and palette moved from the editor's binary into its library, so a game loads a scene with the same names (`Parts::upload`, `registry`).
+    - `Parts::unloaded()` gives stand-in ids, for tools and tests that only read and write scene files.
+    - New `Solid`: a footprint walkers can't enter, with `Solid::push_out`.
+    - `Spin` and `Bob` came along.
+  - Fixes on the way:
+    - A script can set a field left out of the saved value (a material's `emissive` at its default), which is added.
+    - A dev-dependency lets the engine's examples use `ae_editor` (a cycle Cargo allows for examples).
+  - 3 tests:
+    - The hollow played through: the gate and the rim hold, the lanterns light, the gate opens, the way out is reached, and it starts again.
+    - The sentry sends the player back.
+    - A save from the editor (a copy of the file, the start moved) reaches the running game.
+  - Snapshots on workspace 99 showed the intro, being spotted, the lit lanterns and the open gate, and the area opened in ae_editor (107 entities).
 
 **M12: Performance, platforms and shipping**
 - Profiling: a frame timeline overlay, `tracy` integration, GPU timings, a memory view.
@@ -661,6 +688,8 @@ Plan:
   - CPU time per frame (~6 ms in the M5 scene, overlapped with the GPU): sprite field chunk selection over a million blades, per-draw encoding; cache what doesn't change, spread across threads.
   - Letters separation (`Style::separation`, GPU converter): each cell reads every texel of itself and of its four neighbours for their nearest depth, five cell scans per cell. Done: each cell's nearest depth is computed once in its own pass (`cell_depth_main`), see the fine letters entry.
   - Fine letters (expanse benchmark, `cargo test --release --example expanse frame_time -- --ignored --nocapture`, `AE_BENCH_RES=2` for 50%, `AE_BENCH_ONLY=letters`; 1080p headless on the UHD 620): at first fine letters forced at least 4×8 render pixels a letter, overriding the render scale, so at 50% they cost 37.9 ms a frame against 23.7 for grid letters (the user saw ~40 fps in the window). Now the minimum is 2×4 and the converter skips its readback copy when the cells are drawn on the GPU: 18.9 ms (53 fps) at 50%, faster than grid letters (24.6 ms, which wait for the CPU readback each frame). Grid letters could also avoid the wait: read back last frame's cells. Later (bench repeated 3×, it varies ±1 ms): each cell's nearest depth for the separation outline is now computed once in its own pass (`cell_depth_main`, into scratch) instead of five times per cell (itself and four neighbours), and a cell whose four quarters are about equally bright goes straight to the ramp without sampling the full glyph grid (most of a surface): fine letters 18.2 → ~16.9 ms at 50%, painted ~14 ms. By switching parts off: shape matching costs ~4 ms over the ramp, glow ~1.5. In the window at the user's size (1480×900, test windows float there on workspace 99) all examples hold 60 fps; meadow had a fixed 75% and ran at 52, so it now has automatic resolution like the others.
+  - Scene files with terrain are large as text (M11, 2026-12-14): the hollow's 40 m patch at 81×81 heights and paint is 565 KB of RON, a number a line. Write heights and paint compactly (a base64 block, or rows on a line) or in a binary sidecar; loading it hasn't been timed.
+  - Scripts (M11): each hook is a Rhai call with the world lent through a thread-local. Not measured yet; with hundreds of scripted entities, time `run_scripts` and batch calls or skip entities with no `on_update`.
   - Many characters: 32 figures cost ~2.4 ms more than 8. Fewer dispatches (skin all characters in one), instanced drawing of copies.
   - Cascaded shadow maps for large views: one 2048 map reaches ~100 m ahead in the expanse, and past it there are no shadows. Two or three cascades (sharp near, coarse far, blended at their seams) would cover the view out to the fog for about the cost of one more pass each.
   - Shadows (~1.5 ms): keep a static shadow map for what doesn't move and redraw only moving casters; smaller maps far from the camera.

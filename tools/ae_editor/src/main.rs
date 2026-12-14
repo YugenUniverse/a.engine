@@ -24,63 +24,16 @@ use std::sync::Arc;
 
 use aengine::script::{Script, ScriptInput, Scripts};
 
-use aengine::world::Time;
-use aengine::world::bevy_ecs;
-use aengine::world::bevy_ecs::prelude::{Component, Query, Res};
-use serde::{Deserialize, Serialize};
-
+use ae_editor::parts::{Parts, mat};
 use ae_editor::{EditInput, Editor, InScene, PaletteItem, Scene};
-use aengine::gpu3d::{Gpu3D, MeshId};
+use aengine::gpu3d::Gpu3D;
 use aengine::prelude::*;
 use aengine::raster::glam::{Quat, Vec3};
-use aengine::raster::{GlyphSetId, Light, Material, Mesh, Splat, SplatLayer, Style, SurfaceGlyphs};
+use aengine::raster::{Light, Material, Style};
 use aengine::world::bevy_ecs::name::Name;
-use aengine::world::bevy_ecs::prelude::{ChildOf, World};
+use aengine::world::bevy_ecs::prelude::ChildOf;
 use aengine::world::prelude::{Environment, LightSource, MeshDraw, draw_world};
 use aengine::world::{CameraKey, CameraTrack, SceneRegistry, Sim, TerrainPatch, Transform};
-
-/// Turns about its own up axis (degrees a second). Runs while playing.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-struct Spin {
-    speed: f32,
-}
-
-impl Default for Spin {
-    fn default() -> Self {
-        Self { speed: 90.0 }
-    }
-}
-
-/// Floats up and down `height` metres, `speed` times a second, about
-/// where it stood when play began.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-struct Bob {
-    height: f32,
-    speed: f32,
-    #[serde(skip)]
-    base: Option<f32>,
-}
-
-impl Default for Bob {
-    fn default() -> Self {
-        Self { height: 0.25, speed: 0.5, base: None }
-    }
-}
-
-fn spin(time: Res<Time>, mut q: Query<(&Spin, &mut Transform)>) {
-    for (s, mut t) in &mut q {
-        t.rotate_local_y(s.speed.to_radians() * time.delta());
-    }
-}
-
-fn bob(time: Res<Time>, mut q: Query<(&mut Bob, &mut Transform)>) {
-    for (mut b, mut t) in &mut q {
-        let base = *b.base.get_or_insert(t.translation.y);
-        t.translation.y = base + b.height * (time.elapsed() as f32 * b.speed * std::f32::consts::TAU).sin();
-    }
-}
 
 /// A file and when it last changed.
 type Stamp = (std::path::PathBuf, Option<std::time::SystemTime>);
@@ -99,187 +52,13 @@ struct App {
     scan: f32,
 }
 
-/// What the starter scene and the palette are made of.
-#[derive(Clone, Copy)]
-struct Parts {
-    cube: MeshId,
-    ball: MeshId,
-    pillar: MeshId,
-    post: MeshId,
-    ring: MeshId,
-    rock: MeshId,
-    grain: GlyphSetId,
-    soil: GlyphSetId,
-    stones: GlyphSetId,
-    leaves: GlyphSetId,
-    letters: GlyphSetId,
-}
-
-fn mat(color: Vec3, set: GlyphSetId, size: f32) -> Material {
-    Material { glyphs: Some(SurfaceGlyphs::new(set, size)), ..Material::color(color) }
-}
-
-impl Parts {
-    /// Grass, dirt, rock and sand, painted.
-    fn ground(&self) -> Material {
-        Material {
-            glyphs: Some(SurfaceGlyphs::new(self.grain, 0.12)),
-            splat: Some(Splat::new(&[
-                // Dim green grass, bright warm dirt, cool grey rock, pale sand:
-                // apart in hue and brightness, so they part in letters too.
-                SplatLayer::new(self.grain, Vec3::new(0.16, 0.38, 0.12)),
-                SplatLayer::new(self.soil, Vec3::new(0.85, 0.5, 0.22)).gain(1.3),
-                SplatLayer::new(self.stones, Vec3::new(0.55, 0.6, 0.75)).gain(0.9),
-                SplatLayer::new(self.soil, Vec3::new(1.0, 0.92, 0.6)).gain(1.4),
-            ])),
-            ..Material::color(Vec3::ONE)
-        }
-    }
-
-    /// The palette: one-entity things and a few made of parts.
-    fn palette(&self, reg: &SceneRegistry) -> Vec<PaletteItem> {
-        let wood = mat(Vec3::new(0.62, 0.42, 0.22), self.letters, 0.1);
-        let bark = mat(Vec3::new(0.42, 0.28, 0.16), self.soil, 0.09);
-        let leaf = mat(Vec3::new(0.25, 0.62, 0.3), self.leaves, 0.09);
-        let stone = mat(Vec3::new(0.5, 0.5, 0.56), self.stones, 0.1);
-        let pale = mat(Vec3::new(0.78, 0.76, 0.7), self.stones, 0.1);
-        let item = |name: &str, build: &dyn Fn(&mut World) -> aengine::world::bevy_ecs::prelude::Entity| {
-            let mut w = World::new();
-            let e = build(&mut w);
-            PaletteItem::new(name, reg.capture(&w, &[e]))
-        };
-        let one = |name: &'static str, t: Transform, d: MeshDraw| {
-            item(name, &move |w: &mut World| w.spawn((t, Name::new(name), d)).id())
-        };
-        let p = *self;
-        vec![
-            one("crate", Transform::from_xyz(0.0, 0.5, 0.0), MeshDraw::new(p.cube, wood)),
-            one("boulder", Transform::from_xyz(0.0, 0.25, 0.0), MeshDraw::new(p.rock, stone)),
-            one(
-                "stone",
-                Transform::from_xyz(0.0, 0.08, 0.0).with_scale(Vec3::splat(0.3)),
-                MeshDraw::new(p.rock, stone),
-            ),
-            one(
-                "bush",
-                Transform::from_xyz(0.0, 0.3, 0.0).with_scale(Vec3::new(1.2, 0.8, 1.2)),
-                MeshDraw::new(p.ball, leaf),
-            ),
-            one("pillar", Transform::from_xyz(0.0, 1.0, 0.0), MeshDraw::new(p.pillar, pale)),
-            item("ring", &move |w: &mut World| {
-                w.spawn((
-                    Transform::from_xyz(0.0, 0.8, 0.0),
-                    Name::new("ring"),
-                    MeshDraw::new(p.ring, mat(Vec3::new(0.85, 0.65, 0.3), p.letters, 0.08)),
-                    Spin::default(),
-                    Bob::default(),
-                ))
-                .id()
-            }),
-            item("tree", &move |w: &mut World| {
-                let trunk =
-                    w.spawn((Transform::from_xyz(0.0, 0.9, 0.0), Name::new("tree"), MeshDraw::new(p.post, bark))).id();
-                w.spawn((
-                    Transform::from_xyz(0.0, 1.3, 0.0).with_scale(Vec3::new(2.0, 1.7, 2.0)),
-                    Name::new("crown"),
-                    MeshDraw::new(p.ball, leaf),
-                    ChildOf(trunk),
-                ));
-                trunk
-            }),
-            item("lamp post", &move |w: &mut World| {
-                let post = w
-                    .spawn((
-                        Transform::from_xyz(0.0, 0.9, 0.0),
-                        Name::new("lamp post"),
-                        MeshDraw::new(p.post, mat(Vec3::new(0.3, 0.3, 0.34), p.stones, 0.08)),
-                    ))
-                    .id();
-                w.spawn((
-                    Transform::from_xyz(0.0, 1.0, 0.0).with_scale(Vec3::splat(0.3)),
-                    Name::new("flame"),
-                    MeshDraw::new(
-                        p.ball,
-                        Material {
-                            emissive: Vec3::new(1.0, 0.7, 0.3),
-                            ..mat(Vec3::new(1.0, 0.8, 0.4), p.letters, 0.06)
-                        },
-                    ),
-                    LightSource::default(),
-                    ChildOf(post),
-                ));
-                post
-            }),
-            item("firefly", &move |w: &mut World| {
-                w.spawn((
-                    Transform::from_xyz(0.0, 1.2, 0.0).with_scale(Vec3::splat(0.15)),
-                    Name::new("firefly"),
-                    MeshDraw::new(
-                        p.ball,
-                        Material {
-                            emissive: Vec3::new(0.8, 1.0, 0.3),
-                            ..mat(Vec3::new(0.9, 1.0, 0.4), p.letters, 0.05)
-                        },
-                    ),
-                    LightSource(Light::Point { pos: Vec3::ZERO, color: Vec3::new(0.9, 1.0, 0.35), range: 3.0 }),
-                    Script::new("firefly.rhai"),
-                ))
-                .id()
-            }),
-            item("sentry", &move |w: &mut World| {
-                w.spawn((
-                    Transform::from_xyz(0.0, 0.6, 0.0).with_scale(Vec3::new(0.5, 1.2, 0.5)),
-                    Name::new("sentry"),
-                    MeshDraw::new(p.cube, mat(Vec3::new(0.75, 0.3, 0.3), p.letters, 0.08)),
-                    Script::new("sentry.rhai").with("reach", 4.0),
-                ))
-                .id()
-            }),
-            item("light", &|w: &mut World| {
-                w.spawn((Transform::from_xyz(0.0, 1.5, 0.0), Name::new("light"), LightSource::default())).id()
-            }),
-        ]
-    }
-}
-
 impl App {
     /// Meshes and glyph sets onto the GPU, named for the scene file.
     fn setup(ctx: &Ctx) -> Result<(Gpu3D, Arc<SceneRegistry>, Parts), String> {
         let gpu = ctx.gpu().ok_or("ae_editor needs the GPU window (run without --term)")?;
         let mut r = Gpu3D::with_context(gpu)?;
-        let parts = Parts {
-            cube: r.upload(&Mesh::cube(1.0)),
-            ball: r.upload(&Mesh::sphere(0.5, 32, 16)),
-            pillar: r.upload(&Mesh::cylinder(0.35, 2.0, 24)),
-            post: r.upload(&Mesh::cylinder(0.12, 1.8, 12)),
-            ring: r.upload(&Mesh::torus(0.6, 0.18, 40, 16)),
-            rock: r.upload(&Mesh::rock(0.6, 21)),
-            grain: r.add_glyph_set_weighted(" .:-=+*#%@", 1.4)?,
-            soil: r.add_glyph_set_weighted(" .,'`:;-~=+*o%#", 1.2)?,
-            stones: r.add_glyph_set_weighted(" .,:;-=+*%#&$@WMQB8", 1.5)?,
-            leaves: r.add_glyph_set_weighted(" .:*&%@", 1.3)?,
-            letters: r.add_glyph_set_weighted(" .:-=+*xzcvunroaesdbpq08&$#@", 1.4)?,
-        };
-        let mut reg = SceneRegistry::new();
-        reg.register_default::<Spin>("Spin").register_default::<Bob>("Bob");
-        let p = parts;
-        for (id, name) in [
-            (p.cube, "cube"),
-            (p.ball, "ball"),
-            (p.pillar, "pillar"),
-            (p.post, "post"),
-            (p.ring, "ring"),
-            (p.rock, "rock"),
-        ] {
-            reg.name_mesh(id, name);
-        }
-        for (id, name) in
-            [(p.grain, "grain"), (p.soil, "soil"), (p.stones, "stones"), (p.leaves, "leaves"), (p.letters, "letters")]
-        {
-            reg.name_glyph_set(id, name);
-        }
-        aengine::script::register(&mut reg);
-        Ok((r, Arc::new(reg), parts))
+        let parts = Parts::upload(&mut r)?;
+        Ok((r, Arc::new(parts.registry()), parts))
     }
 
     /// Reads the prefab files again when they change (every second).
@@ -532,7 +311,7 @@ fn main() -> std::io::Result<()> {
     let file = std::env::args().skip(1).find(|a| !a.starts_with("--"));
     let mut sim = Sim::new();
     sim.add_animation();
-    sim.add_update((spin, bob));
+    ae_editor::parts::add_systems(&mut sim);
     let config = Config {
         title: "ae_editor".into(),
         cols: 160,

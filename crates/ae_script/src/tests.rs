@@ -119,6 +119,7 @@ fn scripts_read_and_write_any_registered_component() {
             me.position = vec3(1, 2, 3);
             me.y += 1;
             if !me.has("Counter") { me.add("Counter"); }
+            me.set("MeshDraw", "material.emissive", vec3(1, 0.5, 0)); // not saved at its default: added
             me.set("Counter", #{ n: 7 });           // a field left out keeps its value
             me.set("Nope", 1);                      // throws: no such component
         }
@@ -126,7 +127,15 @@ fn scripts_read_and_write_any_registered_component() {
         0,
     );
     let mut sim = sim(&dir);
-    let lamp = sim.world.spawn((Transform::default(), LightSource::default(), Script::new("lamp.rhai"))).id();
+    let lamp = sim
+        .world
+        .spawn((
+            Transform::default(),
+            LightSource::default(),
+            ae_world::prelude::MeshDraw::new(ae_gpu3d::MeshId::from_index(0), ae_raster::Material::color(Vec3::ONE)),
+            Script::new("lamp.rhai"),
+        ))
+        .id();
     sim.frame(0.1);
     match sim.world.get::<LightSource>(lamp).unwrap().0 {
         ae_raster::Light::Point { pos, color, range } => {
@@ -137,6 +146,8 @@ fn scripts_read_and_write_any_registered_component() {
         other => panic!("{other:?}"),
     }
     assert_eq!(sim.world.get::<Transform>(lamp).unwrap().translation, Vec3::new(1.0, 3.0, 3.0));
+    let draw = sim.world.get::<ae_world::prelude::MeshDraw>(lamp).unwrap();
+    assert_eq!(draw.material.emissive, Vec3::new(1.0, 0.5, 0.0));
     assert_eq!(sim.world.get::<Counter>(lamp).unwrap(), &Counter { n: 7, note: String::new() });
     let e = errors(&mut sim);
     assert!(e.len() == 1 && e[0].contains("Nope") && e[0].contains("lamp.rhai"), "{e:?}");

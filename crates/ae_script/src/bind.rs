@@ -15,7 +15,7 @@ use ae_world::bevy_ecs::name::Name;
 use ae_world::bevy_ecs::prelude::*;
 use ae_world::glam::{Quat, Vec3};
 use ae_world::prelude::Hidden;
-use ae_world::{Prefab, SceneRegistry, Time, Transform, world_transform};
+use ae_world::{Prefab, SceneRegistry, Time, Transform, Val, world_transform};
 use rhai::{Array, Dynamic, Engine, EvalAltResult, Position};
 
 use crate::convert::{from_dynamic, natural, to_dynamic};
@@ -116,10 +116,17 @@ fn set_component(e: Ent, name: &str, path: &str, value: Dynamic) -> Result<(), B
         if path.is_empty() {
             whole = from_dynamic(&value, &whole);
         } else {
-            let Some(slot) = whole.at_mut(path) else {
-                return Err(err(format!("{name} has no {path}")));
-            };
-            *slot = from_dynamic(&value, slot);
+            match whole.at_mut(path) {
+                Some(slot) => *slot = from_dynamic(&value, slot),
+                // A field left out (at its default, so not saved) is added.
+                None => {
+                    let (parent, last) = path.rsplit_once('.').unwrap_or(("", path));
+                    match whole.at_mut(parent) {
+                        Some(Val::Struct(fields)) => fields.push((last.to_string(), natural(&value))),
+                        _ => return Err(err(format!("{name} has no {path}"))),
+                    }
+                }
+            }
         }
         l.registry.apply(w, e.0, name, &whole).map_err(|e| err(e.0))
     })
