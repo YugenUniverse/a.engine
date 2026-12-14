@@ -22,6 +22,7 @@ use ae_raster::glam::{Mat4, Vec2, Vec3};
 use ae_raster::{Light, Material, SurfaceGlyphs};
 use bevy_ecs::prelude::*;
 
+use crate::ground::TerrainPatch;
 use crate::{GlobalTransform, Time, Transform};
 
 /// A mesh drawn at the entity, in a material.
@@ -56,6 +57,39 @@ pub struct LightSource(pub Light);
 impl Default for LightSource {
     fn default() -> Self {
         Self(Light::Point { pos: Vec3::ZERO, color: Vec3::new(1.0, 0.85, 0.6), range: 6.0 })
+    }
+}
+
+/// The air of a scene, saved with it: the light everywhere, the colour
+/// behind everything, and fog. An editor sets it like any component; the
+/// game gives it to its renderer ([`Environment::apply`], before
+/// `begin`). The first one in the world counts ([`Environment::of`]).
+#[derive(Component, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Environment {
+    pub ambient: Vec3,
+    pub background: Vec3,
+    pub fog: Option<ae_raster::Fog>,
+}
+
+impl Default for Environment {
+    /// A dim blue night.
+    fn default() -> Self {
+        Self { ambient: Vec3::new(0.1, 0.11, 0.16), background: Vec3::new(0.01, 0.012, 0.03), fog: None }
+    }
+}
+
+impl Environment {
+    /// The world's environment (the first one), if it has one.
+    pub fn of(world: &mut World) -> Option<Environment> {
+        world.query::<&Environment>().iter(world).next().copied()
+    }
+
+    /// Sets `g`'s ambient light and fog; begin the frame with the
+    /// background: `g.begin(env.background)`.
+    pub fn apply(&self, g: &mut Gpu3D) {
+        g.ambient = self.ambient;
+        g.fog = self.fog;
     }
 }
 
@@ -288,6 +322,7 @@ pub struct WorldDraws {
 /// `g.camera` and `g.time` set (sprites turn to the camera, frames and
 /// particles go by the time).
 pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
+    let patches = mesh_patches(world, g);
     let mut visible = Vec::new();
     let mut roots = world.query_filtered::<Entity, (With<Transform>, Without<ChildOf>, Without<Hidden>)>();
     let mut stack: Vec<Entity> = roots.iter(world).collect();
@@ -304,6 +339,10 @@ pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
     let mut groups: Vec<(MeshId, Material, Vec<Mat4>)> = Vec::new();
     for &e in &visible {
         let Some(global) = world.get::<GlobalTransform>(e) else { continue };
+        if let (Some(p), Some(&mesh)) = (world.get::<TerrainPatch>(e), patches.get(&e)) {
+            groups.push((mesh, p.material, vec![global.0]));
+            out.meshes += 1;
+        }
         if let Some(d) = world.get::<MeshDraw>(e) {
             match groups.iter_mut().find(|(m, mat, _)| *m == d.mesh && *mat == d.material) {
                 Some(group) => group.2.push(global.0),
@@ -373,5 +412,65 @@ pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
     for (mesh, material, at) in &groups {
         g.draw_instanced(*mesh, at, material);
     }
+    out
+}
+
+/// The meshes of the world's [`TerrainPatch`]es, made again when one
+/// changes (its heights, paint or place) and freed when it goes.
+#[derive(Resource, Default)]
+struct PatchMeshes(std::collections::HashMap<Entity, (MeshId, u64)>);
+
+fn mesh_patches(world: &mut World, g: &mut Gpu3D) -> std::collections::HashMap<Entity, MeshId> {
+    use std::hash::{Hash, Hasher};
+    let mut q = world.query::<(Entity, &TerrainPatch, Option<&GlobalTransform>)>();
+    let patches: Vec<(Entity, u64, Vec3)> = q
+        .iter(world)
+        .map(|(e, p, global)| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            p.size.to_bits().hash(&mut h);
+            p.resolution.hash(&mut h);
+            p.heights.iter().for_each(|x| x.to_bits().hash(&mut h));
+            p.paint.hash(&mut h);
+            let at = global.map_or(Vec3::ZERO, |g| g.translation());
+            at.to_array().map(f32::to_bits).hash(&mut h);
+            p.ground.hash(&mut h);
+            (e, h.finish(), at)
+        })
+        .collect();
+    if patches.is_empty() && !world.contains_resource::<PatchMeshes>() {
+        return Default::default();
+    }
+    let mut known = world.remove_resource::<PatchMeshes>().unwrap_or_default();
+    let mut out = std::collections::HashMap::new();
+    for &(e, hash, at) in &patches {
+        let p = world.get::<TerrainPatch>(e).expect("listed");
+        match known.0.get_mut(&e) {
+            Some((mesh, h)) if *h == hash => {
+                out.insert(e, *mesh);
+                continue;
+            }
+            Some((mesh, h)) => {
+                g.update_mesh(*mesh, &p.mesh());
+                *h = hash;
+                out.insert(e, *mesh);
+            }
+            None => {
+                let mesh = g.upload(&p.mesh());
+                known.0.insert(e, (mesh, hash));
+                out.insert(e, mesh);
+            }
+        }
+        if p.ground {
+            world.insert_resource(crate::ground::Terrain::new(p.heightmap(at)));
+        }
+    }
+    known.0.retain(|e, (mesh, _)| {
+        let keep = out.contains_key(e);
+        if !keep {
+            g.free_mesh(*mesh);
+        }
+        keep
+    });
+    world.insert_resource(known);
     out
 }

@@ -45,7 +45,11 @@ pub fn rows(ed: &Editor, world: &mut World) -> Vec<(Entity, usize, bool)> {
 
 /// What an entity is, at a glance.
 pub fn icon(w: &World, e: Entity) -> (char, Rgba) {
-    if w.get::<LightSource>(e).is_some() {
+    if w.get::<aengine::world::prelude::Environment>(e).is_some() {
+        ('≋', rgb(150, 170, 230))
+    } else if w.get::<aengine::world::TerrainPatch>(e).is_some() {
+        ('▲', rgb(140, 190, 110))
+    } else if w.get::<LightSource>(e).is_some() {
         ('☼', rgb(255, 220, 120))
     } else if w.get::<ModelDraw>(e).is_some() {
         ('☻', rgb(230, 190, 150))

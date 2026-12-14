@@ -28,8 +28,8 @@
 
 pub mod grid;
 pub mod grid_art;
-pub mod inspect;
 pub mod ground;
+pub mod inspect;
 pub mod render;
 pub mod scene;
 mod sim;
@@ -48,7 +48,7 @@ pub use grid::{
 pub use grid_art::{
     Clip, GridArt, GridSlide, GridSprite, SpriteEvent, SpriteSheet, TileSpot, art, art_bg, draw_grid_art,
 };
-pub use ground::{OnGround, Terrain};
+pub use ground::{OnGround, Terrain, TerrainPatch};
 pub use inspect::Val;
 pub use scene::{Prefab, SceneError, SceneRegistry};
 pub use sim::Sim;
@@ -69,9 +69,9 @@ pub mod prelude {
     pub use crate::grid_art::{
         Clip, GridArt, GridSlide, GridSprite, SpriteEvent, SpriteSheet, TileSpot, art, art_bg, draw_grid_art,
     };
-    pub use crate::ground::{OnGround, Terrain};
+    pub use crate::ground::{OnGround, Terrain, TerrainPatch};
     pub use crate::render::{
-        AnimationEvent, Animator, AsciiSpriteDraw, FieldPusher, Hidden, LightSource, MeshDraw, ModelDraw,
+        AnimationEvent, Animator, AsciiSpriteDraw, Environment, FieldPusher, Hidden, LightSource, MeshDraw, ModelDraw,
         ParticleSource, SpriteFieldDraw, draw_world,
     };
     pub use crate::scene::{Prefab, SceneRegistry};

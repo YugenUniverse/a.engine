@@ -47,7 +47,7 @@ fn cell(p: Vec2) -> Point {
 }
 
 /// A cell's centre as normalized device coordinates.
-fn cell_ndc(l: &Layout, m: Point) -> Vec2 {
+pub(crate) fn cell_ndc(l: &Layout, m: Point) -> Vec2 {
     let v = l.view;
     Vec2::new(
         (m.x as f32 + 0.5 - v.x as f32) / v.w as f32 * 2.0 - 1.0,
@@ -119,7 +119,7 @@ pub fn draw(ed: &Editor, s: &mut Scene, l: &Layout, g: &mut Grid) {
     let Some(origin) = world_pos(s.world, e) else { return };
     let Some(o) = to_screen(s, l, origin) else { return };
     let len = handle_len(s, origin);
-    {
+    if ed.tool.has_gizmo() {
         for (i, axis) in AXES.iter().enumerate() {
             let axis = gizmo_axis(s.world, e, ed.tool, *axis);
             let Some(end) = to_screen(s, l, origin + axis * len) else { continue };
@@ -135,7 +135,7 @@ pub fn draw(ed: &Editor, s: &mut Scene, l: &Layout, g: &mut Grid) {
                 let mark = match ed.tool {
                     Tool::Move => ['x', 'y', 'z'][i],
                     Tool::Turn => '↻',
-                    Tool::Scale => '■',
+                    _ => '■',
                 };
                 g.set(c, Cell::new(mark, Rgba::BLACK, AXIS_COLORS[i]));
             }
@@ -178,7 +178,7 @@ fn gizmo_axis(world: &World, e: Entity, tool: Tool, axis: Vec3) -> Vec3 {
 
 /// A press on the gizmo: what it grabbed.
 pub fn grab(ed: &Editor, s: &mut Scene, l: &Layout, m: Point) -> Option<Grab> {
-    let e = ed.selected?;
+    let e = ed.selected.filter(|_| ed.tool.has_gizmo())?;
     let origin = world_pos(s.world, e)?;
     let o = to_screen(s, l, origin)?;
     let len = handle_len(s, origin);
@@ -244,6 +244,7 @@ pub fn drag(ed: &Editor, s: &mut Scene, l: &Layout, grab: &Grab, m: Point) {
                     t.rotation = Quat::from_axis_angle(a, turn) * grab.before.rotation;
                 }
                 Tool::Scale => t.scale[i] = (grab.before.scale[i] * (1.0 + f)).max(1e-3),
+                _ => {}
             }
         }
         (None, Tool::Move) => {
@@ -256,6 +257,7 @@ pub fn drag(ed: &Editor, s: &mut Scene, l: &Layout, grab: &Grab, m: Point) {
         (None, Tool::Turn) => {
             t.rotation = Quat::from_rotation_y(-dv.x * 0.1) * grab.before.rotation;
         }
+        _ => {}
     }
     if let Some(mut now) = s.world.get_mut::<Transform>(grab.e) {
         *now = t;

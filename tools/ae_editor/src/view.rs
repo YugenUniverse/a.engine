@@ -10,6 +10,8 @@ use crate::{Dialog, EditInput, Editor, Scene, Tool, gizmo, hierarchy, inspector}
 pub struct Layout {
     pub top: Rect,
     pub hierarchy: Rect,
+    /// Under the hierarchy: what can be placed.
+    pub palette: Rect,
     pub inspector: Rect,
     /// The 3D view between the panels.
     pub view: Rect,
@@ -23,7 +25,8 @@ impl Layout {
         let right = (w * 2 / 7).clamp(26, 46);
         Self {
             top: Rect::new(0, 0, w, 1),
-            hierarchy: Rect::new(0, 1, left, h - 2),
+            hierarchy: Rect::new(0, 1, left, h - 2 - (h - 2) * 2 / 5),
+            palette: Rect::new(0, 1 + (h - 2) - (h - 2) * 2 / 5, left, (h - 2) * 2 / 5),
             inspector: Rect::new(w - right, 1, right, h - 2),
             view: Rect::new(left, 1, w - left - right, h - 2),
             status: Rect::new(0, h - 1, w, 1),
@@ -53,32 +56,42 @@ pub fn draw(ed: &Editor, s: &mut Scene, l: &Layout, g: &mut Grid) {
     let dirty = if ed.dirty { " ●" } else { "" };
     let at = g.print(at + pt(2, 0), &format!("{name}{dirty}"), t.fg, t.focus_bg);
     let mut x = at.x + 3;
-    for (tool, key, label) in [(Tool::Move, 'w', "move"), (Tool::Turn, 'e', "turn"), (Tool::Scale, 'r', "scale")] {
+    for (tool, key, label) in [
+        (Tool::Move, 'w', "move"),
+        (Tool::Turn, 'e', "turn"),
+        (Tool::Scale, 'r', "scale"),
+        (Tool::Place, 'p', "place"),
+        (Tool::Scatter, 's', "scatter"),
+        (Tool::Sculpt, 't', "sculpt"),
+        (Tool::Paint, 'g', "paint"),
+    ] {
         let on = ed.tool == tool;
         let (fg, bg) = if on { (t.bg, t.value) } else { (t.fg, t.focus_bg) };
         let p = g.print(pt(x, 0), &format!(" {key} {label} "), fg, bg);
         x = p.x + 1;
     }
-    let keys = "ctrl+s save · ctrl+o open · ctrl+z undo · n new · del delete ";
+    let keys = "ctrl+s save · ctrl+o open · ctrl+z undo ";
     let kx = l.top.right() - keys.chars().count() as i32;
     if kx > x + 2 {
         g.print(pt(kx, 0), keys, t.dim, t.focus_bg);
     }
     hierarchy::draw(ed, s, l, g);
+    crate::build::draw_palette(ed, l, g);
     inspector::draw(ed, s, l, g);
     gizmo::draw(ed, s, l, g);
+    crate::build::draw_brush(ed, s, l, g);
     // Status.
     g.fill(l.status, Cell::new(' ', t.dim, t.focus_bg));
     let hint = match ed.message() {
         Some(m) => m.to_string(),
         None => {
-            match ed.tool {
-                Tool::Move => "drag an arrow: along it · the centre: over the ground · arrows / pgup pgdn nudge",
-                Tool::Turn => "drag a handle: turn around that axis (a handle's length: half a turn)",
-                Tool::Scale => "drag a handle: stretch along it · the centre: all of it",
-            }
-            .to_string()
-                + " · right drag orbit · middle pan · wheel zoom · f look at"
+            let tool = match ed.tool {
+                Tool::Move => "drag an arrow: along it · the centre: over the ground · arrows / pgup pgdn nudge".into(),
+                Tool::Turn => "drag a handle: twist round the centre to turn around its axis".into(),
+                Tool::Scale => "drag a handle: stretch along it · the centre: all of it".into(),
+                _ => crate::build::brush_hint(ed).unwrap_or_default(),
+            };
+            tool + " · right drag orbit · middle pan · wheel zoom · f look at"
         }
     };
     let color = if ed.message().is_some() { t.value } else { t.dim };

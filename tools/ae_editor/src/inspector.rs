@@ -116,7 +116,7 @@ pub fn rows(ed: &Editor, s: &mut Scene, e: Entity) -> Vec<Row> {
     comps.extend(s.registry.inspect(s.world, e));
     for (comp, val) in comps {
         let label = if comp == TRANSFORM { "Transform".to_string() } else { comp.clone() };
-        let open = is_open(ed, &comp, "", 0);
+        let open = is_open(ed, &comp, "", 0, &Val::Unit);
         out.push(Row {
             depth: 0,
             label,
@@ -132,8 +132,12 @@ pub fn rows(ed: &Editor, s: &mut Scene, e: Entity) -> Vec<Row> {
     out
 }
 
-fn is_open(ed: &Editor, comp: &str, path: &str, depth: i32) -> bool {
-    let default = depth < 3;
+/// Whether a group shows its rows: near the top, and not long lists (a
+/// terrain's heights), unless toggled.
+fn is_open(ed: &Editor, comp: &str, path: &str, depth: i32, v: &Val) -> bool {
+    let long = matches!(v, Val::List(items) | Val::Tuple(items) if items.len() > 16)
+        || matches!(v, Val::Map(m) if m.len() > 16);
+    let default = depth < 3 && !long;
     default != ed.inspector.toggled.contains(&format!("{comp}/{path}"))
 }
 
@@ -179,7 +183,7 @@ fn walk(ed: &Editor, comp: &str, path: &str, label: &str, v: &Val, depth: i32, o
         Val::Option(Some(inner)) => walk(ed, comp, path, label, inner, depth, out),
         Val::Variant(_, inner) if **inner == Val::Unit => out.push(row(Kind::Other)),
         Val::Struct(_) | Val::List(_) | Val::Tuple(_) | Val::Map(_) | Val::Variant(..) => {
-            let open = is_open(ed, comp, path, depth);
+            let open = is_open(ed, comp, path, depth, v);
             out.push(row(if matches!(v, Val::Variant(..)) { Kind::Other } else { Kind::Group }));
             if open {
                 children(ed, comp, path, v, depth + 1, out);
@@ -222,7 +226,7 @@ pub fn draw(ed: &Editor, s: &mut Scene, l: &Layout, g: &mut Grid) {
         match row.kind {
             Kind::Header { removable } => {
                 g.fill(Rect::new(list.x, y, list.w, 1), Cell::new(' ', t.title, t.focus_bg));
-                let open = is_open(ed, &row.comp, "", 0);
+                let open = is_open(ed, &row.comp, "", 0, &Val::Unit);
                 g.put(pt(x, y), if open { '▾' } else { '▸' }, t.dim, t.focus_bg);
                 g.print(pt(x + 2, y), &row.label, t.title, t.focus_bg);
                 if removable {
@@ -231,7 +235,7 @@ pub fn draw(ed: &Editor, s: &mut Scene, l: &Layout, g: &mut Grid) {
                 continue;
             }
             Kind::Group => {
-                let open = is_open(ed, &row.comp, &row.path, row.depth);
+                let open = is_open(ed, &row.comp, &row.path, row.depth, &row.value);
                 g.put(pt(x, y), if open { '▾' } else { '▸' }, t.dim, t.bg);
                 g.print(pt(x + 2, y), &row.label, t.fg, t.bg);
                 g.print(pt(list.x + VALUE_X, y), &row.value.label(), t.dim, t.bg);
@@ -268,6 +272,15 @@ pub fn draw(ed: &Editor, s: &mut Scene, l: &Layout, g: &mut Grid) {
                     g.put(at, axis, crate::gizmo::AXIS_COLORS.get(i).copied().unwrap_or(t.dim), t.bg);
                     let text: String = num(v).chars().take(w as usize - 2).collect();
                     g.print(at + pt(1, 0), &text, t.value, t.bg);
+                }
+                // Colours: a swatch at the row's end.
+                let colorish = ["color", "colour", "ink", "paper", "emissive", "ambient", "background"];
+                if n == 3 && colorish.iter().any(|c| row.label.contains(c)) {
+                    let c = |i: usize| {
+                        let v = row.value.at(&i.to_string()).and_then(Val::as_f64).unwrap_or(0.0);
+                        (v.clamp(0.0, 1.0) * 255.0).round() as u8
+                    };
+                    g.put(pt(list.right(), y), '█', rgb(c(0), c(1), c(2)), t.bg);
                 }
             }
             Kind::Bool => {

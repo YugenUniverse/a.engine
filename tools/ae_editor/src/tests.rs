@@ -2,6 +2,7 @@ use super::*;
 use aengine::gpu3d::MeshId;
 use aengine::raster::Material;
 use aengine::raster::glam::Vec3;
+use aengine::world::TerrainPatch;
 use aengine::world::prelude::{LightSource, MeshDraw};
 use serde::{Deserialize, Serialize};
 
@@ -105,10 +106,48 @@ impl Bench {
     }
 
     fn press_at(&mut self, p: Point, button: usize) {
+        self.press_with(p, button, Mods::empty());
+    }
+
+    fn press_with(&mut self, p: Point, button: usize, mods: Mods) {
         self.mouse = p;
         self.buttons[button] = true;
         let b = [MouseButton::Left, MouseButton::Right, MouseButton::Middle][button];
-        self.step(vec![Event::Mouse(MouseEvent { pos: p, kind: MouseKind::Down(b), mods: Mods::empty() })]);
+        self.step(vec![Event::Mouse(MouseEvent { pos: p, kind: MouseKind::Down(b), mods })]);
+    }
+
+    /// Holds the left button at `p` for `frames` frames (a brush stroke).
+    fn hold(&mut self, p: Point, frames: usize, mods: Mods) {
+        self.press_with(p, 0, mods);
+        for _ in 0..frames {
+            self.step(vec![]);
+        }
+        self.release(0);
+    }
+
+    /// A terrain patch in the scene, 12 m wide, flat at 0.
+    fn add_patch(&mut self) -> Entity {
+        self.world
+            .spawn((
+                Transform::default(),
+                Name::new("ground"),
+                InScene,
+                TerrainPatch::flat(12.0, 25, Material::default()),
+            ))
+            .id()
+    }
+
+    /// The palette: a post (with a cap under it) standing 0.5 up.
+    fn add_palette(&mut self) {
+        let mut w = World::new();
+        let post = w.spawn((Transform::from_xyz(0.0, 0.5, 0.0), Name::new("post"), Lantern::default())).id();
+        w.spawn((Transform::from_xyz(0.0, 0.5, 0.0), Name::new("cap"), ChildOf(post)));
+        self.ed.palette = vec![PaletteItem::new("post", self.registry.capture(&w, &[post]))];
+    }
+
+    fn view_centre(&self) -> Point {
+        let v = self.layout().view;
+        pt(v.x + v.w / 2, v.y + v.h / 2)
     }
 
     fn release(&mut self, button: usize) {
@@ -496,4 +535,120 @@ fn clicking_in_the_view_picks_what_is_there() {
     b.step(vec![]);
     b.release(1);
     assert!(b.ed.orbit.yaw != yaw, "orbited");
+}
+
+#[test]
+fn the_palette_places_things_on_the_ground() {
+    let mut b = Bench::new();
+    b.add_palette();
+    let patch = b.add_patch();
+    b.world.get_mut::<TerrainPatch>(patch).unwrap().raise(0.0, 0.0, 6.0, 1.0);
+    b.step(vec![]);
+    // Placing with nothing chosen says so.
+    b.type_text("p");
+    b.click(b.view_centre());
+    assert!(b.ed.message().is_some_and(|m| m.contains("palette")));
+    // Choose in the palette, click on the ground.
+    let row = b.find(b.layout().palette, "post").unwrap();
+    b.click(row);
+    assert_eq!((b.ed.chosen, b.ed.tool), (Some(0), Tool::Place));
+    let roots = Editor::roots(&mut b.world).len();
+    b.click(b.view_centre());
+    assert_eq!(Editor::roots(&mut b.world).len(), roots + 1);
+    let post = b.ed.selected.unwrap();
+    assert_eq!(b.world.get::<Name>(post).unwrap().as_str(), "post");
+    assert_eq!(children(&b.world, post).len(), 1, "with its cap");
+    let at = world_pos(&b.world, post).unwrap();
+    let ground = ground_height(&mut b.world, at.x, at.z);
+    assert!(ground > 0.3, "on the raised ground: {ground}");
+    assert!((at.y - ground - 0.5).abs() < 0.02, "standing on it, as the prefab stands: {at:?} {ground}");
+    b.ctrl('z');
+    assert_eq!(Editor::roots(&mut b.world).len(), roots, "one undo");
+}
+
+#[test]
+fn brushes_shape_and_paint_the_ground_a_stroke_an_undo() {
+    let mut b = Bench::new();
+    let patch = b.add_patch();
+    b.step(vec![]);
+    let centre = b.view_centre();
+    let at = b.with(|_, s| build::hit_at(s, &Layout::new(pt(SIZE.0, SIZE.1)), centre)).unwrap();
+    let h = |b: &Bench| b.world.get::<TerrainPatch>(patch).unwrap().height_at(at.x, at.z);
+
+    b.type_text("t");
+    assert_eq!(b.ed.tool, Tool::Sculpt);
+    // The brush's ring shows on the ground under the mouse.
+    b.mouse_to(centre);
+    let v = b.layout().view;
+    let ring = (v.y..=v.bottom()).flat_map(|y| (v.x..=v.right()).map(move |x| pt(x, y)));
+    assert!(ring.filter(|&p| b.screen.get(p).is_some_and(|c| c.glyph == '·')).count() > 20, "a ring");
+    b.hold(centre, 30, Mods::empty());
+    let raised = h(&b);
+    assert!(raised > 0.3, "raised: {raised}");
+    let far = b.world.get::<TerrainPatch>(patch).unwrap().height_at(at.x + 4.0, at.z);
+    assert_eq!(far, 0.0, "only under the brush");
+    // The status bar names the brush.
+    assert!(b.find(b.layout().status, "[1]raise").is_some());
+
+    b.type_text("2");
+    b.hold(centre, 10, Mods::empty());
+    assert!(h(&b) < raised, "lowered");
+    b.ctrl('z');
+    assert!((h(&b) - raised).abs() < 1e-6, "a stroke undoes whole");
+    b.type_text("4");
+    b.hold(centre + pt(3, 0), 30, Mods::empty());
+    b.ctrl('z');
+    b.ctrl('z');
+    assert_eq!(h(&b), 0.0, "back to flat");
+    b.ctrl('y');
+    assert!((h(&b) - raised).abs() < 1e-6, "redone");
+
+    // A bigger brush reaches further.
+    let r = b.ed.brush.radius;
+    b.type_text("]]");
+    assert!(b.ed.brush.radius > r);
+
+    // Paint layer 3 under the brush.
+    b.type_text("g3");
+    assert_eq!((b.ed.tool, b.ed.brush.layer), (Tool::Paint, 2));
+    b.hold(centre, 30, Mods::empty());
+    let w = b.world.get::<TerrainPatch>(patch).unwrap().weights_at(at.x - 0.0, at.z);
+    assert!(w.z > 0.8, "painted: {w:?}");
+    b.ctrl('z');
+    let w = b.world.get::<TerrainPatch>(patch).unwrap().weights_at(at.x, at.z);
+    assert!(w.z < 0.01, "unpainted: {w:?}");
+}
+
+#[test]
+fn scattering_strews_things_apart_and_clears_them() {
+    let mut b = Bench::new();
+    b.add_palette();
+    b.add_patch();
+    b.ed.chosen = Some(0);
+    b.step(vec![]);
+    let roots = Editor::roots(&mut b.world).len();
+    b.type_text("s");
+    b.hold(b.view_centre(), 90, Mods::empty());
+    let group = Editor::roots(&mut b.world)
+        .into_iter()
+        .find(|&e| b.world.get::<Name>(e).is_some_and(|n| n.as_str() == "scattered post"))
+        .expect("a group for them");
+    let posts = children(&b.world, group);
+    assert!(posts.len() >= 3, "strewn: {}", posts.len());
+    let at: Vec<Vec3> = posts.iter().map(|&e| world_pos(&b.world, e).unwrap()).collect();
+    for (i, a) in at.iter().enumerate() {
+        assert!((a.y - 0.5 * b.world.get::<Transform>(posts[i]).unwrap().scale.y).abs() < 0.01, "on the ground: {a:?}");
+        for c in &at[i + 1..] {
+            assert!((a.x - c.x).hypot(a.z - c.z) >= b.ed.brush.spacing * 0.99, "kept apart");
+        }
+    }
+    // Shift clears them; undo brings them back; undo again unmakes all.
+    b.hold(b.view_centre(), 2, Mods::SHIFT);
+    assert!(children(&b.world, group).len() < posts.len(), "cleared");
+    b.ctrl('z');
+    assert_eq!(children(&b.world, group).len(), posts.len(), "back");
+    b.ctrl('z');
+    assert_eq!(Editor::roots(&mut b.world).len(), roots, "the whole stroke, group and all, undone");
+    b.ctrl('y');
+    assert_eq!(Editor::roots(&mut b.world).len(), roots + 1);
 }

@@ -28,11 +28,13 @@ use aengine::world::bevy_ecs::name::Name;
 use aengine::world::bevy_ecs::prelude::{ChildOf, Children, Component, Entity, With, Without, World};
 use aengine::world::{Prefab, SceneRegistry, Transform, Val, world_transform};
 
+mod build;
 mod gizmo;
 mod hierarchy;
 mod inspector;
 mod view;
 
+pub use build::{Brush, PaletteItem, Sculpt, ground_height, ground_hit};
 pub use view::Layout;
 
 /// Marks the entities that belong to the scene being edited (saved with
@@ -88,12 +90,28 @@ impl EditInput {
     }
 }
 
-/// What a drag on the gizmo does.
+/// What a click or drag in the view does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool {
+    /// The gizmo moves the selection.
     Move,
     Turn,
     Scale,
+    /// A click puts the palette's chosen thing on the ground.
+    Place,
+    /// A drag strews it about (shift: clears).
+    Scatter,
+    /// A drag shapes a terrain patch.
+    Sculpt,
+    /// A drag paints a terrain patch's ground layers.
+    Paint,
+}
+
+impl Tool {
+    /// Move, turn and scale work with the gizmo; the rest are brushes.
+    pub fn has_gizmo(self) -> bool {
+        matches!(self, Tool::Move | Tool::Turn | Tool::Scale)
+    }
 }
 
 /// An edit, kept to undo: what was there before.
@@ -122,6 +140,8 @@ enum Edit {
         was: Entity,
         root: bool,
     },
+    /// Several, undone together (a brush stroke).
+    Group(Vec<Edit>),
 }
 
 /// A question in a box.
@@ -144,12 +164,12 @@ pub enum Dialog {
 }
 
 /// A drag in progress.
-#[derive(Clone, Debug)]
 enum Drag {
     Orbit { last: Point },
     Pan { last: Point },
     Gizmo(gizmo::Grab),
     Scrub(inspector::Scrub),
+    Stroke(build::Stroke),
 }
 
 /// The editor: what's selected, how it's being edited, what's been done.
@@ -168,6 +188,13 @@ pub struct Editor {
     pub show_all: bool,
     pub dialog: Option<Dialog>,
     pub ui: Ui,
+    /// What can be placed and scattered, and which is chosen.
+    pub palette: Vec<PaletteItem>,
+    pub chosen: Option<usize>,
+    pub brush: Brush,
+    rng: Rng,
+    dt: f32,
+    palette_state: build::PaletteState,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     /// Entities put back by undo get new ids: old → new.
@@ -200,6 +227,12 @@ impl Editor {
             show_all: false,
             dialog: None,
             ui: Ui::default(),
+            palette: Vec::new(),
+            chosen: None,
+            brush: Brush::default(),
+            rng: Rng::new(0xed17),
+            dt: 1.0 / 60.0,
+            palette_state: build::PaletteState::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             remap: HashMap::new(),
@@ -290,6 +323,15 @@ impl Editor {
                     self.selected = parent;
                 }
                 Some(Edit::Despawn { prefab, parent, was: e, root })
+            }
+            Edit::Group(edits) => {
+                let mut back = Vec::new();
+                for edit in edits.into_iter().rev() {
+                    if let Some(b) = self.invert(s, edit) {
+                        back.push(b);
+                    }
+                }
+                Some(Edit::Group(back))
             }
             Edit::Despawn { prefab, parent, was, root } => {
                 let parent = parent.map(|p| self.live(p));
@@ -503,6 +545,7 @@ impl Editor {
     /// over the view into `screen` (the view's own cells are left alone,
     /// for the game's picture).
     pub fn frame(&mut self, s: &mut Scene, input: &EditInput, screen: &mut Grid, dt: f32) {
+        self.dt = dt;
         if let Some(m) = &mut self.message {
             m.1 -= dt;
             if m.1 <= 0.0 {
@@ -563,6 +606,22 @@ impl Editor {
                     'w' => self.tool = Tool::Move,
                     'e' => self.tool = Tool::Turn,
                     'r' => self.tool = Tool::Scale,
+                    'p' => self.tool = Tool::Place,
+                    's' => self.tool = Tool::Scatter,
+                    't' => self.tool = Tool::Sculpt,
+                    'g' => self.tool = Tool::Paint,
+                    '1'..='4' => {
+                        let k = c as usize - '1' as usize;
+                        match self.tool {
+                            Tool::Sculpt => self.brush.sculpt = Sculpt::ALL[k],
+                            Tool::Paint => self.brush.layer = k,
+                            _ => {}
+                        }
+                    }
+                    '[' => self.brush.radius = (self.brush.radius / 1.25).max(0.2),
+                    ']' => self.brush.radius = (self.brush.radius * 1.25).min(50.0),
+                    '{' => self.brush.strength = (self.brush.strength - 0.1).max(0.05),
+                    '}' => self.brush.strength = (self.brush.strength + 0.1).min(1.0),
                     'n' => {
                         self.add_entity(s, false);
                     }
@@ -658,6 +717,10 @@ impl Editor {
             inspector::click(self, s, l, m, pressed, wheel);
             return;
         }
+        if l.palette.contains(m) {
+            build::click_palette(self, l, m, pressed, wheel);
+            return;
+        }
         if !l.view.contains(m) {
             return;
         }
@@ -669,6 +732,16 @@ impl Editor {
             self.drag = Some(Drag::Orbit { last: m });
         } else if pressed[2] {
             self.drag = Some(Drag::Pan { last: m });
+        } else if pressed[0] && self.tool == Tool::Place {
+            if let Some(at) = build::hit_at(s, l, m) {
+                build::place(self, s, at);
+            }
+        } else if pressed[0] && matches!(self.tool, Tool::Scatter | Tool::Sculpt | Tool::Paint) {
+            let mut stroke = build::stroke_start(self.mods.contains(Mods::SHIFT));
+            if let Some(at) = build::hit_at(s, l, m) {
+                build::stroke_step(self, s, &mut stroke, at, self.dt);
+            }
+            self.drag = Some(Drag::Stroke(stroke));
         } else if pressed[0] {
             if let Some(grab) = gizmo::grab(self, s, l, m) {
                 self.drag = Some(Drag::Gizmo(grab));
@@ -707,6 +780,16 @@ impl Editor {
                     self.transformed(s, e, grab.before);
                     None
                 }
+            }
+            Drag::Stroke(mut stroke) => {
+                if !input.buttons[0] {
+                    build::stroke_end(self, s, stroke);
+                    return None;
+                }
+                if let Some(at) = build::hit_at(s, l, m) {
+                    build::stroke_step(self, s, &mut stroke, at, self.dt);
+                }
+                Some(Drag::Stroke(stroke))
             }
             Drag::Scrub(mut scrub) => {
                 scrub.moved |= inspector::scrub(self, s, &scrub, m);

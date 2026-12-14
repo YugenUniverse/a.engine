@@ -69,3 +69,50 @@ fn on_ground_saves_in_scenes() {
     sim.frame(1.0 / 60.0);
     assert!((sim.world.get::<Transform>(e).unwrap().translation.y - 2.2).abs() < 1e-4);
 }
+
+#[test]
+fn terrain_patches_are_shaped_painted_and_saved() {
+    use ae_world::TerrainPatch;
+    let mut p = TerrainPatch::flat(10.0, 21, Default::default());
+    assert_eq!(p.step(), 0.5);
+    assert_eq!(p.height_at(1.0, 1.0), 0.0);
+
+    // Raise: most in the middle, nothing past the rim.
+    p.raise(0.0, 0.0, 2.0, 1.0);
+    assert!((p.height_at(0.0, 0.0) - 1.0).abs() < 1e-5);
+    let mid = p.height_at(1.0, 0.0);
+    assert!(mid > 0.1 && mid < 0.9, "{mid}");
+    assert_eq!(p.height_at(2.5, 0.0), 0.0);
+    // Smooth takes the peak down; flatten brings it to a level.
+    p.smooth(0.0, 0.0, 1.0, 1.0);
+    assert!(p.height_at(0.0, 0.0) < 1.0);
+    p.flatten(0.0, 0.0, 3.0, 0.25, 1.0);
+    assert!((p.height_at(0.0, 0.0) - 0.25).abs() < 1e-5);
+    // Off the edge does nothing (and doesn't panic).
+    p.raise(40.0, 40.0, 2.0, 1.0);
+    assert!(p.covers(5.0, -5.0) && !p.covers(5.1, 0.0));
+
+    // Paint: layer 2 in the middle, layer 0 left elsewhere.
+    p.paint(0.0, 0.0, 1.5, 2, 1.0);
+    let w = p.weights_at(0.0, 0.0);
+    assert!((w.z - 1.0).abs() < 0.01 && w.x < 0.01, "{w:?}");
+    assert!((p.weights_at(4.0, 4.0).x - 1.0).abs() < 0.01);
+    // The mesh carries it: a vertex per sample, the weights in its colours.
+    let m = p.mesh();
+    assert_eq!(m.vertices.len(), 21 * 21);
+    let centre = m.vertices.iter().find(|v| v.pos.x.abs() < 1e-4 && v.pos.z.abs() < 1e-4).unwrap();
+    assert!(centre.color.y > 0.9, "layer 2 is green in the splat colours: {:?}", centre.color);
+    assert!((centre.pos.y - 0.25).abs() < 1e-5);
+
+    // Saved and loaded with the scene, like any component.
+    let mut world = World::new();
+    let e = world.spawn((Transform::from_xyz(5.0, 1.0, 0.0), p.clone())).id();
+    let reg = SceneRegistry::new();
+    let text = reg.save(&reg.capture(&world, &[e])).unwrap();
+    let mut back = World::new();
+    let e2 = reg.load(&text).unwrap().spawn(&mut back)[0];
+    assert_eq!(back.get::<TerrainPatch>(e2), Some(&p));
+    // Placed in the world, its heights move with it.
+    let map = p.heightmap(Vec3::new(5.0, 1.0, 0.0));
+    assert!((map.height_at(5.0, 0.0) - 1.25).abs() < 1e-5);
+}

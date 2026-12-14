@@ -112,3 +112,178 @@ pub fn stand_on_ground(terrain: Option<Res<Terrain>>, mut q: Query<(&mut Transfo
         }
     }
 }
+
+/// A piece of ground shaped and painted by hand (an editor's terrain
+/// brushes, a crater dug in play): heights and four layer weights on a
+/// square grid of `resolution × resolution` samples, `size` wide and
+/// centred on its entity. Saved in scenes.
+///
+/// [`crate::draw_world`] meshes it, again whenever it changes, and draws
+/// it with `material` (give that [`ae_raster::Splat`] layers to show the
+/// paint). With `ground` set, it is also the world's [`Terrain`] (what
+/// [`OnGround`] stands on): the first such patch drawn.
+#[derive(Component, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[require(Transform)]
+#[serde(default)]
+pub struct TerrainPatch {
+    pub size: f32,
+    pub resolution: u32,
+    /// Row-major heights, z rows of x samples, from the -x -z corner.
+    pub heights: Vec<f32>,
+    /// Weights of layers 0–3 per sample (0–255 each); empty: all layer 0.
+    pub paint: Vec<[u8; 4]>,
+    pub material: ae_raster::Material,
+    pub ground: bool,
+}
+
+impl Default for TerrainPatch {
+    fn default() -> Self {
+        Self::flat(16.0, 33, ae_raster::Material::default())
+    }
+}
+
+/// How much of a brush reaches `d` from its centre (1 in the middle, 0 at
+/// the rim, smooth).
+fn falloff(d: f32, radius: f32) -> f32 {
+    let t = (1.0 - d / radius.max(1e-4)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+impl TerrainPatch {
+    pub fn flat(size: f32, resolution: u32, material: ae_raster::Material) -> Self {
+        let n = resolution.max(2);
+        Self { size, resolution: n, heights: vec![0.0; (n * n) as usize], paint: Vec::new(), material, ground: true }
+    }
+
+    fn n(&self) -> usize {
+        self.resolution.max(2) as usize
+    }
+
+    /// Distance between samples.
+    pub fn step(&self) -> f32 {
+        self.size / (self.n() - 1) as f32
+    }
+
+    /// The heights as a [`ae_raster::Heightmap`] in the patch's own space
+    /// (centred on 0), or placed at `at` (the entity's position).
+    pub fn heightmap(&self, at: Vec3) -> ae_raster::Heightmap {
+        let n = self.n();
+        let mut heights = self.heights.clone();
+        heights.resize(n * n, 0.0);
+        for h in &mut heights {
+            *h += at.y;
+        }
+        ae_raster::Heightmap {
+            origin: ae_raster::glam::Vec2::new(at.x, at.z) - self.size / 2.0,
+            size: self.size,
+            resolution: n as u32,
+            heights,
+            holes: Vec::new(),
+        }
+    }
+
+    /// The layer weights at local `x`, `z` (bilinear).
+    pub fn weights_at(&self, x: f32, z: f32) -> ae_raster::glam::Vec4 {
+        use ae_raster::glam::Vec4;
+        let n = self.n();
+        if self.paint.len() != n * n {
+            return Vec4::X;
+        }
+        let g = (ae_raster::glam::Vec2::new(x, z) + self.size / 2.0) / self.step();
+        let at = |i: f32, j: f32| {
+            let (i, j) = (i.clamp(0.0, (n - 1) as f32) as usize, j.clamp(0.0, (n - 1) as f32) as usize);
+            Vec4::from(self.paint[j * n + i].map(|w| w as f32 / 255.0))
+        };
+        let (i, j) = (g.x.floor(), g.y.floor());
+        let (fx, fz) = (g.x - i, g.y - j);
+        let a = at(i, j).lerp(at(i + 1.0, j), fx);
+        let b = at(i, j + 1.0).lerp(at(i + 1.0, j + 1.0), fx);
+        a.lerp(b, fz)
+    }
+
+    /// The mesh, a vertex per sample, the paint in its colors.
+    pub fn mesh(&self) -> ae_raster::Mesh {
+        let n = self.n() as u32;
+        self.heightmap(Vec3::ZERO).splat_mesh(n - 1, |p, _| self.weights_at(p.x, p.z))
+    }
+
+    /// Every sample within `radius` of local `x`, `z`: its index and how
+    /// much the brush reaches it.
+    fn under(&self, x: f32, z: f32, radius: f32) -> Vec<(usize, f32)> {
+        let n = self.n();
+        let step = self.step();
+        let half = self.size / 2.0;
+        let lo = |c: f32| (((c - radius + half) / step).floor().max(0.0)) as usize;
+        let hi = |c: f32| ((((c + radius + half) / step).ceil()) as usize).min(n - 1);
+        let mut out = Vec::new();
+        if self.heights.len() != n * n {
+            return out;
+        }
+        for j in lo(z)..=hi(z) {
+            for i in lo(x)..=hi(x) {
+                let (px, pz) = (i as f32 * step - half, j as f32 * step - half);
+                let w = falloff(((px - x).powi(2) + (pz - z).powi(2)).sqrt(), radius);
+                if w > 0.0 {
+                    out.push((j * n + i, w));
+                }
+            }
+        }
+        out
+    }
+
+    /// Raise (or, negative, lower) the ground around local `x`, `z` by up
+    /// to `amount`.
+    pub fn raise(&mut self, x: f32, z: f32, radius: f32, amount: f32) {
+        for (i, w) in self.under(x, z, radius) {
+            self.heights[i] += amount * w;
+        }
+    }
+
+    /// Ease the ground around local `x`, `z` toward its neighbours' mean
+    /// (`k` 0–1 a step).
+    pub fn smooth(&mut self, x: f32, z: f32, radius: f32, k: f32) {
+        let n = self.n();
+        let old = self.heights.clone();
+        let at =
+            |i: isize, j: isize| old[(j.clamp(0, n as isize - 1) as usize) * n + i.clamp(0, n as isize - 1) as usize];
+        for (idx, w) in self.under(x, z, radius) {
+            let (i, j) = ((idx % n) as isize, (idx / n) as isize);
+            let mean = (at(i - 1, j) + at(i + 1, j) + at(i, j - 1) + at(i, j + 1)) / 4.0;
+            self.heights[idx] += (mean - old[idx]) * (k * w).min(1.0);
+        }
+    }
+
+    /// Ease the ground around local `x`, `z` toward `height`.
+    pub fn flatten(&mut self, x: f32, z: f32, radius: f32, height: f32, k: f32) {
+        for (i, w) in self.under(x, z, radius) {
+            self.heights[i] += (height - self.heights[i]) * (k * w).min(1.0);
+        }
+    }
+
+    /// Paint `layer` (0–3) around local `x`, `z`, `k` (0–1) of the way.
+    pub fn paint(&mut self, x: f32, z: f32, radius: f32, layer: usize, k: f32) {
+        let n = self.n();
+        if self.paint.len() != n * n {
+            self.paint = vec![[255, 0, 0, 0]; n * n];
+        }
+        for (i, w) in self.under(x, z, radius) {
+            let t = (k * w).min(1.0);
+            let mut v = self.paint[i].map(|c| c as f32 / 255.0);
+            for (l, c) in v.iter_mut().enumerate() {
+                let to = if l == layer.min(3) { 1.0 } else { 0.0 };
+                *c += (to - *c) * t;
+            }
+            self.paint[i] = v.map(|c| (c * 255.0).round().clamp(0.0, 255.0) as u8);
+        }
+    }
+
+    /// The local height at `x`, `z`.
+    pub fn height_at(&self, x: f32, z: f32) -> f32 {
+        self.heightmap(Vec3::ZERO).height_at(x, z)
+    }
+
+    /// Whether local `x`, `z` is over the patch.
+    pub fn covers(&self, x: f32, z: f32) -> bool {
+        x.abs() <= self.size / 2.0 && z.abs() <= self.size / 2.0
+    }
+}

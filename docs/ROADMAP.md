@@ -602,6 +602,17 @@ Plan:
   - The standalone `ae_editor` binary edits a scene of the engine's own parts (named meshes cube, ball, ground, pillar, ring, rock; glyph sets grain, stones, letters), drawn in letters behind the panels.
   - 6 tests drive it headlessly with the mouse and keys.
   - Known limits: fields at their defaults aren't saved, so they aren't shown (type the group as RON to set them); picking goes by entity origins, not mesh shapes.
+- ✅ Part 2 (2026-12-14), building worlds:
+  - `TerrainPatch` (ae_world): ground shaped and painted by hand, saved with the scene. Its heights and four layer weights sit on a grid centred on its entity. Brushes for editors and games alike: `raise`, `smooth`, `flatten`, `paint`. `draw_world` meshes it, again only when it changes (a hash of its heights, paint and place; the mesh is updated in place and freed with the patch), draws it with its material's `Splat` layers, and makes it the world's `Terrain` so `OnGround` things stand on it.
+  - `Environment` (ae_world): the scene's ambient light, background and fog, saved with it; `Environment::apply` hands it to the renderer. `Fog` now saves.
+  - The editor's palette (lower left) holds `PaletteItem`s: prefabs a game gives it. The standalone editor offers the engine's parts (crate, boulder, stone, bush, pillar, ring, tree, lamp post, light) and every prefab file in a `prefabs` folder beside the scene.
+  - `p` places the chosen thing where a click meets the ground: the ray is marched over the patches and the world's `Terrain`, or meets the level ground.
+  - `s` scatters it under the brush, kept a spacing apart, with random turns and sizes, under a folded `scattered <name>` group; shift clears them.
+  - `t` sculpts (1–4: raise, lower, smooth, flatten to the height where the stroke began) and `g` paints the ground's four layers (1–4); `[ ]` size the brush, `{ }` its strength. A ring on the ground shows the brush; the status bar shows its settings.
+  - Each stroke is one undo step (`Edit::Group`), however many things or samples it touched.
+  - The inspector edits lights and materials live, with a colour swatch on colour rows. It folds long lists (a patch's heights), which can still be typed whole as RON.
+  - The standalone starter scene is a 28 m patch of rolling ground with a dirt path, rock and sand painted on it. Its four layers differ in hue and brightness, so they part in letters too.
+  - 3 more editor tests (place, sculpt and paint, scatter and clear) and a terrain patch test.
 
 **M12: Performance, platforms and shipping**
 - Profiling: a frame timeline overlay, `tracy` integration, GPU timings, a memory view.

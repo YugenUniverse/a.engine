@@ -4,24 +4,32 @@
 //!     cargo run --release -p ae_editor -- yard.ron      # open (or start) a file
 //!
 //! The scene file is a prefab: a game loads it with the same names
-//! (meshes `cube`, `ball`, `ground`, `pillar`, `ring`, `rock`; glyph sets
-//! `grain`, `stones`, `letters`) and `SceneRegistry::load_file`.
+//! (meshes `cube`, `ball`, `pillar`, `post`, `ring`, `rock`; glyph sets
+//! `grain`, `soil`, `stones`, `leaves`, `letters`) and
+//! `SceneRegistry::load_file`. The palette holds the engine's parts and
+//! every prefab file in a `prefabs` folder beside the scene.
 //!
 //! Click to select (or in the list); w e r move, turn, scale; drag the
-//! gizmo; arrows and pgup/pgdn nudge (shift: a metre). Right drag orbits,
-//! middle pans, the wheel zooms, f looks at the selection. n adds an
-//! entity (N: under the selection), ctrl+d copies, del deletes, h hides,
-//! F2 names, + adds a component. ctrl+z / ctrl+y undo, redo; ctrl+s
-//! save, ctrl+shift+s save as, ctrl+o open; ctrl+q quit.
+//! gizmo; arrows and pgup/pgdn nudge (shift: a metre). p places the
+//! palette's choice, s scatters it (shift clears), t sculpts the ground
+//! (1–4 raise, lower, smooth, flatten), g paints it (1–4 layers); [ ] brush
+//! size, { } strength. Right drag orbits, middle pans, the wheel zooms, f
+//! looks at the selection. n adds an entity (N: under the selection),
+//! ctrl+d copies, del deletes, h hides, F2 names, + adds a component.
+//! ctrl+z / ctrl+y undo, redo; ctrl+s save, ctrl+shift+s save as, ctrl+o
+//! open; ctrl+q quit.
 
-use ae_editor::{EditInput, Editor, InScene, Scene};
-use aengine::gpu3d::Gpu3D;
+use std::path::Path;
+
+use ae_editor::{EditInput, Editor, InScene, PaletteItem, Scene};
+use aengine::gpu3d::{Gpu3D, MeshId};
 use aengine::prelude::*;
 use aengine::raster::glam::{Quat, Vec3};
-use aengine::raster::{Light, Material, Mesh, Style, SurfaceGlyphs};
+use aengine::raster::{GlyphSetId, Light, Material, Mesh, Splat, SplatLayer, Style, SurfaceGlyphs};
 use aengine::world::bevy_ecs::name::Name;
-use aengine::world::prelude::{LightSource, MeshDraw, draw_world};
-use aengine::world::{SceneRegistry, Sim, Transform};
+use aengine::world::bevy_ecs::prelude::{ChildOf, World};
+use aengine::world::prelude::{Environment, LightSource, MeshDraw, draw_world};
+use aengine::world::{SceneRegistry, Sim, TerrainPatch, Transform};
 
 struct App {
     sim: Sim,
@@ -32,18 +40,117 @@ struct App {
     style: Style,
 }
 
-/// What the starter scene is made of.
+/// What the starter scene and the palette are made of.
 #[derive(Clone, Copy)]
 struct Parts {
-    cube: aengine::gpu3d::MeshId,
-    ball: aengine::gpu3d::MeshId,
-    ground: aengine::gpu3d::MeshId,
-    pillar: aengine::gpu3d::MeshId,
-    ring: aengine::gpu3d::MeshId,
-    rock: aengine::gpu3d::MeshId,
-    grain: aengine::raster::GlyphSetId,
-    stones: aengine::raster::GlyphSetId,
-    letters: aengine::raster::GlyphSetId,
+    cube: MeshId,
+    ball: MeshId,
+    pillar: MeshId,
+    post: MeshId,
+    ring: MeshId,
+    rock: MeshId,
+    grain: GlyphSetId,
+    soil: GlyphSetId,
+    stones: GlyphSetId,
+    leaves: GlyphSetId,
+    letters: GlyphSetId,
+}
+
+fn mat(color: Vec3, set: GlyphSetId, size: f32) -> Material {
+    Material { glyphs: Some(SurfaceGlyphs::new(set, size)), ..Material::color(color) }
+}
+
+impl Parts {
+    /// Grass, dirt, rock and sand, painted.
+    fn ground(&self) -> Material {
+        Material {
+            glyphs: Some(SurfaceGlyphs::new(self.grain, 0.12)),
+            splat: Some(Splat::new(&[
+                // Dim green grass, bright warm dirt, cool grey rock, pale sand:
+                // apart in hue and brightness, so they part in letters too.
+                SplatLayer::new(self.grain, Vec3::new(0.16, 0.38, 0.12)),
+                SplatLayer::new(self.soil, Vec3::new(0.85, 0.5, 0.22)).gain(1.3),
+                SplatLayer::new(self.stones, Vec3::new(0.55, 0.6, 0.75)).gain(0.9),
+                SplatLayer::new(self.soil, Vec3::new(1.0, 0.92, 0.6)).gain(1.4),
+            ])),
+            ..Material::color(Vec3::ONE)
+        }
+    }
+
+    /// The palette: one-entity things and a few made of parts.
+    fn palette(&self, reg: &SceneRegistry) -> Vec<PaletteItem> {
+        let wood = mat(Vec3::new(0.62, 0.42, 0.22), self.letters, 0.1);
+        let bark = mat(Vec3::new(0.42, 0.28, 0.16), self.soil, 0.09);
+        let leaf = mat(Vec3::new(0.25, 0.62, 0.3), self.leaves, 0.09);
+        let stone = mat(Vec3::new(0.5, 0.5, 0.56), self.stones, 0.1);
+        let pale = mat(Vec3::new(0.78, 0.76, 0.7), self.stones, 0.1);
+        let item = |name: &str, build: &dyn Fn(&mut World) -> aengine::world::bevy_ecs::prelude::Entity| {
+            let mut w = World::new();
+            let e = build(&mut w);
+            PaletteItem::new(name, reg.capture(&w, &[e]))
+        };
+        let one = |name: &'static str, t: Transform, d: MeshDraw| {
+            item(name, &move |w: &mut World| w.spawn((t, Name::new(name), d)).id())
+        };
+        let p = *self;
+        vec![
+            one("crate", Transform::from_xyz(0.0, 0.5, 0.0), MeshDraw::new(p.cube, wood)),
+            one("boulder", Transform::from_xyz(0.0, 0.25, 0.0), MeshDraw::new(p.rock, stone)),
+            one(
+                "stone",
+                Transform::from_xyz(0.0, 0.08, 0.0).with_scale(Vec3::splat(0.3)),
+                MeshDraw::new(p.rock, stone),
+            ),
+            one(
+                "bush",
+                Transform::from_xyz(0.0, 0.3, 0.0).with_scale(Vec3::new(1.2, 0.8, 1.2)),
+                MeshDraw::new(p.ball, leaf),
+            ),
+            one("pillar", Transform::from_xyz(0.0, 1.0, 0.0), MeshDraw::new(p.pillar, pale)),
+            one(
+                "ring",
+                Transform::from_xyz(0.0, 0.6, 0.0),
+                MeshDraw::new(p.ring, mat(Vec3::new(0.85, 0.65, 0.3), p.letters, 0.08)),
+            ),
+            item("tree", &move |w: &mut World| {
+                let trunk =
+                    w.spawn((Transform::from_xyz(0.0, 0.9, 0.0), Name::new("tree"), MeshDraw::new(p.post, bark))).id();
+                w.spawn((
+                    Transform::from_xyz(0.0, 1.3, 0.0).with_scale(Vec3::new(2.0, 1.7, 2.0)),
+                    Name::new("crown"),
+                    MeshDraw::new(p.ball, leaf),
+                    ChildOf(trunk),
+                ));
+                trunk
+            }),
+            item("lamp post", &move |w: &mut World| {
+                let post = w
+                    .spawn((
+                        Transform::from_xyz(0.0, 0.9, 0.0),
+                        Name::new("lamp post"),
+                        MeshDraw::new(p.post, mat(Vec3::new(0.3, 0.3, 0.34), p.stones, 0.08)),
+                    ))
+                    .id();
+                w.spawn((
+                    Transform::from_xyz(0.0, 1.0, 0.0).with_scale(Vec3::splat(0.3)),
+                    Name::new("flame"),
+                    MeshDraw::new(
+                        p.ball,
+                        Material {
+                            emissive: Vec3::new(1.0, 0.7, 0.3),
+                            ..mat(Vec3::new(1.0, 0.8, 0.4), p.letters, 0.06)
+                        },
+                    ),
+                    LightSource::default(),
+                    ChildOf(post),
+                ));
+                post
+            }),
+            item("light", &|w: &mut World| {
+                w.spawn((Transform::from_xyz(0.0, 1.5, 0.0), Name::new("light"), LightSource::default())).id()
+            }),
+        ]
+    }
 }
 
 impl App {
@@ -54,12 +161,14 @@ impl App {
         let parts = Parts {
             cube: r.upload(&Mesh::cube(1.0)),
             ball: r.upload(&Mesh::sphere(0.5, 32, 16)),
-            ground: r.upload(&Mesh::plane(24.0, 24)),
             pillar: r.upload(&Mesh::cylinder(0.35, 2.0, 24)),
+            post: r.upload(&Mesh::cylinder(0.12, 1.8, 12)),
             ring: r.upload(&Mesh::torus(0.6, 0.18, 40, 16)),
             rock: r.upload(&Mesh::rock(0.6, 21)),
             grain: r.add_glyph_set_weighted(" .:-=+*#%@", 1.4)?,
+            soil: r.add_glyph_set_weighted(" .,'`:;-~=+*o%#", 1.2)?,
             stones: r.add_glyph_set_weighted(" .,:;-=+*%#&$@WMQB8", 1.5)?,
+            leaves: r.add_glyph_set_weighted(" .:*&%@", 1.3)?,
             letters: r.add_glyph_set_weighted(" .:-=+*xzcvunroaesdbpq08&$#@", 1.4)?,
         };
         let mut reg = SceneRegistry::new();
@@ -67,75 +176,88 @@ impl App {
         for (id, name) in [
             (p.cube, "cube"),
             (p.ball, "ball"),
-            (p.ground, "ground"),
             (p.pillar, "pillar"),
+            (p.post, "post"),
             (p.ring, "ring"),
             (p.rock, "rock"),
         ] {
             reg.name_mesh(id, name);
         }
-        for (id, name) in [(p.grain, "grain"), (p.stones, "stones"), (p.letters, "letters")] {
+        for (id, name) in
+            [(p.grain, "grain"), (p.soil, "soil"), (p.stones, "stones"), (p.leaves, "leaves"), (p.letters, "letters")]
+        {
             reg.name_glyph_set(id, name);
         }
         Ok((r, reg, parts))
     }
 
-    /// A ground, a few things on it, a sun and a lamp.
+    /// The prefab files in `dir` as palette items (those that load).
+    fn prefab_files(reg: &SceneRegistry, dir: &Path) -> Vec<PaletteItem> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|f| f.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "ron"))
+            .collect();
+        files.sort();
+        files
+            .into_iter()
+            .filter_map(|f| match reg.load_file(&f) {
+                Ok(prefab) => Some(PaletteItem::new(f.file_stem()?.to_string_lossy(), prefab)),
+                Err(e) => {
+                    eprintln!("ae_editor: {}: {e}", f.display());
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Rolling ground, painted, with a few things on it, a sun and a lamp.
     fn starter(&mut self, p: Parts) {
+        let mut ground = TerrainPatch::flat(28.0, 57, p.ground());
+        let n = ground.resolution as usize;
+        let step = ground.step();
+        for j in 0..n {
+            for i in 0..n {
+                let (x, z) = (i as f32 * step - 14.0, j as f32 * step - 14.0);
+                let hills = (x * 0.35).sin() * (z * 0.28).cos() * 0.5 + ((x + z) * 0.12).sin() * 0.6;
+                // Flat in the middle where things stand.
+                let k = ((x * x + z * z).sqrt() / 6.0).clamp(0.0, 1.0);
+                ground.heights[j * n + i] = hills * k * k;
+            }
+        }
+        // A dirt path through, rock on the far hills.
+        for k in 0..40 {
+            let t = k as f32 / 39.0;
+            ground.paint(-12.0 + 24.0 * t, (t * 5.0).sin() * 2.0 + 3.0, 1.3, 1, 0.9);
+        }
+        ground.paint(-9.0, -9.0, 4.0, 2, 1.0);
+        ground.paint(10.0, -8.0, 3.0, 3, 1.0);
         let w = &mut self.sim.world;
-        let mat = |color: Vec3, set, size: f32| Material {
-            glyphs: Some(SurfaceGlyphs::new(set, size)),
-            ..Material::color(color)
-        };
-        let mut put = |name: &str, t: Transform, extra: Option<MeshDraw>, light: Option<LightSource>| {
-            let mut e = w.spawn((t, Name::new(name.to_string()), InScene));
-            if let Some(m) = extra {
-                e.insert(m);
-            }
-            if let Some(l) = light {
-                e.insert(l);
-            }
-        };
-        put(
-            "ground",
+        let on = |x: f32, z: f32, lift: f32| Transform::from_xyz(x, ground.height_at(x, z) + lift, z);
+        let things = [
+            (
+                "crate",
+                on(-1.5, 0.0, 0.5).with_rotation(Quat::from_rotation_y(0.4)),
+                MeshDraw::new(p.cube, mat(Vec3::new(0.62, 0.42, 0.22), p.letters, 0.1)),
+            ),
+            ("ball", on(1.2, 0.8, 0.5), MeshDraw::new(p.ball, mat(Vec3::new(0.35, 0.55, 0.85), p.letters, 0.08))),
+            ("pillar", on(0.3, -1.8, 1.0), MeshDraw::new(p.pillar, mat(Vec3::new(0.78, 0.76, 0.7), p.stones, 0.1))),
+            ("boulder", on(2.6, -1.0, 0.25), MeshDraw::new(p.rock, mat(Vec3::new(0.5, 0.5, 0.56), p.stones, 0.1))),
+        ];
+        w.spawn((Transform::default(), Name::new("ground"), InScene, ground.clone()));
+        for (name, t, d) in things {
+            w.spawn((t, Name::new(name), InScene, d));
+        }
+        w.spawn((
             Transform::default(),
-            Some(MeshDraw::new(p.ground, mat(Vec3::new(0.25, 0.32, 0.18), p.grain, 0.12))),
-            None,
-        );
-        put(
-            "crate",
-            Transform::from_xyz(-1.5, 0.5, 0.0).with_rotation(Quat::from_rotation_y(0.4)),
-            Some(MeshDraw::new(p.cube, mat(Vec3::new(0.62, 0.42, 0.22), p.letters, 0.1))),
-            None,
-        );
-        put(
-            "ball",
-            Transform::from_xyz(1.2, 0.5, 0.8),
-            Some(MeshDraw::new(p.ball, mat(Vec3::new(0.35, 0.55, 0.85), p.letters, 0.08))),
-            None,
-        );
-        put(
-            "pillar",
-            Transform::from_xyz(0.3, 1.0, -1.8),
-            Some(MeshDraw::new(p.pillar, mat(Vec3::new(0.75, 0.74, 0.7), p.stones, 0.1))),
-            None,
-        );
-        put(
-            "rock",
-            Transform::from_xyz(2.6, 0.3, -1.0),
-            Some(MeshDraw::new(p.rock, mat(Vec3::new(0.45, 0.45, 0.5), p.stones, 0.1))),
-            None,
-        );
-        put(
-            "sun",
-            Transform::default(),
-            None,
-            Some(LightSource(Light::Directional {
-                dir: Vec3::new(-0.4, -1.0, -0.3),
-                color: Vec3::new(0.9, 0.85, 0.75),
-            })),
-        );
-        put("lamp", Transform::from_xyz(0.0, 1.6, 1.2), None, Some(LightSource::default()));
+            Name::new("sun"),
+            InScene,
+            LightSource(Light::Directional { dir: Vec3::new(-0.4, -1.0, -0.3), color: Vec3::new(0.9, 0.85, 0.75) }),
+        ));
+        w.spawn((Transform::from_xyz(0.0, 1.6, 1.2), Name::new("lamp"), InScene, LightSource::default()));
+        w.spawn((Transform::default(), Name::new("air"), InScene, Environment::default()));
     }
 }
 
@@ -155,6 +277,11 @@ impl Game for App {
         if self.gpu.is_none() && self.error.is_none() {
             match Self::setup(ctx) {
                 Ok((r, reg, parts)) => {
+                    let mut palette = parts.palette(&reg);
+                    let dir = self.file.as_ref().and_then(|f| Path::new(f).parent().map(Path::to_path_buf));
+                    let dir = dir.filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| ".".into()).join("prefabs");
+                    palette.extend(Self::prefab_files(&reg, &dir));
+                    self.ed.palette = palette;
                     self.gpu = Some((r, reg, parts));
                     let file = self.file.clone();
                     match file {
@@ -166,6 +293,8 @@ impl Game for App {
                         }
                         f => {
                             self.starter(parts);
+                            self.ed.orbit.distance = 15.0;
+                            self.ed.orbit.pitch = -0.65;
                             self.ed.path = f.map(Into::into);
                         }
                     }
@@ -186,10 +315,11 @@ impl Game for App {
         self.ed.orbit.apply(&mut r.camera);
         r.fine_letters = 2;
         r.fit_hybrid_in(view, (s.size().x, s.size().y), px);
-        r.ambient = Vec3::new(0.1, 0.11, 0.16);
+        let env = Environment::of(&mut self.sim.world).unwrap_or_default();
+        env.apply(r);
         r.lights.clear();
         r.time = self.sim.time().elapsed() as f32;
-        r.begin(Vec3::new(0.01, 0.012, 0.03));
+        r.begin(env.background);
         draw_world(&mut self.sim.world, r);
         match r.render_hybrid(s, &self.style) {
             Ok(layer) => ctx.set_backdrop(Some(layer)),

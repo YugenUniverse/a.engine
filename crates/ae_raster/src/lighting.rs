@@ -89,7 +89,7 @@ impl Shadow {
 }
 
 /// Distance fog: things fade toward `color` with distance from the camera.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Fog {
     pub color: Vec3,
     /// How fast it thickens (per world unit) after `start`.
