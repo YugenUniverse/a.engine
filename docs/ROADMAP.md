@@ -677,6 +677,29 @@ Plan:
   - Snapshots on workspace 99 showed the intro, being spotted, the lit lanterns and the open gate, and the area opened in ae_editor (107 entities).
 
 **M12: Performance, platforms and shipping**
+- **Opening phase: a full code review, from start to end** (asked for 2026-12-14). Before any optimizing, every line of the project is read. That is ~68k lines of Rust in 22 crates and tools, ~2.5k of WGSL shaders, 15 examples, the scripts and the docs.
+  - Order: the foundations first, since everything builds on them. Then up the stack:
+    - `ae_core`, `ae_font`, `ae_render`, `ae_app`;
+    - `ae_raster`, `ae_gpu3d` and its shaders;
+    - `ae_fx`, `ae_rogue`, `ae_io`, `ae_asset`;
+    - `ae_world`, `ae_physics`, `ae_nav`, `ae_ai`, `ae_audio`, `ae_ui`, `ae_story`, `ae_game`, `ae_script`;
+    - the tools (`ae_editor`, `ae_paint`, `ae_cli`), the examples, the facade.
+  - For each crate, read whole and checked for:
+    - **Correctness:** bugs, edge cases (empty, zero, huge, negative, NaN), off-by-ones, wrong math (matrices, colour spaces, time steps), and panics a game or a user's file can cause (`unwrap`, `expect`, indexing, overflow).
+    - **Soundness:** the one `unsafe` block (`ae_script`'s lent world), thread-locals, shared state, GPU resource lifetimes, and what happens on lost devices and resizes.
+    - **Errors:** failures reported, not swallowed; files that fail to load say why; nothing exits silently.
+    - **API:** consistent names, error types, builders and units (degrees or radians, metres, seconds) across crates written months apart; general and 3D-capable, as the roadmap asks; nothing public that shouldn't be.
+    - **Dead code and duplication:** leftovers from changed features; helpers copied between examples that belong in the engine; parallel implementations of one thing.
+    - **Tests:** paths with no test; tests that pass without checking what their name says; slow or flaky tests.
+    - **Shaders:** the CPU reference and the GPU path still agree; precision, division by zero, uniform layouts matching their Rust side.
+    - **Docs:** comments, crate docs, the README and this roadmap's claims checked against what the code does now.
+    - **Dependencies and build:** unused or duplicate crates, features turned on for nothing, build time and size (the build folder reached 28 GB, 2026-12-14).
+  - Out of it:
+    - A findings list in `docs/REVIEW.md`, each finding with a file and line, its severity (bug, risk, cleanup) and a concrete case.
+    - Fixes for every bug, each with a test that failed before.
+    - Larger reworks are sorted into this milestone's backlog, not done on the spot.
+    - Performance findings go to the backlog below.
+  - **Done when:** every crate is marked read in `REVIEW.md`; every bug found is fixed and tested; `cargo test --workspace`, the examples' tests and clippy are clean; and the examples still run and look the same in the window.
 - Profiling: a frame timeline overlay, `tracy` integration, GPU timings, a memory view.
 - Optimization backlog, collected during development (each with where it was measured):
   - Native 1080p at 60 fps for the M5 meadow (59 fps headless, 48–60 in the window, 8 figures): the items below.
@@ -718,6 +741,10 @@ Plan:
 - Multithreading: job system / `rayon` for simulation, culling and the CPU raster fallback.
 - Builds: Linux, Windows and macOS packaging; a WASM/WebGPU web build; game templates.
 - Docs: an API reference, a book-style tutorial that builds a small game, and the Lanterns source as a sample.
+- **Closing phase: the full code review again, from start to end.** After the optimizing, multithreading and packaging, before calling the engine shipped, the whole project is read once more, the same way and with the same checklist as the opening review.
+  - This time with special care for what M12 itself changed: fast paths that must give the same result as the slow ones (tested side by side), threads and shared data, budgets and fallbacks, and platform code paths (Windows, macOS, the web build) that the dev machine doesn't run.
+  - The opening review's findings are re-checked as fixed.
+  - **Done when:** `REVIEW.md` has a second pass marked complete for every crate, with no open bug; and every example runs on each platform it ships for.
 
 **M13: Beyond** (pick by need after the slice ships)
 - Rendering: screen-space ambient occlusion, volumetric light and god rays expressed in glyphs, water with reflections, GPU particles (fireflies, rain, embers by the thousand), glyph transitions (dissolve, scramble, typewriter).
