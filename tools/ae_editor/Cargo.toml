@@ -10,6 +10,4 @@ path = "src/main.rs"
 
 [dependencies]
 aengine = { path = "../.." }
-
-[dev-dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -649,6 +649,36 @@ impl Sheets {
     }
 }
 
+impl Crypt {
+    /// Redraws the goblins when their art file changes on disk.
+    fn watch_art(&mut self) {
+        use aengine::asset::{AssetEventKind, Assets};
+        let (assets, art) = self.art_watch.get_or_insert_with(|| {
+            let mut assets = Assets::new(&self.art_root).hot_reload(true);
+            let art = assets.load("art/goblin.aeg");
+            (assets, art)
+        });
+        for ev in assets.update() {
+            match ev.kind {
+                AssetEventKind::Reloaded if ev.is(*art) => {
+                    let Some(doc) = assets.get(*art) else { continue };
+                    let sheet = Arc::new(SpriteSheet::from_animation(&doc.animation(), pt(2, 2)));
+                    let w = &mut self.sim.world;
+                    let old = std::mem::replace(&mut w.resource_mut::<Sheets>().goblin, sheet.clone());
+                    for mut sprite in w.query::<&mut GridSprite>().iter_mut(w) {
+                        if Arc::ptr_eq(&sprite.sheet, &old) {
+                            sprite.sheet = sheet.clone();
+                        }
+                    }
+                    self.note = Some("goblin.aeg changed: the goblins are redrawn".into());
+                }
+                AssetEventKind::Failed(e) => self.note = Some(e),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// A sprite sheet from an `.aeg` in `assets/art`: a clip per tag, each
 /// frame its own time, its events sent as `SpriteEvent`s.
 fn art_file(name: &str, anchor: Point) -> SpriteSheet {
@@ -1057,6 +1087,11 @@ struct Crypt {
     /// what plays it (`None`: silent, as in tests).
     heard: Vec<Heard>,
     sound: Option<sound::CryptSound>,
+    /// The goblin's art file, watched: saved in ae_paint while the crypt
+    /// runs, the goblins change (made on the first update, not in tests).
+    art_watch: Option<(aengine::asset::Assets, aengine::asset::Handle<aengine::io::Document>)>,
+    /// Where that art lives (`assets`; tests use a copy).
+    art_root: std::path::PathBuf,
 }
 
 impl Crypt {
@@ -1093,6 +1128,8 @@ impl Crypt {
             drag: None,
             heard: Vec::new(),
             sound: None,
+            art_watch: None,
+            art_root: concat!(env!("CARGO_MANIFEST_DIR"), "/assets").into(),
         }
     }
 
@@ -1436,6 +1473,7 @@ fn direction(ctx: &Ctx) -> Option<Point> {
 impl Game for Crypt {
     fn update(&mut self, ctx: &mut Ctx) {
         let dt = ctx.dt();
+        self.watch_art();
         if ctx.pressed_any(&[Key::Char('q'), Key::Escape]) {
             ctx.quit();
         }
@@ -1987,6 +2025,48 @@ mod tests {
         c.sim.world.get_mut::<GridSprite>(goblin).unwrap().play_toward("attack", me_at - at);
         c.sim.world.get_mut::<GridSprite>(rat).unwrap().play_toward("attack", me_at - free[1]);
         frame(&mut c, View::Top, 13).save_png(format!("{dir}/crypt_strike.png")).unwrap();
+    }
+
+    #[test]
+    fn the_goblins_change_when_their_art_file_is_saved() {
+        let root = std::env::temp_dir().join(format!("crypt_art_{}", std::process::id()));
+        let file = root.join("art/goblin.aeg");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/art/goblin.aeg"), &file).unwrap();
+        let mut c = Crypt::new(7);
+        c.art_root = root.clone();
+        c.watch_art();
+        let goblin_idle = |c: &mut Crypt| {
+            let w = &mut c.sim.world;
+            let (_, sprite) = w.query::<(&Monster, &GridSprite)>().iter(w).find(|(m, _)| m.name == "goblin").unwrap();
+            sprite.sheet.clips["idle"].frames[0].to_text()
+        };
+        assert!(goblin_idle(&mut c).contains('ö'));
+
+        // Saved in ae_paint: the head redrawn.
+        let mut doc = aengine::io::load(&file).unwrap();
+        for g in doc.frames.iter_mut().flat_map(|f| f.layers.iter_mut()) {
+            for y in 0..g.size().y {
+                for x in 0..g.size().x {
+                    if let Some(cell) = g.get_mut(pt(x, y))
+                        && cell.glyph == 'ö'
+                    {
+                        cell.glyph = 'Ö';
+                    }
+                }
+            }
+        }
+        aengine::io::save(&doc, &file).unwrap();
+        let f = std::fs::File::options().write(true).open(&file).unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3)).unwrap();
+        let start = std::time::Instant::now();
+        while c.note.is_none() && start.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            c.watch_art();
+        }
+        assert_eq!(c.note.as_deref(), Some("goblin.aeg changed: the goblins are redrawn"));
+        assert!(goblin_idle(&mut c).contains('Ö'), "{}", goblin_idle(&mut c));
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// Grid view: the player, lit floor around it, unseen parts blank.

@@ -101,7 +101,11 @@ pub fn draw(ed: &Editor, s: &mut Scene, l: &Layout, g: &mut Grid) {
             continue;
         }
         let w = &*s.world;
-        let (glyph, color) = if w.get::<LightSource>(e).is_some() {
+        let (glyph, color) = if w.get::<aengine::world::CameraKey>(e).is_some() {
+            ('♦', rgb(200, 140, 255))
+        } else if w.get::<aengine::world::CameraTrack>(e).is_some() {
+            continue;
+        } else if w.get::<LightSource>(e).is_some() {
             ('☼', rgb(255, 220, 120))
         } else if w.get::<MeshDraw>(e).is_none() && w.get::<ModelDraw>(e).is_none() {
             ('○', rgb(150, 160, 190))

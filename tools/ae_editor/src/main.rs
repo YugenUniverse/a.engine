@@ -21,6 +21,11 @@
 
 use std::path::Path;
 
+use aengine::world::Time;
+use aengine::world::bevy_ecs;
+use aengine::world::bevy_ecs::prelude::{Component, Query, Res};
+use serde::{Deserialize, Serialize};
+
 use ae_editor::{EditInput, Editor, InScene, PaletteItem, Scene};
 use aengine::gpu3d::{Gpu3D, MeshId};
 use aengine::prelude::*;
@@ -29,7 +34,53 @@ use aengine::raster::{GlyphSetId, Light, Material, Mesh, Splat, SplatLayer, Styl
 use aengine::world::bevy_ecs::name::Name;
 use aengine::world::bevy_ecs::prelude::{ChildOf, World};
 use aengine::world::prelude::{Environment, LightSource, MeshDraw, draw_world};
-use aengine::world::{SceneRegistry, Sim, TerrainPatch, Transform};
+use aengine::world::{CameraKey, CameraTrack, SceneRegistry, Sim, TerrainPatch, Transform};
+
+/// Turns about its own up axis (degrees a second). Runs while playing.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Spin {
+    speed: f32,
+}
+
+impl Default for Spin {
+    fn default() -> Self {
+        Self { speed: 90.0 }
+    }
+}
+
+/// Floats up and down `height` metres, `speed` times a second, about
+/// where it stood when play began.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Bob {
+    height: f32,
+    speed: f32,
+    #[serde(skip)]
+    base: Option<f32>,
+}
+
+impl Default for Bob {
+    fn default() -> Self {
+        Self { height: 0.25, speed: 0.5, base: None }
+    }
+}
+
+fn spin(time: Res<Time>, mut q: Query<(&Spin, &mut Transform)>) {
+    for (s, mut t) in &mut q {
+        t.rotate_local_y(s.speed.to_radians() * time.delta());
+    }
+}
+
+fn bob(time: Res<Time>, mut q: Query<(&mut Bob, &mut Transform)>) {
+    for (mut b, mut t) in &mut q {
+        let base = *b.base.get_or_insert(t.translation.y);
+        t.translation.y = base + b.height * (time.elapsed() as f32 * b.speed * std::f32::consts::TAU).sin();
+    }
+}
+
+/// A file and when it last changed.
+type Stamp = (std::path::PathBuf, Option<std::time::SystemTime>);
 
 struct App {
     sim: Sim,
@@ -38,6 +89,10 @@ struct App {
     file: Option<String>,
     error: Option<String>,
     style: Style,
+    /// The prefab files' folder, what was in it (names and times), and how
+    /// many palette items come before them (the engine's parts).
+    prefabs: Option<(std::path::PathBuf, Vec<Stamp>, usize)>,
+    scan: f32,
 }
 
 /// What the starter scene and the palette are made of.
@@ -107,11 +162,16 @@ impl Parts {
                 MeshDraw::new(p.ball, leaf),
             ),
             one("pillar", Transform::from_xyz(0.0, 1.0, 0.0), MeshDraw::new(p.pillar, pale)),
-            one(
-                "ring",
-                Transform::from_xyz(0.0, 0.6, 0.0),
-                MeshDraw::new(p.ring, mat(Vec3::new(0.85, 0.65, 0.3), p.letters, 0.08)),
-            ),
+            item("ring", &move |w: &mut World| {
+                w.spawn((
+                    Transform::from_xyz(0.0, 0.8, 0.0),
+                    Name::new("ring"),
+                    MeshDraw::new(p.ring, mat(Vec3::new(0.85, 0.65, 0.3), p.letters, 0.08)),
+                    Spin::default(),
+                    Bob::default(),
+                ))
+                .id()
+            }),
             item("tree", &move |w: &mut World| {
                 let trunk =
                     w.spawn((Transform::from_xyz(0.0, 0.9, 0.0), Name::new("tree"), MeshDraw::new(p.post, bark))).id();
@@ -172,6 +232,7 @@ impl App {
             letters: r.add_glyph_set_weighted(" .:-=+*xzcvunroaesdbpq08&$#@", 1.4)?,
         };
         let mut reg = SceneRegistry::new();
+        reg.register_default::<Spin>("Spin").register_default::<Bob>("Bob");
         let p = parts;
         for (id, name) in [
             (p.cube, "cube"),
@@ -189,6 +250,40 @@ impl App {
             reg.name_glyph_set(id, name);
         }
         Ok((r, reg, parts))
+    }
+
+    /// Reads the prefab files again when they change (every second).
+    fn rescan_prefabs(&mut self, dt: f32) {
+        self.scan -= dt;
+        let (Some((dir, seen, parts)), Some((_, reg, _))) = (&mut self.prefabs, &self.gpu) else { return };
+        if self.scan > 0.0 {
+            return;
+        }
+        self.scan = 1.0;
+        let mut now: Vec<_> = std::fs::read_dir(&*dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|f| f.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "ron"))
+            .map(|p| {
+                let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+                (p, t)
+            })
+            .collect();
+        now.sort();
+        if now == *seen {
+            return;
+        }
+        let first = seen.is_empty();
+        *seen = now;
+        let chosen = self.ed.chosen.and_then(|i| self.ed.palette.get(i)).map(|p| p.name.clone());
+        self.ed.palette.truncate(*parts);
+        self.ed.palette.extend(Self::prefab_files(reg, dir));
+        self.ed.chosen = chosen.and_then(|n| self.ed.palette.iter().position(|p| p.name == n));
+        if !first {
+            self.ed.say(format!("{}: the palette read again", dir.display()));
+        }
     }
 
     /// The prefab files in `dir` as palette items (those that load).
@@ -258,6 +353,16 @@ impl App {
         ));
         w.spawn((Transform::from_xyz(0.0, 1.6, 1.2), Name::new("lamp"), InScene, LightSource::default()));
         w.spawn((Transform::default(), Name::new("air"), InScene, Environment::default()));
+        // A slow fly-around (select it, v plays it).
+        let track =
+            w.spawn((Transform::default(), Name::new("fly-around"), InScene, CameraTrack { looped: Some(3.0) })).id();
+        for i in 0..4 {
+            let a = i as f32 * std::f32::consts::FRAC_PI_2 + 0.6;
+            let at = Vec3::new(a.sin() * 11.0, 4.5 + i as f32 % 2.0, a.cos() * 11.0);
+            let cam = aengine::raster::Camera3D::looking_at(at, Vec3::new(0.0, 0.5, 0.0), 55.0);
+            let (key, t) = CameraKey::from_camera(&cam, i as f32 * 3.0, at.length());
+            w.spawn((t, key, Name::new(format!("key {}", i + 1)), ChildOf(track)));
+        }
     }
 }
 
@@ -269,7 +374,13 @@ impl Game for App {
         if ctrl_q || ctx.events().iter().any(|e| matches!(e, Event::Quit)) {
             ctx.quit();
         }
-        self.sim.frame(ctx.dt());
+        // The scene runs only while playing; editing, it holds still.
+        if self.ed.playing() {
+            self.sim.frame(ctx.dt());
+        } else {
+            self.sim.propagate();
+        }
+        self.rescan_prefabs(ctx.dt());
     }
 
     fn draw(&mut self, ctx: &Ctx, s: &mut Grid) {
@@ -277,10 +388,10 @@ impl Game for App {
         if self.gpu.is_none() && self.error.is_none() {
             match Self::setup(ctx) {
                 Ok((r, reg, parts)) => {
-                    let mut palette = parts.palette(&reg);
+                    let palette = parts.palette(&reg);
                     let dir = self.file.as_ref().and_then(|f| Path::new(f).parent().map(Path::to_path_buf));
                     let dir = dir.filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| ".".into()).join("prefabs");
-                    palette.extend(Self::prefab_files(&reg, &dir));
+                    self.prefabs = Some((dir, Vec::new(), palette.len()));
                     self.ed.palette = palette;
                     self.gpu = Some((r, reg, parts));
                     let file = self.file.clone();
@@ -337,6 +448,7 @@ fn main() -> std::io::Result<()> {
     let file = std::env::args().skip(1).find(|a| !a.starts_with("--"));
     let mut sim = Sim::new();
     sim.add_animation();
+    sim.add_update((spin, bob));
     let config = Config {
         title: "ae_editor".into(),
         cols: 160,
@@ -346,5 +458,5 @@ fn main() -> std::io::Result<()> {
         ..Default::default()
     };
     let style = Style { exposure: 0.6, auto_exposure: Some(Default::default()), ..Style::letters() };
-    aengine::run(config, App { sim, ed: Editor::new(), gpu: None, file, error: None, style })
+    aengine::run(config, App { sim, ed: Editor::new(), gpu: None, file, error: None, style, prefabs: None, scan: 0.0 })
 }

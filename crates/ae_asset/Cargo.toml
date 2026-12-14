@@ -5,5 +5,6 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+ae_io = { path = "../ae_io" }
 ae_raster = { path = "../ae_raster" }
 gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names", "KHR_materials_unlit"] }

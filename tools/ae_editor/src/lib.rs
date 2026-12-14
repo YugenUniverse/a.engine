@@ -32,6 +32,7 @@ mod build;
 mod gizmo;
 mod hierarchy;
 mod inspector;
+mod play;
 mod view;
 
 pub use build::{Brush, PaletteItem, Sculpt, ground_height, ground_hit};
@@ -194,6 +195,12 @@ pub struct Editor {
     pub brush: Brush,
     rng: Rng,
     dt: f32,
+    play: Option<play::Snapshot>,
+    /// A camera track playing in the view, and where on it.
+    preview: Option<(Entity, f32)>,
+    /// The scene file and its time when last read or written.
+    watched: Option<(PathBuf, Option<std::time::SystemTime>)>,
+    watch_timer: f32,
     palette_state: build::PaletteState,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
@@ -232,6 +239,10 @@ impl Editor {
             brush: Brush::default(),
             rng: Rng::new(0xed17),
             dt: 1.0 / 60.0,
+            play: None,
+            preview: None,
+            watched: None,
+            watch_timer: 0.0,
             palette_state: build::PaletteState::default(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -495,6 +506,7 @@ impl Editor {
                 self.say(format!("saved {} ({} entities)", path.display(), prefab.len()));
                 self.path = Some(path);
                 self.dirty = false;
+                self.remember_file();
                 true
             }
             Err(e) => {
@@ -536,6 +548,7 @@ impl Editor {
         self.dirty = false;
         self.say(format!("opened {} ({} entities)", path.display(), prefab.len()));
         self.path = Some(path);
+        self.remember_file();
         true
     }
 
@@ -578,7 +591,8 @@ impl Editor {
             inspector::typed(self, s, input);
         }
         self.mouse_input(s, input, &layout);
-        if self.drive_camera {
+        self.watch_file(s, dt);
+        if !self.preview_step(s, dt) && self.drive_camera {
             self.orbit.apply(s.camera);
         }
         view::draw(self, s, &layout, screen);
@@ -599,6 +613,7 @@ impl Editor {
                     }
                     's' => self.save(s),
                     'o' => self.dialog = Some(Dialog::Open { path: String::new() }),
+                    'r' => self.reload(s),
                     'd' => self.duplicate(s),
                     _ => {}
                 },
@@ -632,6 +647,12 @@ impl Editor {
                     'a' => self.show_all = !self.show_all,
                     'f' => self.frame_selected(s),
                     '+' => self.open_add(s),
+                    'c' => {
+                        self.add_camera_key(s);
+                    }
+                    'C' => self.retake_camera_key(s),
+                    'l' => self.look_through_key(s),
+                    'v' => self.toggle_preview(s),
                     _ => {}
                 },
                 Key::F(2) => {
@@ -641,6 +662,9 @@ impl Editor {
                     }
                 }
                 Key::Delete => self.delete(s),
+                Key::F(5) if self.playing() => self.stop(s),
+                Key::F(5) => self.play(s),
+                Key::Escape if self.preview.is_some() => self.preview = None,
                 Key::Escape => self.selected = None,
                 Key::Left | Key::Right | Key::Up | Key::Down | Key::PageUp | Key::PageDown => {
                     let step = if shift { 1.0 } else { 0.1 };

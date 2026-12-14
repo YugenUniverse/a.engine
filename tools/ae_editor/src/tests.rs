@@ -2,8 +2,8 @@ use super::*;
 use aengine::gpu3d::MeshId;
 use aengine::raster::Material;
 use aengine::raster::glam::Vec3;
-use aengine::world::TerrainPatch;
 use aengine::world::prelude::{LightSource, MeshDraw};
+use aengine::world::{CameraKey, CameraTrack, TerrainPatch};
 use serde::{Deserialize, Serialize};
 
 const SIZE: (i32, i32) = (120, 40);
@@ -651,4 +651,135 @@ fn scattering_strews_things_apart_and_clears_them() {
     assert_eq!(Editor::roots(&mut b.world).len(), roots, "the whole stroke, group and all, undone");
     b.ctrl('y');
     assert_eq!(Editor::roots(&mut b.world).len(), roots + 1);
+}
+
+#[test]
+fn play_then_stop_brings_the_scene_back() {
+    let mut b = Bench::new();
+    // An edit before play stays undoable after.
+    b.ed.selected = Some(b.crate_);
+    b.key(Key::PageUp, Mods::empty());
+    b.key(Key::F(5), Mods::empty());
+    assert!(b.ed.playing());
+    assert!(b.find(b.layout().top, "playing").is_some());
+
+    // The game moves things, removes the ball; an edit is made while playing.
+    b.world.get_mut::<Transform>(b.crate_).unwrap().translation.x = 9.0;
+    let ball = b.world.query::<(Entity, &Name)>().iter(&b.world).find(|(_, n)| n.as_str() == "ball").unwrap().0;
+    b.world.despawn(ball);
+    b.world.get_mut::<Lantern>(b.crate_).unwrap().lit = true;
+    b.ed.selected = Some(b.lamp);
+    b.key(Key::Delete, Mods::empty());
+    b.world.spawn((Transform::default(), Name::new("spark"), InScene));
+
+    b.key(Key::F(5), Mods::empty());
+    assert!(!b.ed.playing());
+    let names: Vec<String> =
+        Editor::roots(&mut b.world).into_iter().map(|e| b.world.get::<Name>(e).unwrap().as_str().to_string()).collect();
+    assert_eq!(names, ["crate", "ball"], "as it was");
+    let crate_ = b.ed.selected.unwrap();
+    assert_eq!(b.world.get::<Name>(crate_).unwrap().as_str(), "crate", "the selection carried over");
+    assert!((b.t(crate_).translation.y - 0.1).abs() < 1e-5 && b.t(crate_).translation.x == 0.0);
+    assert!(!b.world.get::<Lantern>(crate_).unwrap().lit);
+    assert_eq!(children(&b.world, crate_).len(), 1, "the lamp is back");
+    assert!(b.world.get_entity(b.outsider).is_ok(), "the game's own entity untouched");
+    b.ctrl('z');
+    assert_eq!(b.t(crate_).translation.y, 0.0, "the edit from before play undoes on the entity brought back");
+    b.ctrl('z');
+    assert_eq!(b.ed.message(), Some("nothing to undo"), "edits made while playing went with it");
+}
+
+#[test]
+fn camera_keys_are_taken_from_the_view_and_played() {
+    let mut b = Bench::new();
+    b.ed.orbit = Orbit { distance: 6.0, yaw: 0.3, pitch: -0.3, ..Orbit::default() };
+    b.step(vec![]);
+    b.type_text("c");
+    let k1 = b.ed.selected.unwrap();
+    let track = b.world.get::<ChildOf>(k1).unwrap().parent();
+    assert!(b.world.get::<CameraTrack>(track).is_some() && b.world.get::<InScene>(track).is_some());
+    let first_view = b.camera;
+    b.ed.orbit = Orbit { distance: 9.0, yaw: -1.2, pitch: -0.6, ..Orbit::default() };
+    b.step(vec![]);
+    b.type_text("c");
+    let k2 = b.ed.selected.unwrap();
+    assert_eq!(b.world.get::<ChildOf>(k2).unwrap().parent(), track, "on the same track");
+    assert_eq!(b.world.get::<CameraKey>(k2).unwrap().time, 2.0);
+    assert!(b.find(b.layout().hierarchy, "key 2").is_some());
+
+    // Preview: the camera runs the track, from the first view to the last.
+    b.type_text("v");
+    let at_start = b.camera;
+    assert!(
+        at_start.position.distance(first_view.position) < 1e-3,
+        "{:?} {:?}",
+        at_start.position,
+        first_view.position
+    );
+    assert!(b.find(b.layout().top, "track").is_some());
+    for _ in 0..60 {
+        b.step(vec![]);
+    }
+    assert!(b.camera.position.distance(first_view.position) > 0.5, "moving");
+    for _ in 0..80 {
+        b.step(vec![]);
+    }
+    assert_eq!(b.ed.preview_time(), None, "done at the end");
+
+    // Look through the first key: the view it took.
+    b.ed.selected = Some(k1);
+    b.type_text("l");
+    b.step(vec![]);
+    assert!(b.camera.position.distance(first_view.position) < 1e-3);
+    assert!(b.camera.forward().dot(first_view.forward()) > 0.9999);
+
+    // Retake key 2 from here; undo puts it back.
+    let before = b.t(k2);
+    b.ed.selected = Some(k2);
+    b.type_text("C");
+    assert!(b.t(k2).translation.distance(first_view.position) < 1e-3);
+    assert_eq!(b.world.get::<CameraKey>(k2).unwrap().time, 2.0, "its time kept");
+    b.ctrl('z');
+    assert_eq!(b.t(k2), before);
+    // Undo the keys: the second, then the first with its new track.
+    b.ctrl('z');
+    b.ctrl('z');
+    assert!(b.world.get_entity(track).is_err());
+}
+
+#[test]
+fn the_scene_file_opens_again_when_it_changes_on_disk() {
+    let mut b = Bench::new();
+    let path = std::env::temp_dir().join(format!("ae_editor_watch_{}.ron", std::process::id()));
+    assert!(b.with(|ed, s| ed.save_to(s, path.clone())));
+    let wait = |b: &mut Bench| {
+        for _ in 0..40 {
+            b.step(vec![]);
+        }
+    };
+    let touch = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+    };
+    // Changed elsewhere (a text editor, a script): opened again.
+    let text = std::fs::read_to_string(&path).unwrap();
+    touch(&text.replace("\"ball\"", "\"globe\""));
+    b.ed.selected = Some(b.crate_);
+    wait(&mut b);
+    assert!(b.ed.message().is_some_and(|m| m.contains("reloaded")), "{:?}", b.ed.message());
+    let names: Vec<String> =
+        Editor::roots(&mut b.world).into_iter().map(|e| b.world.get::<Name>(e).unwrap().as_str().to_string()).collect();
+    assert_eq!(names, ["crate", "globe"]);
+    assert_eq!(b.world.get::<Name>(b.ed.selected.unwrap()).unwrap().as_str(), "crate", "still selected");
+
+    // Changed here too: it asks.
+    b.ed.dirty = true;
+    touch(&text);
+    wait(&mut b);
+    assert!(b.ed.message().is_some_and(|m| m.contains("ctrl+r")), "{:?}", b.ed.message());
+    assert!(b.find(b.layout().hierarchy, "globe").is_some(), "not yet");
+    b.ctrl('r');
+    assert!(b.find(b.layout().hierarchy, "ball").is_some());
+    std::fs::remove_file(&path).ok();
 }

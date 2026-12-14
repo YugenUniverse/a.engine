@@ -26,6 +26,7 @@
 //! assert!((at - Vec3::new(0.5, 1.0, 0.0)).length() < 0.02);
 //! ```
 
+pub mod camera_track;
 pub mod grid;
 pub mod grid_art;
 pub mod ground;
@@ -41,6 +42,7 @@ mod transform;
 pub use ae_raster::glam;
 pub use ae_raster::serde;
 pub use bevy_ecs;
+pub use camera_track::{CameraKey, CameraTrack};
 pub use grid::{
     BlocksMove, BlocksSight, GridGlyph, GridIndex, GridLight, GridLighting, GridMap, GridParticles, GridPos, GridSpace,
     GridStyle, Tile, Viewer, draw_grid, passable,

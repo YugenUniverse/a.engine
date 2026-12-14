@@ -8,8 +8,8 @@
 //! reloaded model or texture to the GPU when you see one). A reload that
 //! fails (a file caught half-saved, a typo) keeps the last good version.
 //!
-//! Models (`.glb`, `.gltf`), textures (PNG, JPEG, GIF, BMP), text and raw
-//! bytes load out of the box; implement [`Asset`] for more.
+//! Models (`.glb`, `.gltf`), textures (PNG, JPEG, GIF, BMP), ASCII art
+//! (`ae_io::Document`), text and raw bytes load out of the box; implement [`Asset`] for more.
 //!
 //! ```no_run
 //! use ae_asset::{Assets, Model};
@@ -49,6 +49,14 @@ impl Asset for Model {
 impl Asset for Texture {
     fn load(path: &Path) -> Result<Self, String> {
         Texture::load(&path.to_string_lossy())
+    }
+}
+
+/// ASCII art in any format `ae_io` reads (`.aeg`, `.xp`, `.ans`, `.txt`):
+/// edit it in ae_paint while the game runs and see it change.
+impl Asset for ae_io::Document {
+    fn load(path: &Path) -> Result<Self, String> {
+        ae_io::load(path).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 

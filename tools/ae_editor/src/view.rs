@@ -70,7 +70,12 @@ pub fn draw(ed: &Editor, s: &mut Scene, l: &Layout, g: &mut Grid) {
         let p = g.print(pt(x, 0), &format!(" {key} {label} "), fg, bg);
         x = p.x + 1;
     }
-    let keys = "ctrl+s save · ctrl+o open · ctrl+z undo ";
+    if ed.playing() {
+        x = g.print(pt(x, 0), " ▶ playing · F5 stops ", t.bg, rgb(120, 220, 120)).x + 1;
+    } else if let Some(time) = ed.preview_time() {
+        x = g.print(pt(x, 0), &format!(" ▶ track {time:.1} s · v stops "), t.bg, rgb(200, 140, 255)).x + 1;
+    }
+    let keys = "F5 play · ctrl+s save · ctrl+z undo ";
     let kx = l.top.right() - keys.chars().count() as i32;
     if kx > x + 2 {
         g.print(pt(kx, 0), keys, t.dim, t.focus_bg);
@@ -78,6 +83,7 @@ pub fn draw(ed: &Editor, s: &mut Scene, l: &Layout, g: &mut Grid) {
     hierarchy::draw(ed, s, l, g);
     crate::build::draw_palette(ed, l, g);
     inspector::draw(ed, s, l, g);
+    crate::play::draw_tracks(ed, s, l, g);
     gizmo::draw(ed, s, l, g);
     crate::build::draw_brush(ed, s, l, g);
     // Status.

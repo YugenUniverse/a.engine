@@ -46,6 +46,7 @@ dependencies = [
 name = "ae_asset"
 version = "0.1.0"
 dependencies = [
+ "ae_io",
  "ae_raster",
  "gltf",
 ]

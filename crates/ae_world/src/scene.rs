@@ -105,6 +105,8 @@ impl SceneRegistry {
         r.register_default::<crate::ground::OnGround>("OnGround");
         r.register_default::<crate::ground::TerrainPatch>("TerrainPatch");
         r.register_default::<crate::render::Environment>("Environment");
+        r.register_default::<crate::camera_track::CameraTrack>("CameraTrack");
+        r.register_default::<crate::camera_track::CameraKey>("CameraKey");
         r.register_default::<crate::grid::GridPos>("GridPos");
         r.register::<crate::grid::GridGlyph>("GridGlyph");
         r.register_default::<crate::grid::BlocksMove>("BlocksMove");

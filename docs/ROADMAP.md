@@ -613,6 +613,16 @@ Plan:
   - The inspector edits lights and materials live, with a colour swatch on colour rows. It folds long lists (a patch's heights), which can still be typed whole as RON.
   - The standalone starter scene is a 28 m patch of rolling ground with a dirt path, rock and sand painted on it. Its four layers differ in hue and brightness, so they part in letters too.
   - 3 more editor tests (place, sculpt and paint, scatter and clear) and a terrain patch test.
+- ✅ Part 3 (2026-12-14), play and reload:
+  - Play in the editor: F5 keeps the scene as it is (a prefab and its entities in order) and the game's systems run on it (the host runs them while `Editor::playing`). F5 again brings the scene back as it was. What play changed, and edits made while playing, go; undo goes on from before play, on the entities brought back (old ids map to new). The top bar says it's playing. In the standalone editor the scene holds still while editing; `Spin` and `Bob` (the palette's ring has both) show play.
+  - Camera tracks (ae_world `CameraTrack`, `CameraKey`): a track entity with key entities under it, each key a pose (its transform) at a time, with a lens (fov, roll) and a focus distance. `CameraTrack::path` makes the `CameraPath` a game plays (an intro, a cutscene). They're entities, so gizmos move keys, the inspector times them, and undo and saving work as for anything.
+    - In the editor, `c` takes a key from the view (onto the selected track, 2 s after its last key, or onto a new track) and shift+`C` retakes the selected key. `l` looks through a key; `v` plays the track in the view (the top bar shows the time; `v` or Escape stops).
+    - Tracks draw as dotted curves, with a × where each key looks. The standalone starter scene has a looped fly-around.
+  - Hot reload:
+    - The scene file opens again when it changes on disk (checked twice a second), keeping the selection by name. If it was changed here too, or while playing, the editor says so, and ctrl+r opens it.
+    - The standalone palette reads its `prefabs` folder again when a file there changes.
+    - Art: `ae_asset` loads `ae_io::Document`s (`.aeg`, `.xp`, `.ans`, `.txt`), hot reload included. The crypt watches `goblin.aeg`: save it in ae_paint while the crypt runs and the goblins are redrawn. Scripts come with part 4.
+  - 3 more editor tests (play and stop, camera keys taken, previewed, looked through, retaken and undone; the scene file reloaded or asked about), a camera track test, and a crypt test of the art reloading (on a copy).
 
 **M12: Performance, platforms and shipping**
 - Profiling: a frame timeline overlay, `tracy` integration, GPU timings, a memory view.
