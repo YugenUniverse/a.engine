@@ -1,0 +1,13 @@
+[package]
+name = "ae_io"
+description = "a.engine art files: the native .aeg (layers, frames, tags, events), REXPaint .xp, ANSI art (.ans, CP437 and truecolor, SAUCE), text, PNG and GIF"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ae_core = { path = "../ae_core" }
+ae_font = { path = "../ae_font" }
+flate2 = "1.1.11"
+gif = "0.14.2"
+ron = "0.12"
+serde = { version = "1.0.230", features = ["derive"] }

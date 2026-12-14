@@ -33,8 +33,8 @@ use aengine::raster::{Fog, GlyphMapping, GlyphSetId, Light, Material, Mesh, Orbi
 use aengine::rogue::mapgen;
 use aengine::rogue::{DijkstraMap, Moves};
 use aengine::world::prelude::{
-    Animator, Clip, Commands, GridArt, GridSlide, GridSprite, Has, IntoScheduleConfigs, ModelDraw, SpriteSheet,
-    TileSpot, Time, art, art_bg, draw_grid_art,
+    Animator, Clip, Commands, GridArt, GridSlide, GridSprite, Has, IntoScheduleConfigs, ModelDraw, SpriteEvent,
+    SpriteSheet, TileSpot, Time, art, art_bg, draw_grid_art,
 };
 use aengine::world::prelude::{
     BlocksMove, ChildOf, Component, Entity, GridGlyph, GridIndex, GridLight, GridLighting, GridMap, GridParticles,
@@ -192,15 +192,48 @@ struct Log(MessageLog);
 /// What happened this turn, for the sound (`sound::CryptSound` plays it).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Heard {
-    Step { at: Point, water: bool },
-    Hit { at: Point, dead: bool, rat: bool },
-    Bite { at: Point, rat: bool },
-    Gold { at: Point },
+    Step {
+        at: Point,
+        water: bool,
+    },
+    Hit {
+        at: Point,
+        dead: bool,
+        rat: bool,
+    },
+    Bite {
+        at: Point,
+        rat: bool,
+    },
+    Gold {
+        at: Point,
+    },
     Died,
+    /// A sprite's animation event: a goblin's footfall, its club swung.
+    Patter {
+        at: Point,
+    },
+    Swing {
+        at: Point,
+    },
 }
 
 #[derive(Resource, Default)]
 struct HeardThisTurn(Vec<Heard>);
+
+/// The sprites' animation events, as heard (in real time, between turns).
+fn hear_sprites(
+    mut events: aengine::world::bevy_ecs::prelude::MessageReader<SpriteEvent>,
+    mut heard: ResMut<HeardThisTurn>,
+) {
+    for e in events.read() {
+        match e.name.as_str() {
+            "step" => heard.0.push(Heard::Patter { at: e.at }),
+            "swing" => heard.0.push(Heard::Swing { at: e.at }),
+            _ => {}
+        }
+    }
+}
 
 #[derive(Resource, Default)]
 struct Score {
@@ -583,40 +616,10 @@ impl Sheets {
         );
         let hero = SpriteSheet::new().with("idle", idle).with("walk", walk).with("attack", attack);
 
-        // Goblin: g skin, y eyes, v vest, c club.
-        let gob_pal = [
-            ('g', rgb(110, 190, 80)),
-            ('y', rgb(255, 220, 60)),
-            ('v', rgb(120, 80, 45)),
-            ('c', rgb(160, 120, 70)),
-            ('d', rgb(40, 60, 30)),
-        ];
-        let gob = |rows: [&str; 3], keys: [&str; 3]| art_bg(&rows, &keys, &[" ggg ", " vv  ", ""], &gob_pal);
-        let gob_idle = Clip::new(
-            vec![
-                gob([" ◣ö◢ ", "╱▓▓╲ ", " ╯╰  "], [" gyg ", "gvvg ", " gg  "]),
-                gob([" ◣ö◢ ", "╱▓▓╲ ", " ╯ ╰ "], [" gyg ", "gvvg ", " g g "]),
-            ],
-            2.0,
-            pt(2, 2),
-        );
-        let gob_walk = Clip::new(
-            vec![
-                gob([" ◣ö◢ ", "╱▓▓╲ ", "╱  ╲ "], [" gyg ", "gvvg ", "g  g "]),
-                gob([" ◣ö◢ ", "╱▓▓╲ ", " ╯╰  "], [" gyg ", "gvvg ", " gg  "]),
-            ],
-            8.0,
-            pt(2, 2),
-        );
-        let gob_attack = Clip::new(
-            vec![
-                gob([" ◣ö◢╻", "╱▓▓╲┃", " ╯╰  "], [" gygc", "gvvgc", " gg  "]),
-                gob([" ◣ö◢ ", "╱▓▓━━", " ╯╰  "], [" gyg ", "gvvcc", " gg  "]),
-            ],
-            6.0,
-            pt(2, 2),
-        );
-        let goblin = SpriteSheet::new().with("idle", gob_idle).with("walk", gob_walk).with("attack", gob_attack);
+        // Goblin: drawn in ae_paint (`assets/art/goblin.aeg`: a body and a
+        // club layer, tags idle / walk / attack, "step" and "swing" events
+        // the sound hears).
+        let goblin = art_file("goblin", pt(2, 2));
 
         // Rat: f fur, e eye, p pink tail.
         let rat_pal = [('f', rgb(150, 115, 90)), ('e', rgb(255, 80, 60)), ('p', rgb(220, 150, 150))];
@@ -644,6 +647,14 @@ impl Sheets {
         );
         Self { hero: Arc::new(hero), goblin: Arc::new(goblin), rat: Arc::new(rat), brazier: Arc::new(brazier) }
     }
+}
+
+/// A sprite sheet from an `.aeg` in `assets/art`: a clip per tag, each
+/// frame its own time, its events sent as `SpriteEvent`s.
+fn art_file(name: &str, anchor: Point) -> SpriteSheet {
+    let path = format!("{}/assets/art/{name}.aeg", env!("CARGO_MANIFEST_DIR"));
+    let doc = aengine::io::load(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    SpriteSheet::from_animation(&doc.animation(), anchor)
 }
 
 // ----- the 3D look -------------------------------------------------------------------
@@ -1055,6 +1066,7 @@ impl Crypt {
         sim.add_turn((player_acts, monsters_act).chain());
         sim.add_animation();
         sim.add_update(pose_bodies);
+        sim.add_update(hear_sprites);
         sim.world.insert_resource(Intent::default());
         sim.world.insert_resource(Log(MessageLog::new(50)));
         sim.world.insert_resource(Score::default());
@@ -1105,6 +1117,8 @@ impl Crypt {
     /// along the view's right), the braziers muffled out of sight, the
     /// music tense with monsters awake and near.
     fn hear(&mut self, dt: f32) {
+        let between = std::mem::take(&mut self.sim.world.resource_mut::<HeardThisTurn>().0);
+        self.heard.extend(between);
         let heard = std::mem::take(&mut self.heard);
         let Some((me, _)) = self.player() else { return };
         let w = &mut self.sim.world;
@@ -1687,6 +1701,8 @@ mod sound {
         squeak: Sfx,
         bite: Sfx,
         gold: Sfx,
+        patter: Sfx,
+        swing: Sfx,
         knell: Sfx,
         drip: Sfx,
         fire: Sfx,
@@ -1705,7 +1721,11 @@ mod sound {
             audio.outside.size = 0.82;
             audio.outside.damping = 0.3;
             let steps: Vec<Sound> = (0..10).map(|i| load(&format!("footstep0{i}"))).collect::<Result<_, _>>()?;
+            let patter = Sfx::new(steps.clone()).vary(3.0, 2.0).gain(0.3);
             let step = Sfx::new(steps).vary(1.0, 2.0).gain(0.7);
+            let swing = Sfx::new((1..=4).map(|i| load(&format!("cloth{i}"))).collect::<Result<_, _>>()?)
+                .vary(2.0, 3.0)
+                .gain(0.8);
             let splash = Sfx::made((0..4).map(synth::splash)).vary(1.5, 2.0).gain(0.7);
             let hit = Sfx::new(vec![load("chop")?, load("knifeSlice")?]).vary(1.5, 1.5);
             let growl = Sfx::made((0..3).map(|i| synth::growl(0.5, 30 + i))).vary(3.0, 1.0).gain(0.7);
@@ -1733,6 +1753,8 @@ mod sound {
                 squeak,
                 bite,
                 gold,
+                patter,
+                swing,
                 knell,
                 drip,
                 fire,
@@ -1790,6 +1812,8 @@ mod sound {
                     Heard::Died => {
                         a.play(&self.knell, Bus::Effects, 0.8, 0.0);
                     }
+                    Heard::Patter { at: p } => a.play_at(&self.patter, Bus::Effects, at(p), near, 0.0),
+                    Heard::Swing { at: p } => a.play_at(&self.swing, Bus::Effects, at(p), near, 0.0),
                 }
             }
             // Braziers out of sight are behind rock: muffled.
@@ -1966,6 +1990,28 @@ mod tests {
     }
 
     /// Grid view: the player, lit floor around it, unseen parts blank.
+    #[test]
+    fn the_goblin_drawn_in_ae_paint_is_heard() {
+        let mut c = Crypt::new(7);
+        c.sim.frame(1.0 / 60.0);
+        let w = &mut c.sim.world;
+        let gob = w
+            .query::<(Entity, &Monster)>()
+            .iter(w)
+            .find(|(_, m)| m.name == "goblin")
+            .map(|(e, _)| e)
+            .expect("a goblin");
+        let sheet = w.get::<GridSprite>(gob).unwrap().sheet.clone();
+        assert_eq!(sheet.clips["attack"].frames.len(), 2);
+        assert_eq!(sheet.clips["idle"].frames[0].to_text(), " ◣ö◢\n╱▓▓╲\n ╯╰\n");
+        w.get_mut::<GridSprite>(gob).unwrap().play_once("attack");
+        for _ in 0..30 {
+            c.sim.frame(1.0 / 60.0);
+        }
+        let heard = &c.sim.world.resource::<HeardThisTurn>().0;
+        assert!(heard.iter().any(|h| matches!(h, Heard::Swing { .. })), "{heard:?}");
+    }
+
     #[test]
     fn the_grid_view_draws() {
         let mut c = Crypt::new(11);

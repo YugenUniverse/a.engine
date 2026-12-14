@@ -131,7 +131,8 @@ pub fn animate(
 /// `height` tall: turned to the camera by `facing`, or with `facing`
 /// `None` placed by the entity's own orientation (its -Z faces the
 /// viewer side, +X is the art's right). Frames play at `fps`, in
-/// `sequence` order if given.
+/// `sequence` order if given, or each its own time (`times`; see
+/// [`AsciiSpriteDraw::playing`] for an `.aeg` animation's tag).
 #[derive(Component, Clone, Debug)]
 #[require(Transform)]
 pub struct AsciiSpriteDraw {
@@ -140,6 +141,8 @@ pub struct AsciiSpriteDraw {
     pub facing: Option<Facing>,
     pub fps: f32,
     pub sequence: Vec<usize>,
+    /// Each step of `sequence`'s time (s), when they differ (empty: `1 / fps`).
+    pub times: Vec<f32>,
     pub material: Material,
 }
 
@@ -152,8 +155,25 @@ impl AsciiSpriteDraw {
             facing: Some(Facing::Upright),
             fps: 0.0,
             sequence: Vec::new(),
+            times: Vec::new(),
             material: Material::default(),
         }
+    }
+
+    /// Plays `tag` of `anim` (the animation the sprite was uploaded from:
+    /// `upload_ascii` of its frames' grids), each frame its own time, a
+    /// ping-pong's way back included. An unknown tag plays every frame.
+    pub fn playing(self, anim: &ae_core::Animation, tag: &str) -> Self {
+        let last = anim.frames.len().saturating_sub(1);
+        let (from, to, pingpong) = anim.tag(tag).map_or((0, last, false), |t| {
+            (t.from.min(last), t.to.min(last), t.playback == ae_core::Playback::PingPong)
+        });
+        let mut sequence: Vec<usize> = (from..=to.max(from)).collect();
+        if pingpong && to > from + 1 {
+            sequence.extend((from + 1..to).rev());
+        }
+        let times = sequence.iter().map(|&i| anim.frames[i].duration.max(1e-3)).collect();
+        Self { fps: 10.0, sequence, times, ..self }
     }
 
     pub fn animated(self, fps: f32, sequence: &[usize]) -> Self {
@@ -172,6 +192,16 @@ impl AsciiSpriteDraw {
     pub fn frame_at(&self, time: f32) -> usize {
         if self.sequence.is_empty() {
             return self.sprite.frame_at(time, self.fps);
+        }
+        if self.times.len() == self.sequence.len() {
+            let mut t = time.max(0.0) % self.times.iter().sum::<f32>().max(1e-3);
+            for (k, d) in self.times.iter().enumerate() {
+                if t < *d {
+                    return self.sequence[k];
+                }
+                t -= d;
+            }
+            return *self.sequence.last().unwrap_or(&0);
         }
         let k = (time * self.fps).max(0.0) as usize % self.sequence.len();
         self.sequence[k]

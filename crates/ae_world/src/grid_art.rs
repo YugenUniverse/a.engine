@@ -155,6 +155,11 @@ pub struct Clip {
     pub frames: Vec<Grid>,
     pub fps: f32,
     pub anchor: Point,
+    /// Each frame's own time (s), when they differ (empty: `1 / fps` each).
+    pub times: Vec<f32>,
+    /// Events on frames (`"step"` on the frame a foot lands): a sprite
+    /// playing the clip sends a [`SpriteEvent`] as it enters the frame.
+    pub events: Vec<(usize, String)>,
     left: Vec<Grid>,
 }
 
@@ -162,17 +167,59 @@ impl Clip {
     /// Frames drawn facing right (mirrored for left).
     pub fn new(frames: Vec<Grid>, fps: f32, anchor: Point) -> Self {
         let left = frames.iter().map(mirrored).collect();
-        Self { frames, fps, anchor, left }
+        Self { frames, fps, anchor, times: Vec::new(), events: Vec::new(), left }
+    }
+
+    /// A tag of an [`Animation`](ae_core::Animation) (from an `.aeg` an
+    /// artist drew), each frame its own time; a ping-pong tag's way back
+    /// included. None if it has no such tag.
+    pub fn from_animation(anim: &ae_core::Animation, tag: &str, anchor: Point) -> Option<Self> {
+        let t = anim.tag(tag)?;
+        let mut order: Vec<usize> = (t.from..=t.to.min(anim.frames.len().checked_sub(1)?)).collect();
+        if t.playback == ae_core::Playback::PingPong && order.len() > 2 {
+            order.extend((t.from + 1..t.to).rev());
+        }
+        let frames = order.iter().map(|&i| anim.frames[i].grid.clone()).collect();
+        let mut clip = Self::new(frames, 10.0, anchor);
+        clip.times = order.iter().map(|&i| anim.frames[i].duration.max(1e-3)).collect();
+        for (j, &i) in order.iter().enumerate() {
+            clip.events.extend(anim.events_on(i).map(|e| (j, e.to_string())));
+        }
+        Some(clip)
+    }
+
+    /// An event on frame `i` (of this clip's frames).
+    pub fn with_event(mut self, i: usize, name: &str) -> Self {
+        self.events.push((i, name.into()));
+        self
     }
 
     /// Seconds to play it once.
     pub fn length(&self) -> f32 {
+        if self.times.len() == self.frames.len() && !self.times.is_empty() {
+            return self.times.iter().sum();
+        }
         self.frames.len() as f32 / self.fps.max(1e-3)
     }
 
-    fn frame(&self, t: f32, left: bool) -> (&Grid, Point) {
+    /// The frame showing `t` seconds in (looping).
+    pub fn frame_at(&self, t: f32) -> usize {
         let n = self.frames.len().max(1);
-        let i = ((t * self.fps).max(0.0) as usize) % n;
+        if self.times.len() == self.frames.len() && !self.times.is_empty() {
+            let mut t = t.max(0.0) % self.length().max(1e-3);
+            for (i, d) in self.times.iter().enumerate() {
+                if t < *d {
+                    return i;
+                }
+                t -= d;
+            }
+            return n - 1;
+        }
+        ((t * self.fps).max(0.0) as usize) % n
+    }
+
+    fn frame(&self, t: f32, left: bool) -> (&Grid, Point) {
+        let i = self.frame_at(t);
         let g = if left { &self.left[i] } else { &self.frames[i] };
         let anchor = if left { pt(g.width() - 1 - self.anchor.x, self.anchor.y) } else { self.anchor };
         (g, anchor)
@@ -194,6 +241,18 @@ impl SpriteSheet {
     pub fn with(mut self, name: &str, clip: Clip) -> Self {
         self.clips.insert(name.into(), clip);
         self
+    }
+
+    /// A clip per tag of an [`Animation`](ae_core::Animation) ("idle",
+    /// "walk", "attack"…), all standing on `anchor`.
+    pub fn from_animation(anim: &ae_core::Animation, anchor: Point) -> Self {
+        let mut sheet = Self::new();
+        for t in &anim.tags {
+            if let Some(c) = Clip::from_animation(anim, &t.name, anchor) {
+                sheet.clips.insert(t.name.clone(), c);
+            }
+        }
+        sheet
     }
 }
 
@@ -272,11 +331,62 @@ impl GridSlide {
     }
 }
 
+/// A [`Clip`] event a [`GridSprite`] played past (a step, a swing), and
+/// where the entity stands. `Sim::add_grid` makes it a message.
+#[derive(Message, Clone, Debug, PartialEq)]
+pub struct SpriteEvent {
+    pub entity: Entity,
+    /// The clip ("walk", "attack") and the event's name.
+    pub clip: String,
+    pub name: String,
+    pub at: Point,
+}
+
+impl GridSprite {
+    /// The clip playing, its name and time.
+    fn current_named(&self) -> Option<(&str, &Clip, f32)> {
+        if let Some((name, t)) = &self.once
+            && let Some(c) = self.sheet.clips.get(name)
+        {
+            return Some((name.as_str(), c, *t));
+        }
+        let name = if self.walking && self.sheet.clips.contains_key("walk") { "walk" } else { "idle" };
+        self.sheet.clips.get(name).map(|c| (name, c, self.time))
+    }
+}
+
+/// The events of the frames entered going from time `t0` to `t1` in `clip`
+/// (once through at most).
+fn entered(clip: &Clip, t0: f32, t1: f32, once: bool) -> Vec<&str> {
+    if clip.events.is_empty() || t1 <= t0 {
+        return Vec::new();
+    }
+    let n = clip.frames.len().max(1);
+    let (a, b) = (clip.frame_at(t0), clip.frame_at(t1));
+    // (A one-off ending past its length stays on its last frame.)
+    let b = if once && t1 >= clip.length() { n - 1 } else { b };
+    let wrapped = !once && t1 - t0 >= clip.length();
+    let mut out = Vec::new();
+    let mut i = a;
+    let mut steps = 0;
+    while (i != b || (wrapped && steps == 0)) && steps < n {
+        i = (i + 1) % n;
+        steps += 1;
+        out.extend(clip.events.iter().filter(|e| e.0 == i).map(|e| e.1.as_str()));
+    }
+    out
+}
+
 /// Slides [`GridSlide`]s and plays [`GridSprite`]s (real time, so they
-/// move while a turn-based game waits).
-pub fn animate_sprites(time: Res<Time>, mut q: Query<(&GridPos, Option<&mut GridSlide>, Option<&mut GridSprite>)>) {
+/// move while a turn-based game waits), sending their clips' events as
+/// [`SpriteEvent`]s.
+pub fn animate_sprites(
+    time: Res<Time>,
+    mut q: Query<(Entity, &GridPos, Option<&mut GridSlide>, Option<&mut GridSprite>)>,
+    mut events: Option<MessageWriter<SpriteEvent>>,
+) {
     let dt = time.real_delta();
-    for (p, slide, sprite) in &mut q {
+    for (entity, p, slide, sprite) in &mut q {
         let target = tile_vec(p.0);
         let mut moved = Vec2::ZERO;
         if let Some(mut s) = slide {
@@ -291,12 +401,34 @@ pub fn animate_sprites(time: Res<Time>, mut q: Query<(&GridPos, Option<&mut Grid
         }
         if let Some(mut sp) = sprite {
             let sp = &mut *sp;
-            sp.time += dt;
-            if let Some((name, t)) = &mut sp.once {
-                *t += dt;
-                if sp.sheet.clips.get(name.as_str()).is_none_or(|c| *t >= c.length()) {
-                    sp.once = None;
+            // A one-off starting this frame plays its first frame's events.
+            if let Some((name, t)) = &sp.once
+                && *t == 0.0
+                && let Some(c) = sp.sheet.clips.get(name)
+                && let Some(w) = &mut events
+            {
+                for e in c.events.iter().filter(|e| e.0 == 0) {
+                    w.write(SpriteEvent { entity, clip: name.clone(), name: e.1.clone(), at: p.0 });
                 }
+            }
+            let before = sp.current_named().map(|(n, _, t)| (n.to_string(), t));
+            sp.time += dt;
+            if let Some((_, t)) = &mut sp.once {
+                *t += dt;
+            }
+            if let (Some((name, t0)), Some(w)) = (&before, &mut events)
+                && let Some((now, clip, t1)) = sp.current_named()
+                && now == name
+            {
+                let once = sp.once.is_some();
+                for e in entered(clip, *t0, t1, once) {
+                    w.write(SpriteEvent { entity, clip: name.clone(), name: e.to_string(), at: p.0 });
+                }
+            }
+            if let Some((name, t)) = &mut sp.once
+                && sp.sheet.clips.get(name.as_str()).is_none_or(|c| *t >= c.length())
+            {
+                sp.once = None;
             }
             let walking = moved != Vec2::ZERO;
             if walking != sp.walking {

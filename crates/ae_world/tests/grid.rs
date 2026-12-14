@@ -266,6 +266,53 @@ mod art2d {
     }
 
     #[test]
+    fn sprites_send_their_clips_events() {
+        use ae_world::SpriteEvent;
+        let frames = |n: usize| (0..n).map(|_| art(&["o"], &[], &[])).collect::<Vec<_>>();
+        let sheet = Arc::new(
+            SpriteSheet::new()
+                .with("idle", Clip::new(frames(1), 1.0, pt(0, 0)))
+                .with("walk", Clip::new(frames(4), 10.0, pt(0, 0)).with_event(1, "step").with_event(3, "step"))
+                .with("attack", Clip::new(frames(3), 10.0, pt(0, 0)).with_event(0, "swing").with_event(2, "hit")),
+        );
+        #[derive(ae_world::bevy_ecs::prelude::Resource, Default)]
+        struct Heard(Vec<String>);
+        let mut sim = sim();
+        sim.world.init_resource::<Heard>();
+        sim.add_update(
+            |mut r: ae_world::bevy_ecs::prelude::MessageReader<SpriteEvent>,
+             mut h: ae_world::bevy_ecs::prelude::ResMut<Heard>| {
+                h.0.extend(r.read().map(|m| format!("{}:{}", m.clip, m.name)));
+            },
+        );
+        let mut slow = GridSlide::default();
+        slow.speed = 0.5;
+        let e = sim.world.spawn((GridPos(pt(5, 4)), GridSprite::new(sheet), slow)).id();
+        sim.frame(0.05);
+        let heard =
+            |sim: &mut ae_world::Sim| -> Vec<String> { std::mem::take(&mut sim.world.resource_mut::<Heard>().0) };
+        // Walking (a slow slide, so it walks a while): a step every other frame.
+        sim.world.get_mut::<GridPos>(e).unwrap().0 = pt(6, 4);
+        let mut steps = Vec::new();
+        for _ in 0..8 {
+            sim.frame(0.1);
+            steps.extend(heard(&mut sim));
+        }
+        // (0.15 s to 0.85 s: frames 2 3 0 1 2 3 0 entered; steps on 1 and 3.)
+        assert_eq!(steps.len(), 3, "{steps:?}");
+        assert!(steps.iter().all(|s| s == "walk:step"));
+        // An attack once: its swing at once, the hit as it lands, then no more.
+        sim.world.get_mut::<GridSprite>(e).unwrap().play_once("attack");
+        let mut all = Vec::new();
+        for _ in 0..6 {
+            sim.frame(0.1);
+            all.extend(heard(&mut sim));
+        }
+        let attack: Vec<_> = all.iter().filter(|s| s.starts_with("attack")).collect();
+        assert_eq!(attack, ["attack:swing", "attack:hit"], "{all:?}");
+    }
+
+    #[test]
     fn sprites_draw_over_their_tiles_and_the_lower_one_stands_in_front() {
         let mut sim = sim();
         let front = sim.world.spawn((GridPos(pt(5, 8)), GridSprite::new(sheet()))).id();
@@ -297,4 +344,27 @@ mod art2d {
         assert_eq!(glyph(20, 6), 'o');
         let _ = front;
     }
+}
+
+#[test]
+fn clips_from_an_animation_keep_each_frames_time() {
+    use ae_core::{Animation, Playback};
+    use ae_world::{Clip, SpriteSheet};
+    let grids = (0..3)
+        .map(|i| {
+            let mut g = Grid::new(1, 1);
+            g.put(pt(0, 0), char::from(b'a' + i), Rgba::WHITE, Rgba::BLACK);
+            g
+        })
+        .collect();
+    let mut anim = Animation::from_grids(grids, 10.0).with_tag("breathe", 0, 2, Playback::PingPong);
+    anim.frames[1].duration = 0.3;
+    let c = Clip::from_animation(&anim, "breathe", pt(0, 0)).unwrap();
+    assert_eq!(c.frames.len(), 4, "a b c b");
+    assert!((c.length() - 0.8).abs() < 1e-5);
+    let at: Vec<usize> = [0.05, 0.15, 0.35, 0.45, 0.65, 0.85].iter().map(|&t| c.frame_at(t)).collect();
+    assert_eq!(at, [0, 1, 1, 2, 3, 0]);
+    let sheet = SpriteSheet::from_animation(&anim, pt(0, 0));
+    assert!(sheet.clips.contains_key("all") && sheet.clips.contains_key("breathe"));
+    assert!(Clip::from_animation(&anim, "nope", pt(0, 0)).is_none());
 }

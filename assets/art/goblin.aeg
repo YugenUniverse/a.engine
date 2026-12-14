@@ -1,0 +1,113 @@
+(
+    format: "aeg",
+    version: 1,
+    width: 5,
+    height: 3,
+    colors: [
+        "#6ebe50ff",
+        "#ffdc3cff",
+        "#78502dff",
+        "#a07846ff",
+        "#283c1eff",
+        "#00000000",
+    ],
+    palette: [
+        0,
+        1,
+        2,
+        3,
+        4,
+    ],
+    layers: [
+        (
+            name: "body",
+            visible: true,
+            locked: false,
+            blend: "over",
+        ),
+        (
+            name: "club",
+            visible: true,
+            locked: false,
+            blend: "over",
+        ),
+    ],
+    frames: [
+        (
+            duration: 0.5,
+            layers: [
+                (glyphs: [" ◣ö◢ ", "╱▓▓╲ ", " ╯╰  "], fg: "5 0 1 0 5 0 2*2 0 5*2 0*2 5*2", bg: "5 0*3 5*2 2*2 5*7", flags: ""),
+                (glyphs: ["     ", "     ", "     "], fg: "5*15", bg: "5*15", flags: ""),
+            ],
+        ),
+        (
+            duration: 0.5,
+            layers: [
+                (glyphs: [" ◣ö◢ ", "╱▓▓╲ ", " ╯ ╰ "], fg: "5 0 1 0 5 0 2*2 0 5*2 0 5 0 5", bg: "5 0*3 5*2 2*2 5*7", flags: ""),
+                (glyphs: ["     ", "     ", "     "], fg: "5*15", bg: "5*15", flags: ""),
+            ],
+        ),
+        (
+            duration: 0.125,
+            layers: [
+                (glyphs: [" ◣ö◢ ", "╱▓▓╲ ", "╱  ╲ "], fg: "5 0 1 0 5 0 2*2 0 5 0 5*2 0 5", bg: "5 0*3 5*2 2*2 5*7", flags: ""),
+                (glyphs: ["     ", "     ", "     "], fg: "5*15", bg: "5*15", flags: ""),
+            ],
+        ),
+        (
+            duration: 0.125,
+            layers: [
+                (glyphs: [" ◣ö◢ ", "╱▓▓╲ ", " ╯╰  "], fg: "5 0 1 0 5 0 2*2 0 5*2 0*2 5*2", bg: "5 0*3 5*2 2*2 5*7", flags: ""),
+                (glyphs: ["     ", "     ", "     "], fg: "5*15", bg: "5*15", flags: ""),
+            ],
+        ),
+        (
+            duration: 0.16666667,
+            layers: [
+                (glyphs: [" ◣ö◢ ", "╱▓▓╲ ", " ╯╰  "], fg: "5 0 1 0 5 0 2*2 0 5*2 0*2 5*2", bg: "5 0*3 5*2 2*2 5*7", flags: ""),
+                (glyphs: ["    ╻", "    ┃", "     "], fg: "5*4 3 5*4 3 5*5", bg: "5*15", flags: ""),
+            ],
+        ),
+        (
+            duration: 0.16666667,
+            layers: [
+                (glyphs: [" ◣ö◢ ", "╱▓▓  ", " ╯╰  "], fg: "5 0 1 0 5 0 2*2 5*3 0*2 5*2", bg: "5 0*3 5*2 2*2 5*7", flags: ""),
+                (glyphs: ["     ", "   ━━", "     "], fg: "5*8 3*2 5*5", bg: "5*15", flags: ""),
+            ],
+        ),
+    ],
+    tags: [
+        (
+            name: "idle",
+            from: 0,
+            to: 1,
+            playback: "loop",
+        ),
+        (
+            name: "walk",
+            from: 2,
+            to: 3,
+            playback: "loop",
+        ),
+        (
+            name: "attack",
+            from: 4,
+            to: 5,
+            playback: "once",
+        ),
+    ],
+    events: [
+        (
+            frame: 2,
+            name: "step",
+        ),
+        (
+            frame: 3,
+            name: "step",
+        ),
+        (
+            frame: 4,
+            name: "swing",
+        ),
+    ],
+)

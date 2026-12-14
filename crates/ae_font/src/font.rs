@@ -13,6 +13,15 @@ pub const DEFAULT_TTF: &[u8] = include_bytes!("../../../assets/fonts/NotoSansMon
 /// Default pixel size for TTF fonts.
 pub const DEFAULT_PX: f32 = 16.0;
 
+/// Fonts for glyphs the main font lacks (Noto Sans Symbols 2, Symbols and
+/// Math, OFL 1.1), cut down to what ASCII art draws with: arrows, maths,
+/// technical, geometric shapes, symbols (☺ ♥ ♪ ☼ ★ ⚔), dingbats, chess.
+pub const FALLBACK_TTF: [&[u8]; 3] = [
+    include_bytes!("../../../assets/fonts/NotoSansSymbols2-ascii.ttf"),
+    include_bytes!("../../../assets/fonts/NotoSansSymbols-ascii.ttf"),
+    include_bytes!("../../../assets/fonts/NotoSansMath-ascii.ttf"),
+];
+
 #[derive(Debug)]
 pub enum FontError {
     Io(PathBuf, std::io::Error),
@@ -60,11 +69,15 @@ pub struct FontSpec {
     pub cell: Option<(u32, u32)>,
     /// Draw box/block/braille glyphs procedurally (seamless). Default on.
     pub procedural: bool,
+    /// Glyphs the font lacks come from the bundled fallbacks (Noto Sans
+    /// Mono for fonts other than it, then [`FALLBACK_TTF`]), scaled to the
+    /// cell. Default on.
+    pub fallback: bool,
 }
 
 impl Default for FontSpec {
     fn default() -> Self {
-        Self { source: FontSource::Default, cell: None, procedural: true }
+        Self { source: FontSource::Default, cell: None, procedural: true, fallback: true }
     }
 }
 
@@ -101,6 +114,11 @@ impl FontSpec {
     }
     pub fn procedural(mut self, on: bool) -> Self {
         self.procedural = on;
+        self
+    }
+    /// Glyphs it lacks from the bundled fallback fonts (on by default).
+    pub fn fallback(mut self, on: bool) -> Self {
+        self.fallback = on;
         self
     }
 
@@ -147,7 +165,22 @@ impl FontSpec {
         };
         let natural = kind.natural_cell();
         let (cw, ch) = self.cell.unwrap_or(natural);
-        Ok(Font { kind, natural, cell: (cw.max(1), ch.max(1)), procedural: self.procedural })
+        let mut fallbacks = Vec::new();
+        if self.fallback {
+            let main_is_mono = matches!(self.source, FontSource::Default)
+                || matches!(&self.source, FontSource::TtfBytes { bytes, .. } if std::ptr::eq(*bytes, DEFAULT_TTF));
+            let datas = (!main_is_mono).then_some(DEFAULT_TTF).into_iter().chain(FALLBACK_TTF);
+            for data in datas {
+                if let Ok(f) = fontdue::Font::from_bytes(data, fontdue::FontSettings::default()) {
+                    fallbacks.push(f);
+                }
+            }
+        }
+        let px = match &kind {
+            Kind::Ttf { px, .. } => *px,
+            _ => natural.1 as f32 * 0.9,
+        };
+        Ok(Font { kind, natural, cell: (cw.max(1), ch.max(1)), procedural: self.procedural, fallbacks, px })
     }
 }
 
@@ -270,6 +303,9 @@ pub struct Font {
     natural: (u32, u32),
     cell: (u32, u32),
     procedural: bool,
+    fallbacks: Vec<fontdue::Font>,
+    /// The size fallback glyphs are drawn at (the main font's).
+    px: f32,
 }
 
 impl Font {
@@ -292,12 +328,45 @@ impl Font {
         let g = self.kind.glyph(ch).or_else(|| {
             // Fall back to procedural even when off, rather than tofu.
             procedural::draw(ch, self.natural.0, self.natural.1)
-        })?;
+        });
+        let g = match g {
+            Some(g) => g,
+            None => return self.fallback_glyph(ch),
+        };
         if (g.w, g.h) == self.cell {
             return Some(g);
         }
         let mut m = Mask::new(cw, chh);
         m.blit(&g, (cw as i32 - g.w as i32) / 2, (chh as i32 - g.h as i32) / 2);
+        Some(m)
+    }
+
+    /// `ch` from the first fallback font that has it, fitted to the cell:
+    /// on the main font's baseline when it fits, else scaled down and
+    /// centred.
+    fn fallback_glyph(&self, ch: char) -> Option<Mask> {
+        let f = self.fallbacks.iter().find(|f| f.lookup_glyph_index(ch) != 0)?;
+        let (cw, chh) = self.cell;
+        let mut px = self.px * chh as f32 / self.natural.1.max(1) as f32;
+        let (mut metrics, mut bitmap) = f.rasterize(ch, px);
+        // (Symbol fonts draw big: shrink until it fits the cell.)
+        let over = (metrics.width as f32 / cw as f32).max(metrics.height as f32 / chh as f32);
+        if over > 1.0 {
+            px /= over * 1.02;
+            (metrics, bitmap) = f.rasterize(ch, px);
+        }
+        let src = Mask { w: metrics.width as u32, h: metrics.height as u32, data: bitmap };
+        let lm = f.horizontal_line_metrics(px);
+        let ox = (cw as i32 - src.w as i32) / 2;
+        // On a baseline like the main font's (ascent ≈ 80% of the cell)
+        // when that keeps it inside; else centred.
+        let baseline = (chh as f32 * 0.78).round() as i32;
+        let mut oy = baseline - src.h as i32 - metrics.ymin;
+        if oy < 0 || oy + src.h as i32 > chh as i32 || lm.is_none() {
+            oy = (chh as i32 - src.h as i32) / 2;
+        }
+        let mut m = Mask::new(cw, chh);
+        m.blit(&src, ox, oy);
         Some(m)
     }
 
@@ -317,6 +386,21 @@ impl Font {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_glyphs_come_from_the_fallbacks() {
+        let f = FontSpec::default().load().unwrap();
+        let (w, h) = f.cell_size();
+        for ch in ['☺', '♥', '♪', '★', '⚔', '⇄', '⌂', '∟', '✕'] {
+            let m = f.rasterize(ch).unwrap_or_else(|| panic!("{ch} is drawn"));
+            assert_eq!((m.w, m.h), (w, h));
+            assert!(!m.is_empty(), "{ch}");
+        }
+        assert!(FontSpec::default().fallback(false).load().unwrap().rasterize('☺').is_none());
+        // A bitmap font gets them too, in its own cell.
+        let f = FontSpec::builtin_8x8().load().unwrap();
+        assert!(f.rasterize('♥').is_some_and(|m| m.w == 8 && !m.is_empty()));
+    }
 
     #[test]
     fn default_font_loads() {
@@ -351,7 +435,9 @@ mod tests {
             let line = f.rasterize('─').unwrap();
             assert!((0..cell.1).any(|y| line.get(0, y) > 0 && line.get(cell.0 - 1, y) > 0), "edge to edge");
             assert!(!f.rasterize('⣿').unwrap().is_empty());
-            assert!(f.rasterize('é').is_none());
+            // Letters it lacks come from the fallbacks (unless they're off).
+            assert!(f.rasterize('é').is_some());
+            assert!(spec.clone().fallback(false).load().unwrap().rasterize('é').is_none());
         }
         assert_eq!(FontSpec::parse("4x6").unwrap(), FontSpec::tiny_4x6());
         assert_eq!(FontSpec::parse("6x8").unwrap(), FontSpec::tiny_6x8());

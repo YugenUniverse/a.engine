@@ -44,7 +44,9 @@ pub use grid::{
     BlocksMove, BlocksSight, GridGlyph, GridIndex, GridLight, GridLighting, GridMap, GridParticles, GridPos, GridSpace,
     GridStyle, Tile, Viewer, draw_grid, passable,
 };
-pub use grid_art::{Clip, GridArt, GridSlide, GridSprite, SpriteSheet, TileSpot, art, art_bg, draw_grid_art};
+pub use grid_art::{
+    Clip, GridArt, GridSlide, GridSprite, SpriteEvent, SpriteSheet, TileSpot, art, art_bg, draw_grid_art,
+};
 pub use ground::{OnGround, Terrain};
 pub use scene::{Prefab, SceneError, SceneRegistry};
 pub use sim::Sim;
@@ -63,7 +65,7 @@ pub mod prelude {
         GridSpace, GridStyle, Tile, Viewer, draw_grid, passable,
     };
     pub use crate::grid_art::{
-        Clip, GridArt, GridSlide, GridSprite, SpriteSheet, TileSpot, art, art_bg, draw_grid_art,
+        Clip, GridArt, GridSlide, GridSprite, SpriteEvent, SpriteSheet, TileSpot, art, art_bg, draw_grid_art,
     };
     pub use crate::ground::{OnGround, Terrain};
     pub use crate::render::{

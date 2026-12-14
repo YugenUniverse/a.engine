@@ -29,6 +29,7 @@ pub use ae_font as font;
 pub use ae_fx as fx;
 pub use ae_game as game;
 pub use ae_gpu3d as gpu3d;
+pub use ae_io as io;
 pub use ae_nav as nav;
 pub use ae_physics as physics;
 pub use ae_raster as raster;

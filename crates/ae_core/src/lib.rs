@@ -4,6 +4,7 @@
 //! `ae_render`. That separation is what lets one game run in a GPU window
 //! and in a terminal unchanged.
 
+pub mod anim;
 pub mod array2d;
 pub mod boxdraw;
 pub mod camera;
@@ -19,6 +20,7 @@ pub mod markup;
 pub mod rng;
 pub mod ui;
 
+pub use anim::{AnimFrame, AnimPlayer, Animation, FrameEvent, Playback, Tag};
 pub use array2d::Array2D;
 pub use boxdraw::BoxStyle;
 pub use camera::Camera2D;

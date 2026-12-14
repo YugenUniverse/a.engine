@@ -4,6 +4,9 @@
 //!     ae convert photo.jpg --mode edges --cols 120 --out art.txt
 //!     ae convert logo.png --mode braille --color mono:#8f8 --out logo.ans
 //!     ae convert scene.png --mode shapes --out preview.png
+//!     ae show walk.aeg                          # play it in the terminal
+//!     ae export walk.aeg walk.gif --scale 2
+//!     ae export old.xp new.aeg
 //!
 //! Run `ae help` for every option.
 
@@ -32,6 +35,16 @@ ae convert <image> [options]     image → ASCII art
   --font SPEC     font for shapes and PNG (default, 8x8, file.ttf:16, sheet.png)
   --out FILE      .txt plain text, .ans ANSI colors, .png picture
                   (default: ANSI to the terminal)
+
+ae export <in> <out> [options]   art file → art file or picture
+  in:  .aeg .xp .ans .txt         out: .aeg .xp .ans .txt .png .gif
+  --frame N       the frame for .xp .ans .txt .png (default 0)
+  --font SPEC     font for .png and .gif
+  --scale N       .png and .gif N times bigger
+  --classic       .ans as classic ANSI art (CP437, 16 colours, SAUCE)
+
+ae show <file> [--frame N] [--once]   art in the terminal (frames play)
+ae info <file>                        size, layers, frames, tags, events
 ";
 
 fn main() -> ExitCode {
@@ -44,6 +57,20 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some(cmd @ ("export" | "show" | "info")) => {
+            let r = match cmd {
+                "export" => export(&args[1..]),
+                "show" => show(&args[1..]),
+                _ => info(&args[1..]),
+            };
+            match r {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("ae: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("help" | "-h" | "--help") | None => {
             print!("{HELP}");
             ExitCode::SUCCESS
@@ -147,6 +174,132 @@ fn convert(args: &[String]) -> Result<(), String> {
             std::fs::write(&path, text).map_err(|e| format!("{path}: {e}"))?;
             eprintln!("ae: wrote {path} ({}×{} cells)", grid.width(), grid.size().y);
         }
+    }
+    Ok(())
+}
+
+/// Options after the file names: `--name value` pairs and lone flags.
+struct Opts {
+    files: Vec<String>,
+    frame: usize,
+    font: ae_font::FontSpec,
+    scale: u32,
+    classic: bool,
+    once: bool,
+}
+
+fn opts(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts { files: Vec::new(), frame: 0, font: Default::default(), scale: 1, classic: false, once: false };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = |n: &str| it.next().cloned().ok_or(format!("{n} needs a value"));
+        match a.as_str() {
+            "--frame" => o.frame = val("--frame")?.parse().map_err(|_| "--frame: a number")?,
+            "--scale" => o.scale = val("--scale")?.parse().map_err(|_| "--scale: a number")?,
+            "--font" => o.font = ae_font::FontSpec::parse(&val("--font")?).map_err(|e| e.to_string())?,
+            "--classic" => o.classic = true,
+            "--once" => o.once = true,
+            f if f.starts_with("--") => return Err(format!("unknown option {f}")),
+            f => o.files.push(f.to_string()),
+        }
+    }
+    Ok(o)
+}
+
+fn load(path: &str) -> Result<ae_io::Document, String> {
+    ae_io::load(path).map_err(|e| format!("{path}: {e}"))
+}
+
+fn export(args: &[String]) -> Result<(), String> {
+    let o = opts(args)?;
+    let [input, out] = &o.files[..] else { return Err("export <in> <out>".into()) };
+    let doc = load(input)?;
+    if o.frame >= doc.frames.len() {
+        return Err(format!("{input} has {} frames", doc.frames.len()));
+    }
+    let err = |e: ae_io::IoError| format!("{out}: {e}");
+    let ext = out.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let bytes = match ext.as_str() {
+        "png" => {
+            let img = ae_io::image::png_with(&doc.flatten(o.frame), &o.font, Rgba::BLACK, o.scale).map_err(err)?;
+            img.save_png(out)?;
+            None
+        }
+        "gif" => Some(ae_io::image::gif_with(&doc, &o.font, Rgba::BLACK, o.scale).map_err(err)?),
+        "ans" if o.classic => Some(ae_io::ansi::write_classic(&doc.flatten(o.frame), "")),
+        "ans" => Some(ae_io::ansi::write(&doc.flatten(o.frame)).into_bytes()),
+        "txt" => Some(doc.flatten(o.frame).to_text().into_bytes()),
+        "xp" => {
+            let lost = ae_io::xp::unmapped(&doc, o.frame);
+            if !lost.is_empty() {
+                eprintln!("ae: .xp holds CP437 only; written as ?: {}", lost.iter().collect::<String>());
+            }
+            Some(ae_io::xp::write(&doc, o.frame).map_err(err)?)
+        }
+        "aeg" => Some(ae_io::aeg::write(&doc).map_err(err)?.into_bytes()),
+        e => return Err(format!("{out}: unknown format .{e}")),
+    };
+    if let Some(b) = bytes {
+        std::fs::write(out, b).map_err(|e| format!("{out}: {e}"))?;
+    }
+    eprintln!(
+        "ae: wrote {out} ({}×{}, {} frames, {} layers)",
+        doc.width,
+        doc.height,
+        doc.frames.len(),
+        doc.layers.len()
+    );
+    Ok(())
+}
+
+fn show(args: &[String]) -> Result<(), String> {
+    let o = opts(args)?;
+    let [input] = &o.files[..] else { return Err("show <file>".into()) };
+    let doc = load(input)?;
+    if doc.frames.len() == 1 || o.once || std::env::var_os("AE_EXIT_AFTER").is_some() {
+        print!("{}", ae_io::ansi::write(&doc.flatten(o.frame.min(doc.frames.len() - 1))));
+        return Ok(());
+    }
+    // Plays until Ctrl-C: draws each frame over the last.
+    let anim = doc.animation();
+    let tag = anim.tags.first().map_or(String::new(), |t| t.name.clone());
+    let mut player = ae_core::AnimPlayer::new(&anim, &tag);
+    let step = 1.0 / 60.0;
+    let mut shown = usize::MAX;
+    loop {
+        if player.frame() != shown {
+            if shown != usize::MAX {
+                print!("\x1b[{}A", doc.height);
+            }
+            shown = player.frame();
+            print!("{}", ae_io::ansi::write(&anim.frames[shown].grid));
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+        }
+        std::thread::sleep(std::time::Duration::from_secs_f32(step));
+        player.update(&anim, step);
+        if player.finished() {
+            return Ok(());
+        }
+    }
+}
+
+fn info(args: &[String]) -> Result<(), String> {
+    let o = opts(args)?;
+    let [input] = &o.files[..] else { return Err("info <file>".into()) };
+    let d = load(input)?;
+    println!("{input}: {}×{} cells", d.width, d.height);
+    for l in &d.layers {
+        let hidden = if l.visible { "" } else { " (hidden)" };
+        println!("  layer {:?}{hidden}", l.name);
+    }
+    let time: f32 = d.frames.iter().map(|f| f.duration).sum();
+    println!("  {} frames, {time:.2} s", d.frames.len());
+    for t in &d.tags {
+        println!("  tag {:?}: frames {}..={} {:?}", t.name, t.from, t.to, t.playback);
+    }
+    for e in &d.events {
+        println!("  event {:?} on frame {}", e.name, e.frame);
     }
     Ok(())
 }

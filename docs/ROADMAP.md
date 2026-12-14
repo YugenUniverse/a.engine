@@ -543,10 +543,40 @@ Plan:
   - Full-block slider bars on adjacent rows ran together into one slab; the bars are now drawn as lines.
   - A figure set by `Transform` alone keeps its old drawn place until the next physics step: at 1000 fps in tests that's many frames, hence `teleport`.
 
-**M10: Art and animation tools** (the old M4)
-- `ae_io`: the native `.aeg` format (layers + frames), REXPaint `.xp` import/export, txt/ANSI/PNG/GIF export.
-- An animation player API: play, loop, ping-pong, events.
-- `tools/ae_paint`: canvas, glyph picker, palette, pencil/line/rect/fill/text, layers, frame timeline, onion skin, undo/redo. It is built with `ae_ui`.
+**M10: Art and animation tools** (the old M4; started and closed 2026-12-13, checked by hand 2026-12-14)
+- ✅ `ae_io` (part 1): a `Document` holds the art as drawn: layers (name, shown, locked, blend) over frames (each its own time), tags and events. It flattens to a `Grid` per frame or to an `Animation`. `load`/`save` pick the format by extension.
+  - `.aeg`: versioned RON, readable as text. Glyph rows are plain strings, colours are listed once and cells point to them, and runs of the same colour are written once (`2*14`). A file from a newer version says so rather than misreading it.
+  - REXPaint `.xp`, read and written. Two real REXPaint files (bracket-lib's `nyan.xp` and `mltest.xp`) go `.xp` → `.aeg` → `.xp` byte for byte. A glyph over a transparent background takes the colour under it, and `xp::unmapped` lists glyphs outside CP437.
+  - ANSI, both kinds:
+    - read: classic `.ans` (CP437 bytes, 16 colours with bold making them bright, SAUCE width, wrapping at 80) and modern (UTF-8, 256 and 24-bit colours, attributes, cursor moves);
+    - written as modern (nothing lost but alpha), or with `write_classic` as CP437, the nearest of the 16 colours and a SAUCE record.
+  - `.txt` in and out; `.png` (a frame drawn in any `FontSpec`, scaled); `.gif` (every frame its own time, looping).
+- ✅ `ae_core::Animation` + `AnimPlayer`:
+  - frames with per-frame times; tags playing once, looping or ping-pong; events on frames;
+  - `update(dt)` returns the events of the frames entered, even when a big step skips past them;
+  - `speed`; `play` (goes on if already playing) and `restart`; `finished`.
+  - It plays in 2D grids (`Clip::from_animation`, `SpriteSheet::from_animation`: a clip per tag, each frame its own time) and in 3D (`AsciiSpriteDraw::playing(anim, tag)`).
+- ✅ `ae export <in> <out>` (`--frame`, `--font`, `--scale`, `--classic`), `ae show` (plays the art in the terminal) and `ae info`.
+- ✅ `tools/ae_paint` (parts 2 and 3), an editor made with the engine. It runs in a window or a terminal: `cargo run --release -p ae_paint -- art.aeg`, and it opens `.xp`, `.ans` and `.txt` too.
+  - Tools: pencil, line, rect (shift: filled), box (box-drawing lines that join what they cross; `b` again for light, rounded, heavy, double or ASCII), fill, text, pick (also alt-click) and select (copy, cut, paste with the clip following the mouse, delete, select all).
+  - The brush paints a glyph, a foreground and a background, each switched on or off as in REXPaint (`1` `2` `3`). The right button erases, the middle button and the wheel pan, and `[ ]` step through the glyphs.
+  - The glyph picker has five pages: CP437, lines, blocks and shapes, braille, symbols. The palette has 32 colours (saved with the art): left click for fg, right for bg, ctrl-click to edit. Clicking a colour swatch opens a colour box with sliders and hex.
+  - Layers panel: show/hide, lock, select, rename (right click), new, copy, move up/down, delete.
+  - Timeline:
+    - frames as numbered cells, with a dot for an event and tags drawn under them (↻ loop, → once, ⇄ ping-pong);
+    - buttons to add, copy, delete and move frames; each frame's time in 10 ms steps (shift: 50);
+    - play (`space`) plays the tag the frame is in, as that tag plays, and shows its events as they fire;
+    - onion skin (`o`): the frame before in red, after in green.
+  - Undo and redo for everything: one step per stroke, per typed text, per layer or frame change.
+  - Files: ctrl+s saves (asks where the first time), ctrl+shift+s saves as or exports (by the extension, saying what a format drops), ctrl+o opens, ctrl+n starts a new canvas, ctrl+r resizes it. Ctrl+q asks again when there are unsaved changes.
+  - `Editor` takes a frame's `PaintInput` and draws into a grid, so tests drive it with the mouse and keys: 11 tests, from strokes to saving through the dialogs.
+- ✅ Glyph fallbacks in `ae_font`: a glyph the font lacks comes from the next font that has it, scaled into the cell (`FontSpec::fallback`, on by default).
+  - The chain is Noto Sans Mono (for other fonts), then Noto Sans Symbols 2, Symbols and Math, cut down to the blocks ASCII art uses (arrows, maths, technical, shapes, symbols, dingbats, chess: 275 KB, OFL).
+  - So CP437's ☺ ♥ ♪ ☼ ⌂ ∟, and ★ ⚔ ⇄ ✕, draw in every font instead of as empty boxes.
+- ✅ Part 4, the art in a game: the crypt's goblin now lives in `assets/art/goblin.aeg`, made from its old code art (each frame checked to be the same).
+  - It has two layers (body and club), the tags idle, walk and attack (once), and the events `step` and `swing`.
+  - `SpriteSheet::from_animation` plays it. `Clip` has events, and `animate_sprites` sends them as `SpriteEvent` messages (`Sim::add_grid` registers them) as a sprite enters their frames.
+  - The crypt hears them: a soft patter under each goblin's steps and a cloth whoosh as its club comes up, placed where it stands.
 
 **M11: Editor and scripting**
 - `tools/ae_editor`: a world editor built on the engine with a live ASCII viewport.
@@ -584,6 +614,7 @@ Plan:
   - Large worlds (expanse, 1080p headless, 21 ms with culling): one draw per chunk (578 terrain draws a frame): pack chunks into shared buffers and draw them with one indirect multi-draw, or merge far chunks. Culling is per instance on the CPU: cull a chunk's content by the chunk's bounds first (a hierarchy: chunk, then content), or cull on the GPU. Far chunks: past ~200 m the fog leaves little; draw distance and the coarsest detail could follow the fog. `TerrainStream::update` scans every key in reach each frame: only rescan when the focus crosses a chunk. Content spawns all at once when a chunk comes near (a hitch with big content): spread it over frames, or build it on the workers as data and spawn in a batch. Occlusion culling (Hi-Z) for mountains. Chunk meshes could share one index buffer per detail (only heights differ) and get positions from a height texture, which also makes them cheap to rebuild.
   - Navigation (`ae_nav`): building a grid costs about 4 µs a column (night garden: 7,519 floors over 18 × 26 m in 30 ms), and the night garden's whole land (154k floors) adds 0.54 s to startup; a 1 km² world at 0.25 m would take a minute: build in tiles (in the background, as terrain streams), rebuild only the tiles scenery changed in, and share columns' ray casts between the floor and link passes. A* allocates its arrays for the whole grid each query: keep them between queries (generation counters), or plan on a coarse grid of tiles first.
   - Grid games (`ae_world::grid`): lighting is recomputed every frame for every light in the camera's area (flicker needs it): cache steady lights' contributions and redo only flickering or moved ones. `draw_grid` gathers entity glyphs into a fresh map each frame: keep it with the index. Chasing builds a Dijkstra map over the whole map each turn: bound it to the awake monsters' area, or share one per target. In 3D the map tiles are one entity each (~2–3k in the crypt): merge seen tiles into chunk meshes instead. `draw_grid_art` repaints every visible tile each frame through the game's painter: cache painted tiles (only animated ones repaint) and blend light per tile corner once instead of per cell.
+  - `ae_paint` (M10) flattens the shown frame every draw, and two more frames with the onion skin on, cell by cell over a checker. That's nothing at 80×25 but grows with size × layers: cache each frame's flattened grid and redraw it only when a stroke changes it. Strokes also clone the layer once and shapes copy it back per mouse move (cheap at art sizes; a dirty-rect undo would suit 1000×1000).
   - Hybrid frames (`render_hybrid`) run two main passes: painted surfaces are drawn twice (depth only, then shaded), and the converter reads the solids back each frame (measured in the window at ~950×1030 at auto 50%: caravan 47 fps, expanse 30, meadow 37–38, as in the painted look). Strokes look soft at 50% internal resolution: they want full resolution, so the solids' pass may need to be cheaper.
 - Budgets: detail spent where it is seen. The letter count for solids is fixed already (columns × rows × fine letters²: the converter works per screen cell, so spreading it between objects saves nothing); what varies with the scene is glyph sprites, conversion effort and geometry. In priority order:
   1. [~] **Glyph sprite budget** (grass, moss, particles, flowers): a fixed total of sprites a frame shared between fields and emitters, each share scored by screen size, distance and an importance weight; smoothing and hysteresis so density never pops (blades fade in and out, shares change slowly); distant grass becomes a flat texture instead of blades. *Done when:* the meadow keeps a constant blade count and holds 60 fps at 100% resolution, with no visible popping while the camera orbits.

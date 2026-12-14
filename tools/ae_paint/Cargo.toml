@@ -1,0 +1,12 @@
+[package]
+name = "ae_paint"
+description = "a.engine's ASCII art and animation editor: glyphs, colours, layers, frames; .aeg, REXPaint .xp, ANSI, text, PNG, GIF"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ae_paint"
+path = "src/main.rs"
+
+[dependencies]
+aengine = { path = "../.." }

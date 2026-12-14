@@ -103,6 +103,7 @@ impl Sim {
             (grid::index_grid, grid::see::<T>, grid::light::<T>).chain().after(crate::ground::stand_on_ground),
         );
         self.post.add_systems(grid::place_in_space.before(transform::propagate));
+        self.add_message::<crate::grid_art::SpriteEvent>();
         self.update.add_systems((grid::advance_particles, crate::grid_art::animate_sprites));
         self
     }
