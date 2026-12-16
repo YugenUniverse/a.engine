@@ -5,6 +5,8 @@
 //! keeps its depth and normal for edge detection.
 
 use ae_core::{Point, Rect};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4, Vec4Swizzles};
 
 use crate::lighting::{Fog, Shadow, ShadowMap};
@@ -65,10 +67,22 @@ impl Raster {
     }
 
     pub fn clear(&mut self, color: Vec3) {
-        self.color.fill(color);
-        self.depth.fill(f32::INFINITY);
-        self.normal.fill(Vec3::ZERO);
-        self.zbuf.fill(f32::INFINITY);
+        // (In bands on threads: a 720p clear writes ~37 MB.)
+        let rows = self.h.div_ceil(band_count(self.w, self.h)).max(1);
+        let n = rows * self.w.max(1);
+        let bands: Vec<_> = self
+            .color
+            .chunks_mut(n)
+            .zip(self.depth.chunks_mut(n))
+            .zip(self.normal.chunks_mut(n))
+            .zip(self.zbuf.chunks_mut(n))
+            .collect();
+        for_each_band(bands, |(((c, d), nm), z)| {
+            c.fill(color);
+            d.fill(f32::INFINITY);
+            nm.fill(Vec3::ZERO);
+            z.fill(f32::INFINITY);
+        });
     }
 
     /// Resize (contents are cleared to black).
@@ -554,16 +568,71 @@ impl Renderer3D {
     }
 
     /// Render everything queued since `begin`: the shadow map, then the scene.
+    ///
+    /// With threads (`ae_core::jobs`, on through `aengine`'s default
+    /// `parallel` feature), large rasters are drawn
+    /// by several threads, each a band of rows drawing every triangle in
+    /// order: the same pixels as one thread, bit for bit.
     pub fn end(&mut self) {
+        let bands = band_count(self.raster.w, self.raster.h);
+        self.end_in_bands(bands);
+    }
+
+    /// [`Renderer3D::end`] with the raster split into `bands` bands of rows.
+    fn end_in_bands(&mut self, bands: usize) {
+        let _s = ae_profile::span("raster 3d");
         let queue = std::mem::take(&mut self.queue);
-        self.shadow_map = self.render_shadow(&queue);
-        for q in &queue {
-            for t in &q.tris {
-                self.stats.triangles_in += 1;
-                let tri = t.map(|i| q.verts[i as usize]);
-                self.clip_and_raster(tri, &q.mat);
+        self.shadow_map = self.render_shadow(&queue, bands);
+        // Clip and project once, in order, dropping what no band would
+        // draw (back faces, off screen); the bands only test and fill.
+        let (w, h) = (self.raster.w, self.raster.h);
+        let all: Vec<(u32, [u32; 3])> =
+            queue.iter().enumerate().flat_map(|(k, q)| q.tris.iter().map(move |&t| (k as u32, t))).collect();
+        self.stats.triangles_in += all.len();
+        let prepare = |part: &[(u32, [u32; 3])]| {
+            let mut out = Vec::with_capacity(part.len());
+            for &(k, t) in part {
+                let q = &queue[k as usize];
+                clip_near(t.map(|i| q.verts[i as usize]), |v| out.extend(Prepared::new(v, k, &q.mat, w, h)));
             }
-        }
+            out
+        };
+        let chunks: Vec<&[(u32, [u32; 3])]> = all.chunks(all.len().div_ceil(bands.max(1)).max(256)).collect();
+        let tris: Vec<Prepared> = if chunks.len() > 1 {
+            let mut parts: Vec<Vec<Prepared>> = chunks.iter().map(|_| Vec::new()).collect();
+            for_each_band(parts.iter_mut().zip(&chunks).collect(), |(out, part)| *out = prepare(part));
+            parts.into_iter().flatten().collect()
+        } else {
+            chunks.first().map_or_else(Vec::new, |c| prepare(c))
+        };
+        // The raster is lent out to the bands; `self` is shared by them.
+        let mut raster = std::mem::replace(&mut self.raster, Raster::new(0, 0, 1.0));
+        let drawn: Vec<AtomicBool> = tris.iter().map(|_| AtomicBool::new(false)).collect();
+        let shaded = AtomicUsize::new(0);
+        let this = &*self;
+        let rows = h.div_ceil(bands.max(1)).max(1);
+        let n = rows * w.max(1);
+        let bands: Vec<Band> = raster
+            .zbuf
+            .chunks_mut(n)
+            .zip(raster.depth.chunks_mut(n))
+            .zip(raster.color.chunks_mut(n))
+            .zip(raster.normal.chunks_mut(n))
+            .enumerate()
+            .map(|(k, (((zbuf, depth), color), normal))| Band { y0: k * rows, w, zbuf, depth, color, normal })
+            .collect();
+        for_each_band(bands, |mut band| {
+            let mut n = 0;
+            for (t, d) in tris.iter().zip(&drawn) {
+                if this.raster_tri(&mut band, &queue, t, &mut n) {
+                    d.store(true, Ordering::Relaxed);
+                }
+            }
+            shaded.fetch_add(n, Ordering::Relaxed);
+        });
+        self.raster = raster;
+        self.stats.pixels_shaded += shaded.into_inner();
+        self.stats.triangles_drawn += drawn.iter().filter(|d| d.load(Ordering::Relaxed)).count();
     }
 
     /// The shadowed light: the first directional one.
@@ -574,24 +643,39 @@ impl Renderer3D {
         })
     }
 
-    fn render_shadow(&self, queue: &[Queued]) -> Option<ShadowMap> {
+    fn render_shadow(&self, queue: &[Queued], bands: usize) -> Option<ShadowMap> {
         let settings = self.shadow?;
         let (_, dir) = self.shadow_light()?;
         let size = settings.resolution() as usize;
         let view_proj = settings.view_proj(dir);
         let mut depth = vec![1.0f32; size * size];
         let n = size as f32;
-        for q in queue {
+        // (Triangle corners on the map, light-space positions, its vertex
+        // numbers and queue entry.)
+        type ShadowTri = ([Vec2; 3], [Vec3; 3], [u32; 3], usize);
+        let mut tris: Vec<ShadowTri> = Vec::new();
+        for (k, q) in queue.iter().enumerate() {
             let lc: Vec<Vec3> = q.verts.iter().map(|v| (view_proj * v.world.extend(1.0)).truncate()).collect();
-            // Cutout surfaces cast shadows per pixel: test the texture there too.
-            let tex = q.mat.texture.and_then(|t| self.textures.get(t.0 as usize)).filter(|_| q.mat.alpha_cutoff > 0.0);
             for t in &q.tris {
                 let p = t.map(|i| lc[i as usize]);
                 let sp = p.map(|c| Vec2::new((c.x + 1.0) * 0.5 * n, (1.0 - c.y) * 0.5 * n));
+                tris.push((sp, p, *t, k));
+            }
+        }
+        let rows = size.div_ceil(bands.max(1)).max(1);
+        let bands: Vec<(usize, &mut [f32])> =
+            depth.chunks_mut(rows * size.max(1)).enumerate().map(|(k, d)| (k * rows, d)).collect();
+        for_each_band(bands, |(y0, band)| {
+            let y1 = y0 + band.len() / size;
+            for &(sp, p, t, k) in &tris {
+                let q = &queue[k];
+                // Cutout surfaces cast shadows per pixel: test the texture there too.
+                let tex =
+                    q.mat.texture.and_then(|t| self.textures.get(t.0 as usize)).filter(|_| q.mat.alpha_cutoff > 0.0);
                 cover(
                     sp,
                     size,
-                    size,
+                    (y0, y1),
                     |_| true,
                     |x, y, b, _| {
                         let z = b[0] * p[0].z + b[1] * p[1].z + b[2] * p[2].z;
@@ -606,7 +690,7 @@ impl Renderer3D {
                                 return false;
                             }
                         }
-                        let d = &mut depth[y * size + x];
+                        let d = &mut band[(y - y0) * size + x];
                         if z < *d {
                             *d = z;
                         }
@@ -614,7 +698,7 @@ impl Renderer3D {
                     },
                 );
             }
-        }
+        });
         Some(ShadowMap { size, depth, view_proj, settings })
     }
 
@@ -682,59 +766,30 @@ impl Renderer3D {
         self.queue.push(Queued { verts, tris, mat: *mat });
     }
 
-    /// Clip against the near plane (z ≥ 0) so geometry crossing the camera
-    /// never explodes, then rasterize the 0–2 resulting triangles.
-    fn clip_and_raster(&mut self, tri: [ClipVert; 3], mat: &Material) {
-        let inside = |v: &ClipVert| v.clip.z >= 0.0 && v.clip.w > 1e-6;
-        let n_in = tri.iter().filter(|v| inside(v)).count();
-        if n_in == 3 {
-            self.raster_tri(tri, mat);
-            return;
+    /// Fill triangle `t` inside `band`; `shaded` counts the pixels.
+    /// Returns whether it drew any.
+    fn raster_tri(&self, band: &mut Band, queue: &[Queued], t: &Prepared, shaded: &mut usize) -> bool {
+        let rows = band.zbuf.len() / band.w.max(1);
+        if t.rows.1 <= band.y0 || t.rows.0 >= band.y0 + rows {
+            return false;
         }
-        if n_in == 0 {
-            return;
-        }
-        // Sutherland–Hodgman on one plane.
-        let mut poly: Vec<ClipVert> = Vec::with_capacity(4);
-        for i in 0..3 {
-            let (a, b) = (tri[i], tri[(i + 1) % 3]);
-            let (da, db) = (a.clip.z, b.clip.z);
-            if inside(&a) {
-                poly.push(a);
-            }
-            if (da >= 0.0) != (db >= 0.0) {
-                let t = da / (da - db);
-                let v = a.lerp(&b, t);
-                if v.clip.w > 1e-6 {
-                    poly.push(v);
-                }
-            }
-        }
-        for k in 1..poly.len().saturating_sub(1) {
-            self.raster_tri([poly[0], poly[k], poly[k + 1]], mat);
-        }
-    }
-
-    fn raster_tri(&mut self, v: [ClipVert; 3], mat: &Material) {
-        let (w, h) = (self.raster.w, self.raster.h);
-        let inv_w = v.map(|v| 1.0 / v.clip.w);
-        let ndc = [0, 1, 2].map(|i| v[i].clip.xyz() * inv_w[i]);
-        let sp = ndc.map(|n| Vec2::new((n.x + 1.0) * 0.5 * w as f32, (1.0 - n.y) * 0.5 * h as f32));
+        let (v, mat, ndc, inv_w) = (&t.v, &queue[t.queued as usize].mat, &t.ndc, &t.inv_w);
+        let w = band.w;
         let eye = self.camera.position;
-        let shadow = self.shadow_map.take();
+        let shadow = self.shadow_map.as_ref();
         let shadow_light = self.shadow_light().map(|(i, _)| i);
-        let drawn = cover(
-            sp,
+        cover(
+            t.sp,
             w,
-            h,
+            (band.y0, band.y0 + rows),
             |front| front || mat.double_sided,
             |x, y, b, front| {
                 let z = b[0] * ndc[0].z + b[1] * ndc[1].z + b[2] * ndc[2].z;
                 if !(0.0..=1.0).contains(&z) {
                     return false; // beyond the far plane
                 }
-                let i = y * w + x;
-                if z >= self.raster.zbuf[i] {
+                let i = (y - band.y0) * w + x;
+                if z >= band.zbuf[i] {
                     return false;
                 }
                 // Perspective-correct weights.
@@ -756,7 +811,7 @@ impl Renderer3D {
                     }
                     base *= t.truncate();
                 }
-                let lit = match (&shadow, shadow_light) {
+                let lit = match (shadow, shadow_light) {
                     (Some(sm), Some(li)) if !mat.unlit => Some((li, sm.visibility(world, n))),
                     _ => None,
                 };
@@ -764,18 +819,14 @@ impl Renderer3D {
                 if let Some(fog) = self.fog.as_ref().filter(|_| mat.fog) {
                     color = fog.apply(color, (world - eye).length());
                 }
-                self.raster.zbuf[i] = z;
-                self.raster.depth[i] = self.camera.linear_depth(z);
-                self.raster.color[i] = color;
-                self.raster.normal[i] = n;
-                self.stats.pixels_shaded += 1;
+                band.zbuf[i] = z;
+                band.depth[i] = self.camera.linear_depth(z);
+                band.color[i] = color;
+                band.normal[i] = n;
+                *shaded += 1;
                 true
             },
-        );
-        self.shadow_map = shadow;
-        if drawn {
-            self.stats.triangles_drawn += 1;
-        }
+        )
     }
 
     /// `shadow` = (light index, visibility) for the shadowed light.
@@ -812,7 +863,119 @@ impl Renderer3D {
     }
 }
 
-/// Exact triangle coverage on a `w`×`h` pixel grid (pixel centers, top-left
+/// Clip against the near plane (z ≥ 0) so geometry crossing the camera
+/// never explodes; `out` gets the 0–2 resulting triangles.
+fn clip_near(tri: [ClipVert; 3], mut out: impl FnMut([ClipVert; 3])) {
+    let inside = |v: &ClipVert| v.clip.z >= 0.0 && v.clip.w > 1e-6;
+    let n_in = tri.iter().filter(|v| inside(v)).count();
+    if n_in == 3 {
+        out(tri);
+        return;
+    }
+    if n_in == 0 {
+        return;
+    }
+    // Sutherland–Hodgman on one plane.
+    let mut poly: Vec<ClipVert> = Vec::with_capacity(4);
+    for i in 0..3 {
+        let (a, b) = (tri[i], tri[(i + 1) % 3]);
+        let (da, db) = (a.clip.z, b.clip.z);
+        if inside(&a) {
+            poly.push(a);
+        }
+        if (da >= 0.0) != (db >= 0.0) {
+            let t = da / (da - db);
+            let v = a.lerp(&b, t);
+            if v.clip.w > 1e-6 {
+                poly.push(v);
+            }
+        }
+    }
+    for k in 1..poly.len().saturating_sub(1) {
+        out([poly[0], poly[k], poly[k + 1]]);
+    }
+}
+
+/// A clipped triangle projected to the screen, ready for any band.
+struct Prepared {
+    v: [ClipVert; 3],
+    /// Its draw in the queue (for the material).
+    queued: u32,
+    inv_w: [f32; 3],
+    ndc: [Vec3; 3],
+    sp: [Vec2; 3],
+    /// The rows it may touch (start, end).
+    rows: (usize, usize),
+}
+
+impl Prepared {
+    /// `None` when [`cover`] would draw none of it anywhere: facing away
+    /// (by the same exact area test), flat, or off screen.
+    fn new(v: [ClipVert; 3], queued: u32, mat: &Material, w: usize, h: usize) -> Option<Self> {
+        let inv_w = v.map(|v| 1.0 / v.clip.w);
+        let ndc = [0, 1, 2].map(|i| v[i].clip.xyz() * inv_w[i]);
+        let sp = ndc.map(|n| Vec2::new((n.x + 1.0) * 0.5 * w as f32, (1.0 - n.y) * 0.5 * h as f32));
+        if sp.iter().all(|p| p.is_finite() && p.abs().max_element() <= 1e9) {
+            let area = cover_area(sp);
+            if area == 0 || (area > 0 && !mat.double_sided) {
+                return None;
+            }
+            let (lo, hi) = (sp[0].min(sp[1]).min(sp[2]), sp[0].max(sp[1]).max(sp[2]));
+            if hi.x < 0.0 || hi.y < 0.0 || lo.x > w as f32 || lo.y > h as f32 {
+                return None;
+            }
+            let rows = (lo.y.floor().clamp(0.0, h as f32) as usize, (hi.y.ceil() + 1.0).clamp(0.0, h as f32) as usize);
+            Some(Self { v, queued, inv_w, ndc, sp, rows })
+        } else {
+            // (`cover` refuses these too.)
+            None
+        }
+    }
+}
+
+/// Rows `y0..` of the raster's buffers, lent to one thread.
+struct Band<'a> {
+    y0: usize,
+    w: usize,
+    zbuf: &'a mut [f32],
+    depth: &'a mut [f32],
+    color: &'a mut [Vec3],
+    normal: &'a mut [Vec3],
+}
+
+/// Bands to split a `w`×`h` raster into: one for small ones (threads cost
+/// more than they save), else a few per thread so they even out.
+pub(crate) fn band_count(w: usize, h: usize) -> usize {
+    if !ae_core::jobs::parallel() || w * h < 128 * 128 {
+        return 1;
+    }
+    (ae_core::jobs::threads() * 3).min(h / 8).max(1)
+}
+
+/// Run `f` on each band (on the job threads).
+pub(crate) fn for_each_band<B: Send>(bands: Vec<B>, f: impl Fn(B) + Sync + Send) {
+    ae_core::jobs::for_each(bands, f);
+}
+
+/// Sub-pixel steps of [`cover`]'s integer edge functions.
+const SUB: f32 = 256.0;
+
+fn cover_points(sp: [Vec2; 3]) -> [(i64, i64); 3] {
+    sp.map(|p| ((p.x * SUB).round() as i64, (p.y * SUB).round() as i64))
+}
+
+fn iedge(a: (i64, i64), b: (i64, i64), p: (i64, i64)) -> i128 {
+    (b.0 - a.0) as i128 * (p.1 - a.1) as i128 - (b.1 - a.1) as i128 * (p.0 - a.0) as i128
+}
+
+/// [`cover`]'s exact doubled area (negative: a front face, screen y down).
+fn cover_area(sp: [Vec2; 3]) -> i128 {
+    let q = cover_points(sp);
+    iedge(q[0], q[1], q[2])
+}
+
+/// Exact triangle coverage on a `w`-wide pixel grid, rows `rows.0..rows.1`
+/// only (pixel centers, top-left
 /// fill rule, 1/256-pixel integer edge functions), so pixels on an edge
 /// shared by two triangles are covered exactly once. `accept(front)` decides
 /// whether to draw a facing (front = clockwise on screen, y down); `f(x, y,
@@ -821,18 +984,14 @@ impl Renderer3D {
 fn cover(
     sp: [Vec2; 3],
     w: usize,
-    h: usize,
+    rows: (usize, usize),
     accept: impl Fn(bool) -> bool,
     mut f: impl FnMut(usize, usize, [f32; 3], bool) -> bool,
 ) -> bool {
-    const SUB: f32 = 256.0;
     if sp.iter().any(|p| !p.is_finite() || p.abs().max_element() > 1e9) {
         return false;
     }
-    let q = sp.map(|p| ((p.x * SUB).round() as i64, (p.y * SUB).round() as i64));
-    let iedge = |a: (i64, i64), b: (i64, i64), p: (i64, i64)| -> i128 {
-        (b.0 - a.0) as i128 * (p.1 - a.1) as i128 - (b.1 - a.1) as i128 * (p.0 - a.0) as i128
-    };
+    let q = cover_points(sp);
     let area = iedge(q[0], q[1], q[2]);
     // Screen y points down, so front faces (CCW in world) have area < 0.
     let front = area < 0;
@@ -842,9 +1001,9 @@ fn cover(
     let min = sp[0].min(sp[1]).min(sp[2]);
     let max = sp[0].max(sp[1]).max(sp[2]);
     let x0 = min.x.floor().max(0.0) as i64;
-    let y0 = min.y.floor().max(0.0) as i64;
+    let y0 = min.y.floor().max(rows.0 as f32) as i64;
     let x1 = (max.x.ceil().min(w as f32) as i64) - 1;
-    let y1 = (max.y.ceil().min(h as f32) as i64) - 1;
+    let y1 = (max.y.ceil().min(rows.1 as f32) as i64) - 1;
     if x0 > x1 || y0 > y1 {
         return false;
     }
@@ -893,6 +1052,53 @@ mod tests {
 
     fn covered(r: &Raster) -> usize {
         (0..r.width() * r.height()).filter(|&i| r.is_covered(i)).count()
+    }
+
+    /// Bands (threads) give the same pixels and stats as one pass, bit for
+    /// bit: every band draws every triangle in order.
+    #[test]
+    fn bands_draw_the_same_pixels_as_one_pass() {
+        use crate::texture::Texture;
+        let scene = |bands: usize| {
+            let mut r = Renderer3D::new(173, 101, 1.0);
+            r.camera = Camera3D::looking_at(Vec3::new(0.3, 2.0, 4.0), Vec3::new(0.0, 0.3, 0.0), 70.0);
+            r.lights = vec![
+                Light::Directional { dir: Vec3::new(-0.4, -1.0, -0.3).normalize(), color: Vec3::ONE },
+                Light::Point { pos: Vec3::new(1.0, 1.0, 1.0), color: Vec3::new(1.0, 0.5, 0.2), range: 4.0 },
+            ];
+            r.shadow = Some(Shadow { radius: 6.0, resolution: 128, ..Shadow::default() });
+            r.fog = Some(Fog { color: Vec3::new(0.0, 0.1, 0.2), density: 0.1, start: 1.0 });
+            let stripes = r.add_texture(Texture::checker(8, Vec4::ONE, Vec4::ZERO));
+            r.begin(Vec3::splat(0.05));
+            r.draw(&Mesh::plane(40.0, 30), Mat4::IDENTITY, &Material::default());
+            r.draw(&Mesh::sphere(0.8, 24, 16), Mat4::from_translation(Vec3::new(0.0, 0.8, 0.0)), &Material::default());
+            let cut = Material { texture: Some(stripes), alpha_cutoff: 0.5, double_sided: true, ..Material::default() };
+            r.draw(&Mesh::cube(1.0), Mat4::from_translation(Vec3::new(-1.2, 0.5, 0.5)), &cut);
+            // Through the camera: clipped at the near plane.
+            r.draw(&Mesh::cube(1.0), Mat4::from_translation(Vec3::new(0.3, 2.0, 4.0)), &cut);
+            r.end_in_bands(bands);
+            r
+        };
+        let one = scene(1);
+        assert!(one.stats.pixels_shaded > 5000, "{:?}", one.stats);
+        for bands in [3, 16] {
+            let many = scene(bands);
+            let r = (&one.raster, &many.raster);
+            assert!(
+                r.0.color
+                    .iter()
+                    .zip(&r.1.color)
+                    .all(|(a, b)| a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits))
+            );
+            assert!(r.0.depth.iter().zip(&r.1.depth).all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert!(r.0.normal.iter().zip(&r.1.normal).all(|(a, b)| a == b));
+            assert_eq!(one.shadow_map().unwrap().depth, many.shadow_map().unwrap().depth);
+            assert_eq!(
+                (one.stats.triangles_in, one.stats.triangles_drawn, one.stats.pixels_shaded),
+                (many.stats.triangles_in, many.stats.triangles_drawn, many.stats.pixels_shaded),
+                "{bands} bands"
+            );
+        }
     }
 
     #[test]

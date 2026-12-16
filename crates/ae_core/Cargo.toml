@@ -6,3 +6,9 @@ edition.workspace = true
 
 [dependencies]
 bitflags.workspace = true
+rayon = { version = "1", optional = true }
+
+[features]
+# `jobs` on a thread pool (`aengine` turns it on by default; leave it off
+# for targets without threads, such as the web).
+parallel = ["dep:rayon"]

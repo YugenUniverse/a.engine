@@ -211,7 +211,11 @@ impl Interpolated {
 /// Remember each interpolated transform before a fixed step moves it.
 pub fn remember_previous(mut q: Query<(&Transform, &mut Interpolated)>) {
     for (t, mut i) in &mut q {
-        i.prev = Some(*t);
+        // (Only when it moved: a resting entity stays unchanged, so
+        // `propagate` can skip it.)
+        if i.prev != Some(*t) {
+            i.prev = Some(*t);
+        }
     }
 }
 
@@ -221,41 +225,111 @@ type Node = (
     Option<&'static Interpolated>,
     Option<&'static Children>,
     Option<&'static crate::ground::OnGround>,
-    &'static mut GlobalTransform,
 );
+
+/// What makes an entity's subtree need its transforms computed again.
+type Moved = Or<(
+    Changed<Transform>,
+    Changed<ChildOf>,
+    Changed<Children>,
+    Changed<crate::ground::OnGround>,
+    // (Added counts as changed: new entities are in.)
+    Changed<Interpolated>,
+)>;
+
+/// `propagate`'s memory between frames.
+#[derive(Default)]
+pub struct PropagateState {
+    roots: std::collections::HashSet<Entity>,
+    order: Vec<Entity>,
+    written: Vec<Vec<(Entity, Mat4)>>,
+}
 
 /// Compute every [`GlobalTransform`] from the roots down: a child's is
 /// its parent's times its own. Interpolated entities use their drawn
 /// transform at `Time::alpha`. A child without a `Transform` cuts its
 /// subtree off (left where it was).
+///
+/// Only trees with something changed in them are computed (a moved,
+/// added, re-parented or leaned entity, a changed child list, or one
+/// still sliding between steps), and separate trees on several threads
+/// (`ae_core::jobs`).
+#[allow(clippy::too_many_arguments)]
 pub fn propagate(
     time: Option<Res<crate::Time>>,
-    roots: Query<Entity, (With<Transform>, Without<ChildOf>)>,
-    mut nodes: Query<Node>,
-    mut stack: Local<Vec<(Entity, Mat4)>>,
+    roots: Query<(), (With<Transform>, Without<ChildOf>)>,
+    nodes: Query<Node>,
+    parents: Query<&ChildOf>,
+    moved: Query<Entity, Moved>,
+    sliding: Query<(Entity, &Transform, &Interpolated)>,
+    mut unparented: RemovedComponents<ChildOf>,
+    mut unleaned: RemovedComponents<crate::ground::OnGround>,
+    mut unsmoothed: RemovedComponents<Interpolated>,
+    mut globals: Query<&mut GlobalTransform>,
+    mut state: Local<PropagateState>,
 ) {
     let alpha = time.map_or(1.0, |t| t.alpha());
-    stack.clear();
-    stack.extend(roots.iter().map(|e| (e, Mat4::IDENTITY)));
-    while let Some((e, parent)) = stack.pop() {
-        let Ok((t, interp, children, on_ground, mut global)) = nodes.get_mut(e) else {
-            continue;
-        };
-        let mut local = match interp {
-            Some(i) => i.at(t, alpha),
-            None => *t,
-        };
-        // Leaned to the slope (world transform only; see `OnGround`).
-        if let Some(on) = on_ground {
-            local.rotation = on.lean * local.rotation;
+    let state = &mut *state;
+    // The roots of every tree with a change in it.
+    state.roots.clear();
+    let mut mark = |mut e: Entity| {
+        // (Up through the parents; a loop of parents can't hang it.)
+        for _ in 0..1024 {
+            match parents.get(e) {
+                Ok(p) => e = p.parent(),
+                Err(_) => break,
+            }
         }
-        let local = local.matrix();
-        let m = parent * local;
-        if global.0 != m {
-            global.0 = m;
+        if roots.contains(e) {
+            state.roots.insert(e);
         }
-        if let Some(children) = children {
-            stack.extend(children.iter().map(|c| (c, m)));
+    };
+    moved.iter().for_each(&mut mark);
+    // (Losing a parent, a lean or smoothing moves an entity too.)
+    unparented.read().chain(unleaned.read()).chain(unsmoothed.read()).for_each(&mut mark);
+    for (e, t, i) in &sliding {
+        if i.prev.is_some_and(|p| p != *t) {
+            mark(e);
+        }
+    }
+    state.order.clear();
+    state.order.extend(state.roots.iter().copied());
+    // Each tree from its root down (read only), then written back.
+    let tree = |root: &Entity| {
+        let mut out = Vec::new();
+        let mut stack = vec![(*root, Mat4::IDENTITY)];
+        while let Some((e, parent)) = stack.pop() {
+            let Ok((t, interp, children, on_ground)) = nodes.get(e) else { continue };
+            let mut local = match interp {
+                Some(i) => i.at(t, alpha),
+                None => *t,
+            };
+            // Leaned to the slope (world transform only; see `OnGround`).
+            if let Some(on) = on_ground {
+                local.rotation = on.lean * local.rotation;
+            }
+            let m = parent * local.matrix();
+            out.push((e, m));
+            if let Some(children) = children {
+                stack.extend(children.iter().map(|c| (c, m)));
+            }
+        }
+        out
+    };
+    state.written = if state.order.len() >= 64 {
+        // Trees in groups, so each job has some work.
+        let groups: Vec<&[Entity]> =
+            state.order.chunks(state.order.len().div_ceil(ae_core::jobs::threads() * 4)).collect();
+        ae_core::jobs::map(&groups, |g| g.iter().flat_map(tree).collect())
+    } else {
+        state.order.iter().map(tree).collect()
+    };
+    ae_profile::value("transforms computed", state.written.iter().map(Vec::len).sum::<usize>() as f64);
+    for (e, m) in state.written.iter().flatten() {
+        if let Ok(mut global) = globals.get_mut(*e)
+            && global.0 != *m
+        {
+            global.0 = *m;
         }
     }
 }

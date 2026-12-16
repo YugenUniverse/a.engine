@@ -19,3 +19,5 @@ bytemuck = { version = "1", features = ["derive"] }
 naga = { version = "31", features = ["wgsl-in"] }
 
 [dev-dependencies]
+# Tests run the threaded paths.
+ae_core = { path = "../ae_core", features = ["parallel"] }

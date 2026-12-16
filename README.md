@@ -74,7 +74,7 @@ In any game, Ctrl + wheel or Ctrl + `=` / `-` / `0` changes the font zoom in the
 | crate | what |
 |---|---|
 | `aengine` (root) | facade + `prelude` |
-| `crates/ae_core` | `Cell`, `Rgba`, `Grid`, `Layers`, auto-joining box drawing, color markup, CP437, geometry, input types, `Camera2D`, `Array2D`, `Rng`, text wrapping, bars, `MessageLog` |
+| `crates/ae_core` | `Cell`, `Rgba`, `Grid`, `Layers`, auto-joining box drawing, color markup, CP437, geometry, input types, `Camera2D`, `Array2D`, `Rng`, text wrapping, bars, `MessageLog`, `jobs` (work on several threads; the root's default `parallel` feature, off for the web) |
 | `crates/ae_font` | fonts (bundled Noto Sans Mono, TTF, CP437 sheets, built-in 8×8), procedural box/block/braille glyphs, glyph atlas, software renderer |
 | `crates/ae_render` | `Backend` trait; GPU window (wgpu + winit, CRT post pass); diffing terminal backend; headless backend |
 | `crates/ae_app` | `Game` trait, `Ctx` (time, input, post FX, zoom), frame loop, backend selection, grid that follows the window, the profiler overlay (F3) |

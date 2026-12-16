@@ -17,6 +17,10 @@ ae_core = { path = "../ae_core" }
 ae_rogue = { path = "../ae_rogue" }
 ae_fx = { path = "../ae_fx" }
 
+[features]
+# Systems on several threads (`Sim::set_parallel`) and threaded transforms.
+parallel = ["bevy_ecs/multi_threaded", "ae_core/parallel"]
+
 [dev-dependencies]
 ae_render = { path = "../ae_render" }
 ae_font = { path = "../ae_font" }

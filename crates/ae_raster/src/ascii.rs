@@ -332,27 +332,30 @@ pub fn glow_field(r: &Raster, cols: usize, rows: usize, sx: usize, sy: usize, gl
     let mut e = vec![Vec3::ZERO; cols * rows];
     let t = Vec3::splat(glow.threshold);
     let w = r.width();
+    let n = (sx * sy) as f32;
     // Row by row over the raster; each pixel adds to its cell.
-    for y in 0..rows * sy {
-        let (colors, depths) = (&r.color[y * w..y * w + cols * sx], &r.depth[y * w..y * w + cols * sx]);
-        let cells = &mut e[(y / sy) * cols..(y / sy + 1) * cols];
-        for (x, (c, d)) in colors.iter().zip(depths).enumerate() {
-            if d.is_finite() && c.max_element() > glow.threshold {
-                cells[x / sx] += (*c - t).max(Vec3::ZERO);
+    by_rows(&mut e, cols, sx * sy, |cy, cells| {
+        for y in cy * sy..(cy + 1) * sy {
+            let (colors, depths) = (&r.color[y * w..y * w + cols * sx], &r.depth[y * w..y * w + cols * sx]);
+            for (x, (c, d)) in colors.iter().zip(depths).enumerate() {
+                if d.is_finite() && c.max_element() > glow.threshold {
+                    cells[x / sx] += (*c - t).max(Vec3::ZERO);
+                }
             }
         }
-    }
-    let n = (sx * sy) as f32;
-    for v in &mut e {
-        *v /= n;
-    }
+        for v in cells {
+            *v /= n;
+        }
+    });
     let cell_aspect = r.pixel_aspect * sx as f32 / sy as f32;
     let (kx, ky) = (glow_kernel(glow.radius / cell_aspect.max(1e-3)), glow_kernel(glow.radius));
     let blur = |src: &[Vec3], k: &[f32], horizontal: bool| -> Vec<Vec3> {
         let n = (k.len() / 2) as i64;
         let mut out = vec![Vec3::ZERO; src.len()];
-        for cy in 0..rows as i64 {
-            for cx in 0..cols as i64 {
+        by_rows(&mut out, cols, k.len(), |cy, row| {
+            let cy = cy as i64;
+            for (cx, o) in row.iter_mut().enumerate() {
+                let cx = cx as i64;
                 let mut acc = Vec3::ZERO;
                 for (t, w) in k.iter().enumerate() {
                     let d = t as i64 - n;
@@ -361,13 +364,33 @@ pub fn glow_field(r: &Raster, cols: usize, rows: usize, sx: usize, sy: usize, gl
                         acc += src[(y * cols as i64 + x) as usize] * *w;
                     }
                 }
-                out[(cy * cols as i64 + cx) as usize] = acc;
+                *o = acc;
             }
-        }
+        });
         out
     };
     let g = blur(&blur(&e, &kx, true), &ky, false);
     g.into_iter().map(|v| v * glow.strength).collect()
+}
+
+/// Fill `out` (rows of `cols`) row by row with `f(row, cells)`, in bands
+/// on threads when there is enough work (`cost` per cell, roughly pixels
+/// read). Each row is computed as it would be alone: the same result.
+fn by_rows<T: Send>(out: &mut [T], cols: usize, cost: usize, f: impl Fn(usize, &mut [T]) + Sync + Send) {
+    let cols = cols.max(1);
+    let rows = out.len() / cols;
+    let bands = if out.len() * cost.max(1) < 64 * 1024 {
+        1
+    } else {
+        crate::render::band_count(cols * 16, rows * 16).min(rows).max(1)
+    };
+    let per = rows.div_ceil(bands).max(1);
+    let parts: Vec<(usize, &mut [T])> = out.chunks_mut(per * cols).enumerate().map(|(k, c)| (k * per, c)).collect();
+    crate::render::for_each_band(parts, |(cy0, chunk)| {
+        for (k, row) in chunk.chunks_mut(cols).enumerate() {
+            f(cy0 + k, row);
+        }
+    });
 }
 
 /// The background tint a cell gets from its glow (added to whatever is there).
@@ -660,7 +683,20 @@ pub fn draw_stable(r: &Raster, grid: &mut Grid, view: Rect, style: &Style, histo
     draw_with(r, grid, view, style, Some(history));
 }
 
-fn draw_with(r: &Raster, grid: &mut Grid, view: Rect, style: &Style, mut history: Option<&mut History>) {
+fn draw_with(r: &Raster, grid: &mut Grid, view: Rect, style: &Style, history: Option<&mut History>) {
+    draw_in_bands(r, grid, view, style, history, None);
+}
+
+/// [`draw_with`] in `bands` bands of rows (`None`: as many as suit the
+/// size and the threads).
+fn draw_in_bands(
+    r: &Raster,
+    grid: &mut Grid,
+    view: Rect,
+    style: &Style,
+    mut history: Option<&mut History>,
+    bands: Option<usize>,
+) {
     let _s = ae_profile::span("ascii convert");
     if view.w <= 0 || view.h <= 0 || r.width() == 0 || r.height() == 0 {
         return;
@@ -690,8 +726,12 @@ fn draw_with(r: &Raster, grid: &mut Grid, view: Rect, style: &Style, mut history
             }
             m
         };
-        let mins: Vec<f32> =
-            (0..rows).flat_map(|cy| (0..cols).map(move |cx| (cx, cy))).map(|(cx, cy)| min_depth(cx, cy)).collect();
+        let mut mins = vec![0.0f32; cols * rows];
+        by_rows(&mut mins, cols, sx * sy, |cy, row| {
+            for (cx, m) in row.iter_mut().enumerate() {
+                *m = min_depth(cx, cy);
+            }
+        });
         let near = mins.iter().map(|m| m + style.separation).collect();
         let dark = (0..rows * cols)
             .map(|i| {
@@ -725,39 +765,89 @@ fn draw_with(r: &Raster, grid: &mut Grid, view: Rect, style: &Style, mut history
     }
     let m = stability.map_or(0.0, |st| st.margin.clamp(0.0, 0.9));
     let edges = (mode == Mode::Edges).then(|| EdgeField::new(r, style.edge_threshold));
-    for cy in 0..rows {
-        for cx in 0..cols {
-            let p = view.pos() + Point::new(cx as i32, cy as i32);
-            let i = cy * cols + cx;
-            let inv = if history.is_some() { s.inv_depth(cx, cy) } else { 0.0 };
-            // Last frame's choice, unless the content changed under it.
-            let prev = match (stability, history.as_deref()) {
-                (Some(st), Some(h)) => {
-                    let (prev, prev_inv) = h.cells[i];
-                    (prev != 0 && (inv - prev_inv).abs() <= st.release * inv.max(prev_inv)).then_some(prev)
+    // Cells `cy0..cy1` into `out`, where cell (cx, cy) is at `at + (cx, cy - cy0)`,
+    // with their slots of the history.
+    let convert = |out: &mut Grid, at: Point, (cy0, cy1): (usize, usize), mut hist: Option<&mut [(u32, f32)]>| {
+        for cy in cy0..cy1 {
+            for cx in 0..cols {
+                let p = at + Point::new(cx as i32, (cy - cy0) as i32);
+                let i = cy * cols + cx;
+                let slot = (cy - cy0) * cols + cx;
+                let inv = if hist.is_some() { s.inv_depth(cx, cy) } else { 0.0 };
+                // Last frame's choice, unless the content changed under it.
+                let prev = match (stability, hist.as_deref()) {
+                    (Some(st), Some(h)) => {
+                        let (prev, prev_inv) = h[slot];
+                        (prev != 0 && (inv - prev_inv).abs() <= st.release * inv.max(prev_inv)).then_some(prev)
+                    }
+                    _ => None,
+                };
+                let now = match mode {
+                    _ if dark.get(i) == Some(&true) && style.outline <= 0.0 => 0,
+                    Mode::Ramp => ramp_cell(&s, cx, cy, p, out, style, prev, m),
+                    Mode::Edges => match edge_cell(&s, edges.as_ref().unwrap(), cx, cy, p, out, style, prev, m) {
+                        Some(h) => h,
+                        None => ramp_cell(&s, cx, cy, p, out, style, prev, m),
+                    },
+                    Mode::HalfBlock => {
+                        half_cell(&s, cx, cy, p, out, style);
+                        0
+                    }
+                    Mode::Quadrant => quad_cell(&s, cx, cy, p, out, style, prev, m),
+                    Mode::Braille => braille_cell(&s, cx, cy, p, out, style, prev, m),
+                    Mode::Shapes => shape_cell(&s, style.glyphs.as_ref().unwrap(), cx, cy, p, out, style, prev, m),
+                };
+                if let Some(h) = hist.as_deref_mut() {
+                    h[slot] = (now, inv);
                 }
-                _ => None,
-            };
-            let now = match mode {
-                _ if dark.get(i) == Some(&true) && style.outline <= 0.0 => 0,
-                Mode::Ramp => ramp_cell(&s, cx, cy, p, grid, style, prev, m),
-                Mode::Edges => match edge_cell(&s, edges.as_ref().unwrap(), cx, cy, p, grid, style, prev, m) {
-                    Some(h) => h,
-                    None => ramp_cell(&s, cx, cy, p, grid, style, prev, m),
-                },
-                Mode::HalfBlock => {
-                    half_cell(&s, cx, cy, p, grid, style);
-                    0
+                if let Some(g) = &style.glow {
+                    add_glow_bg(out, p, glow_tint(s.glow[cy * cols + cx], g));
                 }
-                Mode::Quadrant => quad_cell(&s, cx, cy, p, grid, style, prev, m),
-                Mode::Braille => braille_cell(&s, cx, cy, p, grid, style, prev, m),
-                Mode::Shapes => shape_cell(&s, style.glyphs.as_ref().unwrap(), cx, cy, p, grid, style, prev, m),
-            };
-            if let Some(h) = history.as_deref_mut() {
-                h.cells[i] = (now, inv);
             }
-            if let Some(g) = &style.glow {
-                add_glow_bg(grid, p, glow_tint(s.glow[cy * cols + cx], g));
+        }
+    };
+    let hist = history.map(|h| &mut h.cells[..]);
+    let bands = bands.unwrap_or_else(|| crate::render::band_count(cols * sx, rows * sy)).min(rows);
+    if bands <= 1 {
+        convert(grid, view.pos(), (0, rows), hist);
+        return;
+    }
+    // Several threads: each converts a band of rows into its own copy of
+    // that part of the grid (cells read what is there: `Background::Keep`),
+    // copied back after. The same cells as one pass.
+    let per = rows.div_ceil(bands);
+    // (First row, the band's grid, its history.)
+    type Part<'h> = (usize, Grid, Option<&'h mut [(u32, f32)]>);
+    let mut parts: Vec<Part> = Vec::new();
+    let mut hist = hist;
+    for cy0 in (0..rows).step_by(per) {
+        let n = per.min(rows - cy0);
+        let mut g = Grid::new(cols as i32, n as i32);
+        for y in 0..n {
+            for x in 0..cols {
+                if let Some(c) = grid.get(view.pos() + Point::new(x as i32, (cy0 + y) as i32)) {
+                    g.set(Point::new(x as i32, y as i32), *c);
+                }
+            }
+        }
+        let h = hist.take().map(|h| {
+            let (mine, rest) = h.split_at_mut(n * cols);
+            hist = Some(rest);
+            mine
+        });
+        parts.push((cy0, g, h));
+    }
+    crate::render::for_each_band(parts.iter_mut().collect(), |(cy0, g, h)| {
+        let n = g.height() as usize;
+        convert(g, Point::new(0, 0), (*cy0, *cy0 + n), h.as_deref_mut());
+    });
+    for (cy0, g, _) in &parts {
+        for y in 0..g.height() {
+            for x in 0..g.width() {
+                let p = view.pos() + Point::new(x, *cy0 as i32 + y);
+                if grid.in_bounds(p) {
+                    grid.set(p, *g.get(Point::new(x, y)).unwrap());
+                }
             }
         }
     }
@@ -1506,6 +1596,51 @@ mod tests {
         // Something nearer passes in front with that same brightness: new.
         draw_stable(&flat(1, 1, 4.8 / n, 1.0), &mut g, Rect::new(0, 0, 1, 1), &style, &mut h);
         assert_eq!(glyph(&g), style.ramp[5]);
+    }
+
+    /// Bands of rows (threads) give the same cells as one pass: every
+    /// mode, glow and separation, a grid with something on it, a view
+    /// hanging over the grid's edge, and history kept over frames.
+    #[test]
+    fn bands_convert_the_same_cells_as_one_pass() {
+        let frame = |t: f32| {
+            raster(96, 120, move |x, y| {
+                let (fx, fy) = (x as f32 / 95.0, y as f32 / 119.0);
+                (fx * fx + fy * fy < 1.4).then_some(((fx * 9.0 + t).sin() * (fy * 6.0).cos()).abs())
+            })
+        };
+        let mut frames = [frame(0.0), frame(0.4)];
+        for (k, f) in frames.iter_mut().enumerate() {
+            // Depth steps, for separation.
+            for (i, d) in f.depth.iter_mut().enumerate() {
+                if d.is_finite() && (i % 96) > 40 + k * 3 {
+                    *d = 3.0;
+                }
+            }
+        }
+        let set = std::sync::Arc::new(GlyphSet::ascii(4, 6));
+        for mode in Mode::ALL {
+            let style = Style {
+                glyphs: Some(set.clone()),
+                stability: Some(Stability::default()),
+                glow: Some(Glow { threshold: 0.5, ..Glow::default() }),
+                separation: 0.5,
+                outline: 0.3,
+                ..Style::new(mode)
+            };
+            let view = Rect::new(3, 2, 24, 20);
+            let mut out = [Grid::new(22, 19), Grid::new(22, 19)];
+            for g in &mut out {
+                g.put(Point::new(20, 3), 'X', Rgba::RED, Rgba::BLUE);
+            }
+            let mut hist = [History::new(), History::new()];
+            for f in &frames {
+                for (k, bands) in [1, 4].into_iter().enumerate() {
+                    draw_in_bands(f, &mut out[k], view, &style, Some(&mut hist[k]), Some(bands));
+                }
+                assert!(out[0].cells() == out[1].cells(), "{mode:?}");
+            }
+        }
     }
 
     /// With no memory yet (first frame) or stability off, every mode gives

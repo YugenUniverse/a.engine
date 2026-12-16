@@ -26,6 +26,12 @@ ae_io = { path = "crates/ae_io" }
 ae_script = { path = "crates/ae_script" }
 ae_profile = { path = "crates/ae_profile" }
 
+[features]
+default = ["parallel"]
+# Work on several threads (`ae_core::jobs`): the CPU rasterizer and letters
+# converter, transforms, culling. Turn off for targets without threads.
+parallel = ["ae_core/parallel", "ae_world/parallel"]
+
 [workspace]
 members = ["crates/*", "tools/*"]
 resolver = "3"

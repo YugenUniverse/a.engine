@@ -1,6 +1,7 @@
+use ae_world::bevy_ecs::system::RunSystemOnce;
 use ae_world::glam::{Quat, Vec3};
 use ae_world::prelude::*;
-use ae_world::world_transform;
+use ae_world::{remember_previous, world_transform};
 
 fn close(a: Vec3, b: Vec3) -> bool {
     (a - b).length() < 1e-4
@@ -177,4 +178,131 @@ fn looking_at_faces_the_target() {
     assert!(close(t.forward(), Vec3::NEG_Z));
     let t = Transform::default().looking_at(Vec3::new(3.0, 0.0, 0.0), Vec3::Y);
     assert!(close(t.forward(), Vec3::X) && close(t.up(), Vec3::Y));
+}
+
+/// `propagate` computes only trees with a change in them, on several
+/// threads when there are many: every world transform still matches the
+/// one computed through the parents, after moves deep in a tree, new
+/// children under a resting tree, re-parenting and un-parenting.
+#[test]
+fn only_changed_trees_are_computed_and_all_stay_right() {
+    let mut sim = Sim::new();
+    let mut nodes = Vec::new();
+    // 100 trees (enough for several threads), each a chain of 6.
+    for k in 0..100 {
+        let mut parent = sim
+            .world
+            .spawn(Transform::from_xyz(k as f32, 0.0, 0.0).with_rotation(Quat::from_rotation_y(k as f32)))
+            .id();
+        nodes.push(parent);
+        for d in 0..5 {
+            let child = sim
+                .world
+                .spawn((Transform::from_xyz(0.0, 1.0, d as f32 * 0.5).with_scale(Vec3::splat(1.1)), ChildOf(parent)))
+                .id();
+            nodes.push(child);
+            parent = child;
+        }
+    }
+    let check = |sim: &Sim, nodes: &[Entity], what: &str| {
+        for &e in nodes {
+            let Some(global) = sim.world.get::<GlobalTransform>(e) else { continue };
+            let want = world_transform(&sim.world, e).unwrap();
+            assert!(close(global.translation(), want.w_axis.truncate()), "{what}: {e} at {}", global.translation());
+        }
+    };
+    sim.propagate();
+    check(&sim, &nodes, "first");
+    // Nothing changed: still right.
+    sim.propagate();
+    check(&sim, &nodes, "resting");
+    // A move deep in one tree (its root untouched).
+    sim.world.get_mut::<Transform>(nodes[6 * 7 + 3]).unwrap().translation.x += 3.0;
+    sim.propagate();
+    check(&sim, &nodes, "deep move");
+    // A new child under a resting tree.
+    let leaf = sim.world.spawn((Transform::from_xyz(0.0, 0.0, 2.0), ChildOf(nodes[6 * 20 + 5]))).id();
+    nodes.push(leaf);
+    sim.propagate();
+    check(&sim, &nodes, "new child");
+    // Into another tree, then out of every tree.
+    sim.world.entity_mut(nodes[6 * 30 + 2]).insert(ChildOf(nodes[6 * 40 + 4]));
+    sim.propagate();
+    check(&sim, &nodes, "re-parented");
+    sim.world.entity_mut(nodes[6 * 50 + 3]).remove::<ChildOf>();
+    sim.propagate();
+    check(&sim, &nodes, "un-parented");
+    let at = sim.world.get::<GlobalTransform>(nodes[6 * 50 + 3]).unwrap().translation();
+    assert!(close(at, Vec3::new(0.0, 1.0, 1.0)), "a root now: its own transform, {at}");
+}
+
+/// Losing smoothing between steps moves an entity to where it is now.
+#[test]
+fn removing_interpolation_moves_to_the_present() {
+    let mut sim = Sim::new();
+    let e = sim.world.spawn((Transform::default(), Interpolated::default())).id();
+    sim.frame(1.0 / 60.0);
+    sim.world.get_mut::<Interpolated>(e).unwrap().snap();
+    // Remembered at 0, moved to 1: drawn in between at an early alpha.
+    let mut i = sim.world.get_mut::<Interpolated>(e).unwrap();
+    *i = Interpolated::default();
+    sim.world.run_system_once(remember_previous).unwrap();
+    sim.world.get_mut::<Transform>(e).unwrap().translation.x = 1.0;
+    sim.propagate();
+    sim.world.entity_mut(e).remove::<Interpolated>();
+    sim.propagate();
+    let at = sim.world.get::<GlobalTransform>(e).unwrap().translation();
+    assert!(close(at, Vec3::new(1.0, 0.0, 0.0)), "{at}");
+}
+
+#[derive(Component, Clone, Copy, PartialEq, Debug)]
+struct Health(i32);
+
+#[derive(Component, Clone, Copy, PartialEq, Debug)]
+struct Hunger(i32);
+
+fn starve(mut q: Query<&mut Hunger>) {
+    for mut h in &mut q {
+        h.0 += 1;
+    }
+}
+
+fn hurt_by_hunger(mut q: Query<(&mut Health, &Hunger)>) {
+    for (mut h, hunger) in &mut q {
+        h.0 -= hunger.0;
+    }
+}
+
+fn heal(mut q: Query<&mut Health>) {
+    for mut h in &mut q {
+        h.0 = (h.0 + 2).min(100);
+    }
+}
+
+/// With systems on several threads, a world steps the same as with one:
+/// independent systems run side by side, declared orders hold.
+#[test]
+fn parallel_systems_step_the_same() {
+    let run = |parallel: bool| {
+        let mut sim = Sim::new();
+        sim.set_parallel(parallel);
+        sim.add_fixed((movement, (starve, hurt_by_hunger, heal).chain()));
+        for k in 0..500 {
+            sim.world.spawn((
+                Transform::from_xyz(k as f32, 0.0, 0.0),
+                Velocity(Vec3::new(0.0, 0.0, 1.0 + k as f32 * 0.01)),
+                Health(100),
+                Hunger(k % 7),
+            ));
+        }
+        for _ in 0..30 {
+            sim.frame(1.0 / 60.0);
+        }
+        let mut q = sim.world.query::<(&GlobalTransform, &Health, &Hunger)>();
+        let mut out: Vec<(Vec3, Health, Hunger)> =
+            q.iter(&sim.world).map(|(g, h, u)| (g.translation(), *h, *u)).collect();
+        out.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        out
+    };
+    assert_eq!(run(true), run(false));
 }

@@ -2,6 +2,7 @@
 
 use bevy_ecs::message::Message;
 use bevy_ecs::prelude::*;
+use bevy_ecs::schedule::SingleThreadedExecutor;
 use bevy_ecs::system::ScheduleSystem;
 
 use crate::{Time, transform};
@@ -20,6 +21,10 @@ use crate::{Time, transform};
 ///
 /// Messages (`Sim::add_message`) last two frames, so readers in either
 /// schedule see every one once.
+///
+/// Systems run one at a time, in the order they were added unless told
+/// otherwise; [`Sim::set_parallel`] runs those that touch different data
+/// at the same time.
 pub struct Sim {
     pub world: World,
     pub startup: Schedule,
@@ -51,7 +56,7 @@ impl Sim {
         post.add_systems((crate::ground::stand_on_ground, transform::propagate, crate::spatial::index_spatial).chain());
         let mut remember = Schedule::default();
         remember.add_systems(transform::remember_previous);
-        Self {
+        let mut sim = Self {
             world,
             startup: Schedule::default(),
             fixed: Schedule::default(),
@@ -61,7 +66,32 @@ impl Sim {
             remember,
             messages: Vec::new(),
             started: false,
+        };
+        // One at a time unless asked (with bevy's `multi_threaded` feature
+        // on, a schedule would otherwise default to parallel).
+        sim.set_parallel(false);
+        sim
+    }
+
+    /// Run systems that touch different data at the same time, on several
+    /// threads (with the `parallel` feature; without it this does
+    /// nothing). Systems that write what another reads still run one
+    /// after the other, but in no set order unless it is declared
+    /// (`.chain()`, `.before(…)`, `.after(…)`): declare it where order
+    /// matters before turning this on. Off by default.
+    pub fn set_parallel(&mut self, on: bool) -> &mut Self {
+        let schedules =
+            [&mut self.startup, &mut self.fixed, &mut self.update, &mut self.turn, &mut self.post, &mut self.remember];
+        for s in schedules {
+            #[cfg(feature = "parallel")]
+            if on {
+                s.set_executor(bevy_ecs::schedule::MultiThreadedExecutor::new());
+                continue;
+            }
+            let _ = on;
+            s.set_executor(SingleThreadedExecutor::new());
         }
+        self
     }
 
     pub fn add_startup<M>(&mut self, systems: impl IntoScheduleConfigs<ScheduleSystem, M>) -> &mut Self {

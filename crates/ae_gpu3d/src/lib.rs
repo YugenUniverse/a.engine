@@ -373,6 +373,8 @@ pub struct Gpu3D {
     /// instance that may cast a shadow into view (inside the shadow
     /// map's reach) is kept.
     pub cull: bool,
+    /// `draw_instanced`'s culled list, kept for its memory.
+    cull_scratch: Vec<Mat4>,
     pub fog: Option<Fog>,
     /// Glow in the pixel output ([`Gpu3D::render_layer`]).
     pub bloom: Option<Bloom>,
@@ -885,6 +887,7 @@ impl Gpu3D {
             fog: None,
             stats: Stats::default(),
             cull: true,
+            cull_scratch: Vec::new(),
             view: Rect::new(0, 0, 1, 1),
             sub: (1, 1),
             size: (1, 1),
@@ -1396,14 +1399,14 @@ impl Gpu3D {
         // Culling: out of view, and too far from the shadow's center to cast
         // into it.
         let bounds = self.mesh_ref(mesh).map(|g| g.bounds).unwrap_or_default();
-        let visible: Vec<Mat4>;
+        // (A list kept between calls: culling allocates nothing.)
+        let mut visible = std::mem::take(&mut self.cull_scratch);
+        visible.clear();
         let models = if self.cull {
             let vp = self.camera.view_proj(self.aspect());
             let (center, radius) = ((bounds.0 + bounds.1) * 0.5, (bounds.1 - bounds.0).length() * 0.5);
             let shadow = self.shadow;
-            visible = models
-                .iter()
-                .filter(|m| {
+            let keep = |m: &&Mat4| {
                     if sprite_field::in_view(&(vp * **m), bounds.0, bounds.1) {
                         return true;
                     }
@@ -1414,11 +1417,19 @@ impl Gpu3D {
                     let scale = m.x_axis.length().max(m.y_axis.length()).max(m.z_axis.length());
                     let d = ae_raster::glam::Vec2::new(c.x - sh.center.x, c.z - sh.center.z).length();
                     d < sh.radius * 1.5 + radius * scale
-                })
-                .copied()
-                .collect();
+            };
+            if models.len() >= 4096 && ae_core::jobs::parallel() {
+                // A big group (a forest, a crowd): culled in chunks on the
+                // job threads, kept in order.
+                let chunks: Vec<&[Mat4]> = models.chunks(1024).collect();
+                let kept = ae_core::jobs::map(&chunks, |c| c.iter().filter(keep).copied().collect::<Vec<_>>());
+                kept.iter().for_each(|k| visible.extend_from_slice(k));
+            } else {
+                visible.extend(models.iter().filter(keep));
+            }
             self.stats.culled += models.len() - visible.len();
             if visible.is_empty() {
+                self.cull_scratch = visible;
                 return;
             }
             &visible[..]
@@ -1457,6 +1468,7 @@ impl Gpu3D {
             painted: material.painted || material.glyphs.is_some_and(|g| g.mapping == GlyphMapping::Object),
             rich,
         });
+        self.cull_scratch = visible;
     }
 
     fn upload_frame(&mut self) {

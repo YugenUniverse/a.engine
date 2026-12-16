@@ -323,7 +323,11 @@ pub struct WorldDraws {
 /// particles go by the time).
 pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
     let _s = ae_profile::span("draw_world");
-    let patches = mesh_patches(world, g);
+    let patches = {
+        let _s = ae_profile::span("terrain patches");
+        mesh_patches(world, g)
+    };
+    let walk = ae_profile::span("visible");
     let mut visible = Vec::new();
     let mut roots = world.query_filtered::<Entity, (With<Transform>, Without<ChildOf>, Without<Hidden>)>();
     let mut stack: Vec<Entity> = roots.iter(world).collect();
@@ -336,24 +340,31 @@ pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
         }
     }
 
+    drop(walk);
+    let gather = ae_profile::span("gather");
     let mut out = WorldDraws::default();
-    let mut groups: Vec<(MeshId, Material, Vec<Mat4>)> = Vec::new();
+    // Kept between frames: the lists keep their memory.
+    let mut groups = world.remove_resource::<DrawGroups>().unwrap_or_default();
+    groups.begin();
+    // Everything an entity may draw, in one lookup per entity (the query
+    // kept between frames).
+    let mut parts = groups.parts.take().unwrap_or_else(|| world.query::<Drawn>());
     for &e in &visible {
-        let Some(global) = world.get::<GlobalTransform>(e) else { continue };
-        if let (Some(p), Some(&mesh)) = (world.get::<TerrainPatch>(e), patches.get(&e)) {
-            groups.push((mesh, p.material, vec![global.0]));
+        let Ok((global, patch, mesh_draw, model_draw, animator, ascii, field, pusher, light)) = parts.get(world, e)
+        else {
+            continue;
+        };
+        if let (Some(p), Some(&mesh)) = (patch, patches.get(&e)) {
+            groups.add(mesh, &p.material, global.0);
             out.meshes += 1;
         }
-        if let Some(d) = world.get::<MeshDraw>(e) {
-            match groups.iter_mut().find(|(m, mat, _)| *m == d.mesh && *mat == d.material) {
-                Some(group) => group.2.push(global.0),
-                None => groups.push((d.mesh, d.material, vec![global.0])),
-            }
+        if let Some(d) = mesh_draw {
+            groups.add(d.mesh, &d.material, global.0);
             out.meshes += 1;
         }
-        if let Some(d) = world.get::<ModelDraw>(e) {
+        if let Some(d) = model_draw {
             let restyle = |m: &Material| Material { glyphs: d.glyphs.or(m.glyphs), figure: d.figure || m.figure, ..*m };
-            match world.get::<Animator>(e) {
+            match animator {
                 Some(a) => {
                     let pose = a.player.pose(&d.model);
                     g.draw_model_posed(&d.gpu, &d.model, &pose, global.0, restyle);
@@ -362,7 +373,7 @@ pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
             }
             out.models += 1;
         }
-        if let Some(d) = world.get::<AsciiSpriteDraw>(e) {
+        if let Some(d) = ascii {
             let at = global.translation();
             let frame = d.frame_at(g.time);
             let place = match d.facing {
@@ -377,16 +388,16 @@ pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
             g.draw_ascii(&d.sprite, frame, place, &d.material);
             out.ascii += 1;
         }
-        if let Some(d) = world.get::<SpriteFieldDraw>(e) {
+        if let Some(d) = field {
             g.draw_sprite_field(&d.field, &d.style);
             out.fields += 1;
         }
-        if let Some(FieldPusher(push)) = world.get::<FieldPusher>(e) {
+        if let Some(FieldPusher(push)) = pusher {
             let at = global.transform_point(Vec3::new(push.at.x, 0.0, push.at.y));
             g.push_field(FieldPush { at: Vec2::new(at.x, at.z), ..*push });
             out.pushes += 1;
         }
-        if let Some(LightSource(light)) = world.get::<LightSource>(e) {
+        if let Some(LightSource(light)) = light {
             g.lights.push(match *light {
                 Light::Point { pos, color, range } => Light::Point { pos: global.transform_point(pos), color, range },
                 Light::Directional { dir, color } => {
@@ -396,6 +407,8 @@ pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
             out.lights += 1;
         }
     }
+    drop(gather);
+    groups.parts = Some(parts);
     // Particles last: bursts are consumed (a mutable borrow per entity).
     for &e in &visible {
         let Some(global) = world.get::<GlobalTransform>(e).copied() else { continue };
@@ -410,10 +423,66 @@ pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
         g.draw_particles(src.system, &src.style);
         out.particles += 1;
     }
-    for (mesh, material, at) in &groups {
+    let _s = ae_profile::span("instanced");
+    for (mesh, material, at) in &groups.list[..groups.used] {
         g.draw_instanced(*mesh, at, material);
     }
+    world.insert_resource(groups);
     out
+}
+
+/// What `draw_world` reads of a visible entity.
+type Drawn = (
+    &'static GlobalTransform,
+    Option<&'static TerrainPatch>,
+    Option<&'static MeshDraw>,
+    Option<&'static ModelDraw>,
+    Option<&'static Animator>,
+    Option<&'static AsciiSpriteDraw>,
+    Option<&'static SpriteFieldDraw>,
+    Option<&'static FieldPusher>,
+    Option<&'static LightSource>,
+);
+
+/// `draw_world`'s instances by (mesh, material), in first-seen order.
+#[derive(Resource, Default)]
+struct DrawGroups {
+    parts: Option<QueryState<Drawn>>,
+    /// The groups; the first `used` are this frame's, the rest keep their
+    /// memory for later frames.
+    list: Vec<(MeshId, Material, Vec<Mat4>)>,
+    used: usize,
+    /// The groups of each mesh (materials are compared only among those).
+    by_mesh: std::collections::HashMap<MeshId, Vec<usize>>,
+}
+
+impl DrawGroups {
+    fn begin(&mut self) {
+        self.used = 0;
+        self.by_mesh.values_mut().for_each(Vec::clear);
+        // (Meshes not drawn lately: let their entries go.)
+        if self.by_mesh.len() > 4 * self.list.len().max(64) {
+            self.by_mesh.clear();
+        }
+    }
+
+    fn add(&mut self, mesh: MeshId, material: &Material, at: Mat4) {
+        let ids = self.by_mesh.entry(mesh).or_default();
+        if let Some(&k) = ids.iter().find(|&&k| self.list[k].1 == *material) {
+            self.list[k].2.push(at);
+            return;
+        }
+        let k = self.used;
+        self.used += 1;
+        if k == self.list.len() {
+            self.list.push((mesh, *material, Vec::new()));
+        }
+        let group = &mut self.list[k];
+        (group.0, group.1) = (mesh, *material);
+        group.2.clear();
+        group.2.push(at);
+        ids.push(k);
+    }
 }
 
 /// The meshes of the world's [`TerrainPatch`]es, made again when one

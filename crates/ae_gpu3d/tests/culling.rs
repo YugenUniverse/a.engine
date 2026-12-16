@@ -47,6 +47,20 @@ fn out_of_view_instances_are_culled() {
     let s = frame(&mut g);
     assert_eq!((s.instances, s.culled), (4, 0), "{s:?}");
 
+    // A big group (culled in chunks on several threads): the same choice
+    // for each instance.
+    g.cull = true;
+    let many: Vec<Mat4> = [ahead, behind, far_side, reaching].into_iter().cycle().take(5000).collect();
+    for (shadow, culled) in
+        [(None, 2500), (Some(Shadow { center: Vec3::ZERO, radius: 8.0, ..Shadow::default() }), 1250)]
+    {
+        g.shadow = shadow;
+        g.begin(Vec3::ZERO);
+        g.draw_instanced(cube, &many, &Material::default());
+        g.render_layer();
+        assert_eq!((g.stats.instances, g.stats.culled), (5000 - culled, culled), "{:?}", g.stats);
+    }
+
     // All culled: no draw at all.
     g.cull = true;
     g.shadow = None;

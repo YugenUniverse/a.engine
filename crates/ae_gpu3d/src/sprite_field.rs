@@ -105,6 +105,7 @@ impl Gpu3D {
     /// sprite in view without one). Culls with the current camera: set it
     /// (and [`Gpu3D::fit_pixels`]) before drawing.
     pub fn draw_sprite_field(&mut self, field: &SpriteField, style: &SpriteStyle) {
+        let _s = ae_profile::span("sprite field");
         let view_proj = self.camera.view_proj(self.aspect());
         let eye = self.camera.position;
         let lod = style.lod.as_ref();
@@ -184,6 +185,7 @@ impl Gpu3D {
         fields: &[(&SpriteField, SpriteLod, f32)],
         dt: f32,
     ) -> Vec<SpriteLod> {
+        let _s = ae_profile::span("sprite budget");
         let view_proj = self.camera.view_proj(self.aspect());
         let eye = self.camera.position;
         // The chunks in view and their nearest distances, once.

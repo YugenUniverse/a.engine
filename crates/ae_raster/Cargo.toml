@@ -11,3 +11,7 @@ ae_profile = { path = "../ae_profile" }
 glam = { version = "0.34", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
+
+[dev-dependencies]
+# Tests run the threaded paths.
+ae_core = { path = "../ae_core", features = ["parallel"] }
