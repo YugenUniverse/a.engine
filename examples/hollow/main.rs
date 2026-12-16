@@ -287,6 +287,9 @@ fn hud(g: &Hollow, intro: bool, s: &mut Grid) {
     s.print(pt((w - keys.chars().count() as i32 - 3).max(1), h - 1), &format!(" {keys} "), dim, bg);
 }
 
+// The heap shows in the profiler (F3).
+aengine::profile::count_heap!();
+
 fn main() -> std::io::Result<()> {
     let config = Config {
         title: "the hollow".into(),

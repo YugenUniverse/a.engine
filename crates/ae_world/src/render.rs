@@ -322,6 +322,7 @@ pub struct WorldDraws {
 /// `g.camera` and `g.time` set (sprites turn to the camera, frames and
 /// particles go by the time).
 pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
+    let _s = ae_profile::span("draw_world");
     let patches = mesh_patches(world, g);
     let mut visible = Vec::new();
     let mut roots = world.query_filtered::<Entity, (With<Transform>, Without<ChildOf>, Without<Hidden>)>();

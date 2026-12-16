@@ -661,6 +661,7 @@ pub fn draw_stable(r: &Raster, grid: &mut Grid, view: Rect, style: &Style, histo
 }
 
 fn draw_with(r: &Raster, grid: &mut Grid, view: Rect, style: &Style, mut history: Option<&mut History>) {
+    let _s = ae_profile::span("ascii convert");
     if view.w <= 0 || view.h <= 0 || r.width() == 0 || r.height() == 0 {
         return;
     }

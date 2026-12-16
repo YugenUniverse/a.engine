@@ -888,6 +888,9 @@ fn zoom_label(z: f32) -> String {
     if z >= 1.0 { format!("{}×", z.round()) } else { format!("1/{}", (1.0 / z).round()) }
 }
 
+// The heap shows in the profiler (F3).
+aengine::profile::count_heap!();
+
 fn main() -> std::io::Result<()> {
     let seed = std::env::var("AE_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or_else(Rng::time_seed);
     let config =

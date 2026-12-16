@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use ae_core::{Grid, Rect};
 use ae_gpu3d::Gpu3D;
+use ae_profile::FrameStats;
 use ae_raster::glam::{Mat4, Vec3};
 use ae_raster::{Camera3D, Light, Material, Mesh, Mode, Renderer3D, Style, SurfaceGlyphs, ascii};
 
@@ -42,6 +43,18 @@ fn lights() -> Vec<Light> {
     ]
 }
 
+/// Runs `frame` `n` times, timing each: the average and the slowest.
+fn time(n: usize, mut frame: impl FnMut(usize)) -> FrameStats {
+    let times: Vec<f32> = (0..n)
+        .map(|f| {
+            let start = Instant::now();
+            frame(f);
+            start.elapsed().as_secs_f32() * 1000.0
+        })
+        .collect();
+    FrameStats::from_times(&times)
+}
+
 fn main() {
     let cam = Camera3D::looking_at(Vec3::new(4.0, 4.0, 8.0), Vec3::new(0.0, 0.5, 0.0), 60.0);
     let mut gpu = match Gpu3D::new() {
@@ -60,8 +73,7 @@ fn main() {
             let mut cpu = Renderer3D::for_view(view, sub, 0.5);
             cpu.camera = cam;
             cpu.lights = lights();
-            let start = Instant::now();
-            for f in 0..frames {
+            let cpu_t = time(frames, |f| {
                 let sc = scene(f as f32 * 0.05);
                 cpu.begin(Vec3::ZERO);
                 for (m, model, mat) in &sc {
@@ -69,8 +81,7 @@ fn main() {
                 }
                 cpu.end();
                 ascii::draw(cpu.raster(), &mut grid, view, &style);
-            }
-            let cpu_ms = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+            });
             // GPU (meshes uploaded once, like a real game)
             gpu.camera = cam;
             gpu.lights = lights();
@@ -86,17 +97,17 @@ fn main() {
                 gpu.render_ascii(grid, &style).unwrap();
             };
             run(0, &mut grid); // warm up (shader compile)
-            let start = Instant::now();
-            for f in 0..frames {
-                run(f, &mut grid);
-            }
-            let gpu_ms = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+            let gpu_t = time(frames, |f| run(f, &mut grid));
             println!(
-                "{w:>3}×{h:<3} {:8} ({}×{} px): CPU {cpu_ms:7.2} ms   GPU {gpu_ms:6.2} ms   ×{:.1}",
+                "{w:>3}×{h:<3} {:8} ({}×{} px): CPU {:7.2} ms (max {:7.2})   GPU {:6.2} ms (max {:6.2})   ×{:.1}",
                 mode.name(),
                 w as u32 * sub.0,
                 h as u32 * sub.1,
-                cpu_ms / gpu_ms
+                cpu_t.avg,
+                cpu_t.max,
+                gpu_t.avg,
+                gpu_t.max,
+                cpu_t.avg / gpu_t.avg
             );
         }
     }
@@ -129,12 +140,8 @@ fn main() {
             gpu.wait();
         };
         run(0, &mut gpu);
-        let start = Instant::now();
-        for f in 0..frames {
-            run(f, &mut gpu);
-        }
-        let ms = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        let t = time(frames, |f| run(f, &mut gpu));
         let extra = format!("{}{}", if glyphs { " + surface glyphs" } else { "" }, if bloom { " + bloom" } else { "" });
-        println!("layer {w}×{h} px{extra}: GPU {ms:6.2} ms");
+        println!("layer {w}×{h} px{extra}: GPU {t} ms");
     }
 }

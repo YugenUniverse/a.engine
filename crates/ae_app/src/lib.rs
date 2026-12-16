@@ -25,6 +25,7 @@ use ae_core::{
 
 pub mod actions;
 mod gamepad;
+mod profiler;
 pub use actions::{Binding, InputMap};
 pub use ae_font::FontSpec;
 use ae_render::Backend;
@@ -545,6 +546,11 @@ pub fn run<G: Game>(mut config: Config, game: G) -> io::Result<()> {
 }
 
 /// Run on a backend you made yourself. Returns the last frame drawn.
+///
+/// F3 shows the profiler ([`ae_profile`]): the last frames' CPU and GPU
+/// time against the frame budget, the costliest spans and GPU passes,
+/// and the heap. `AE_PROFILE=1` starts with it shown and prints the last
+/// frames summed up when the run ends.
 pub fn run_with<G: Game>(config: &Config, mut game: G, backend: &mut dyn Backend) -> io::Result<Grid> {
     let fit_size = |b: &dyn Backend| b.output_cells().filter(|_| config.fit_window);
     let initial = fit_size(backend).unwrap_or(pt(config.cols, config.rows));
@@ -562,13 +568,22 @@ pub fn run_with<G: Game>(config: &Config, mut game: G, backend: &mut dyn Backend
     let mut pads = gamepad::Pads::new();
     let mut last = Instant::now();
     let mut next_frame = last;
+    let mut overlay = profiler::Overlay::new(config.fps);
+    let print_profile = env("AE_PROFILE").is_some_and(|v| v != "0");
+    if print_profile {
+        overlay.show(true);
+    }
 
     loop {
+        ae_profile::frame();
         // Collect input until the next frame is due: a steady frame rate.
         next_frame += frame_time;
         backend.poll(next_frame.saturating_duration_since(Instant::now()), &mut events)?;
         pads.poll(&mut events);
         let now = Instant::now();
+        if events.iter().any(|e| matches!(e, Event::Key(k) if k.key == Key::F(3) && k.state == KeyState::Pressed)) {
+            overlay.toggle();
+        }
         if now > next_frame + frame_time {
             next_frame = now; // fell behind (debugger, slow frame): don't try to catch up
         }
@@ -600,6 +615,7 @@ pub fn run_with<G: Game>(config: &Config, mut game: G, backend: &mut dyn Backend
         ctx.layer_px = backend.layer_px(ctx.size);
         ctx.begin_frame(dt, &mut events);
         if !ctx.quit {
+            let _s = ae_profile::span("update");
             game.update(&mut ctx);
         }
         if ctx.quit {
@@ -610,12 +626,26 @@ pub fn run_with<G: Game>(config: &Config, mut game: G, backend: &mut dyn Backend
             backend.set_post_fx(applied_fx);
         }
         screen.clear(config.clear);
-        game.draw(&ctx, &mut screen);
+        {
+            let _s = ae_profile::span("draw");
+            game.draw(&ctx, &mut screen);
+        }
+        if overlay.shown {
+            let _s = ae_profile::span("profiler");
+            overlay.draw(&mut screen);
+        }
         backend.set_backdrop(ctx.backdrop.borrow().clone());
-        backend.present(&screen)?;
+        {
+            let _s = ae_profile::span("present");
+            backend.present(&screen)?;
+        }
+        ae_profile::value(profiler::CPU, now.elapsed().as_secs_f64() * 1000.0);
         if backend.finished() || config.max_frames.is_some_and(|n| ctx.frame >= n) {
             break;
         }
+    }
+    if print_profile {
+        eprint!("{}", profiler::summary(config.fps));
     }
     Ok(screen)
 }

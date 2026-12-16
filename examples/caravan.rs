@@ -1474,6 +1474,9 @@ impl Game for Caravan {
     }
 }
 
+// The heap shows in the profiler (F3).
+aengine::profile::count_heap!();
+
 fn main() -> std::io::Result<()> {
     let config =
         Config { title: "a.engine · caravan".into(), cols: 160, rows: 50, fit_window: true, ..Default::default() };

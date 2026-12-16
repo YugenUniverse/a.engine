@@ -32,6 +32,7 @@ pub use ae_gpu3d as gpu3d;
 pub use ae_io as io;
 pub use ae_nav as nav;
 pub use ae_physics as physics;
+pub use ae_profile as profile;
 pub use ae_raster as raster;
 pub use ae_render as render;
 pub use ae_rogue as rogue;

@@ -665,6 +665,9 @@ impl Viewer {
     }
 }
 
+// The heap shows in the profiler (F3).
+aengine::profile::count_heap!();
+
 fn main() -> std::io::Result<()> {
     let path = std::env::args().nth(1).unwrap_or_else(|| FOX.to_string());
     let config =

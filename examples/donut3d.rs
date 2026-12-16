@@ -50,6 +50,9 @@ impl Game for Donut {
     }
 }
 
+// The heap shows in the profiler (F3).
+aengine::profile::count_heap!();
+
 fn main() -> std::io::Result<()> {
     let mut r3d = Renderer3D::new(1, 1, 1.0);
     r3d.camera = Camera3D::looking_at(Vec3::new(0.0, 0.0, 4.2), Vec3::ZERO, 50.0);

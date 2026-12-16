@@ -1,0 +1,12 @@
+[package]
+name = "ae_profile"
+description = "a.engine profiling: CPU spans and GPU pass times per frame, a frame history, memory, and Tracy"
+version.workspace = true
+edition.workspace = true
+
+[features]
+# Also send spans and frames to the Tracy profiler (https://github.com/wolfpld/tracy).
+tracy = ["dep:tracy-client"]
+
+[dependencies]
+tracy-client = { version = "0.19", optional = true }

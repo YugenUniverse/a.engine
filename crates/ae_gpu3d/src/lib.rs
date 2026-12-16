@@ -36,6 +36,7 @@ mod shaders;
 mod skin;
 mod sprite_field;
 mod sprites;
+mod timer;
 
 use ascii_pass::AsciiPass;
 pub use ascii_sprite::{AsciiSprite, bake_ascii};
@@ -517,6 +518,8 @@ pub struct Gpu3D {
     sprite_lit_cap: usize,
     /// Sprites queued this frame (light slots used).
     sprite_lit_total: u32,
+    /// GPU pass times for the profiler (None: the device can't time).
+    timer: Option<timer::GpuTimer>,
 }
 
 impl Gpu3D {
@@ -534,6 +537,7 @@ impl Gpu3D {
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ae gpu3d"),
+            required_features: ae_render::gpu::timing_features(&adapter),
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             ..Default::default()
         }))
@@ -553,6 +557,7 @@ impl Gpu3D {
     }
 
     fn with_device(device: wgpu::Device, queue: wgpu::Queue, adapter_name: String) -> Self {
+        let timer = timer::GpuTimer::new(&device, &queue);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ae scene"),
             source: wgpu::ShaderSource::Wgsl(crate::shaders::source("scene.wgsl")),
@@ -923,6 +928,7 @@ impl Gpu3D {
             sprite_light_binds: std::collections::HashMap::new(),
             sprite_lit_cap: 1,
             sprite_lit_total: 0,
+            timer,
         }
     }
 
@@ -1404,6 +1410,7 @@ impl Gpu3D {
     }
 
     fn upload_frame(&mut self) {
+        let _s = ae_profile::span("gpu3d upload");
         self.upload_sprites_frame();
         if let Some(skin) = &mut self.skin_pass {
             skin.upload(&self.device, &self.queue);
@@ -1634,6 +1641,7 @@ impl Gpu3D {
     fn encode_scene(&mut self, encoder: &mut wgpu::CommandEncoder) {
         self.encode_prep(encoder);
         self.encode_main(encoder, Main::All);
+        self.mark(encoder, "scene");
     }
 
     /// Everything before the main pass: skinning, the field, particles,
@@ -1642,19 +1650,69 @@ impl Gpu3D {
         // Skinned meshes bend first: every pass after draws them.
         if let Some(pass) = &self.skin_pass {
             pass.encode(encoder);
+            self.mark(encoder, "skinning");
         }
         // The ground field steps first: everything after reads its state.
         if self.field.is_some() {
             self.field_pass.encode(encoder, &self.light_globals_bind);
+            self.mark(encoder, "ground field");
         }
         // Particles move before the sprites are lit and drawn.
         if let Some(p) = &self.particle_pass {
             p.encode(encoder);
+            self.mark(encoder, "particles");
         }
         if self.shadow.is_some() && self.shadow_target.0 > 1 {
             self.encode_shadow(encoder);
+            self.mark(encoder, "shadows");
         }
-        self.encode_sprite_light(encoder);
+        if !self.sprite_draws.is_empty() {
+            self.encode_sprite_light(encoder);
+            self.mark(encoder, "sprite light");
+        }
+    }
+
+    /// An encoder for a frame's work, timed for the profiler when it's on
+    /// (and last frames' times collected).
+    fn encoder(&mut self) -> wgpu::CommandEncoder {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        if let Some(t) = &mut self.timer {
+            t.collect(&self.device);
+            t.begin(&mut encoder);
+        }
+        encoder
+    }
+
+    /// The GPU work recorded since the last mark was `name` (profiler).
+    fn mark(&mut self, encoder: &mut wgpu::CommandEncoder, name: &'static str) {
+        if let Some(t) = &mut self.timer {
+            t.mark(encoder, name);
+        }
+    }
+
+    /// Submits a frame's encoder (its times on their way back).
+    fn submit(&mut self, mut encoder: wgpu::CommandEncoder) {
+        if let Some(t) = &mut self.timer {
+            t.finish(&mut encoder);
+        }
+        let _s = ae_profile::span("gpu3d submit");
+        self.queue.submit([encoder.finish()]);
+        if let Some(t) = &mut self.timer {
+            t.submitted();
+        }
+    }
+
+    /// Waits for the GPU times in flight and hands them to the profiler
+    /// (benchmarks and tests; a game's times arrive by themselves).
+    pub fn flush_timings(&mut self) {
+        if let Some(t) = &mut self.timer {
+            t.flush(&self.device);
+        }
+    }
+
+    /// The device can time GPU passes (profiler GPU times).
+    pub fn can_time(&self) -> bool {
+        self.timer.is_some()
     }
 
     /// The automatic exposure now and the log-average brightness it was
@@ -1682,12 +1740,14 @@ impl Gpu3D {
     /// transparent (`Background::Keep`) so the strokes show between
     /// letters; where a solid is, the layer is dark under its letters.
     pub fn render_hybrid(&mut self, grid: &mut Grid, style: &Style) -> Result<Layer, String> {
+        let _s = ae_profile::span("gpu3d render");
         self.hybrid_pass = true;
         self.upload_frame();
         self.hybrid_pass = false;
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut encoder = self.encoder();
         self.encode_prep(&mut encoder);
         self.encode_main(&mut encoder, Main::Solids);
+        self.mark(&mut encoder, "solids");
         let letters_view = match self.fine_grid {
             Some((c, r)) => Rect::new(0, 0, c as i32, r as i32),
             None => self.view,
@@ -1708,8 +1768,10 @@ impl Gpu3D {
             style,
             true,
         );
+        self.mark(&mut encoder, "letters convert");
         self.ascii.read_back = true;
         self.encode_main(&mut encoder, Main::Sprites);
+        self.mark(&mut encoder, "sprites");
         if self.layer.as_ref().is_none_or(|l| l.1.size != self.out_size) {
             self.layer = Some(Layer::create(&self.device, self.out_size));
         }
@@ -1726,6 +1788,9 @@ impl Gpu3D {
             self.place_px(),
             self.bloom,
         );
+        if let Some(tm) = &mut self.timer {
+            tm.mark(&mut encoder, "layer + bloom");
+        }
         if let (Some(grid_size), Some((first, chars))) = (self.fine_grid, fine.as_ref()) {
             self.letters_pass.encode(
                 &self.device,
@@ -1740,10 +1805,14 @@ impl Gpu3D {
                 (*first, chars),
                 &t.color_view,
             );
+            if let Some(tm) = &mut self.timer {
+                tm.mark(&mut encoder, "fine letters");
+            }
         }
         let layer = layer.clone();
-        self.queue.submit([encoder.finish()]);
+        self.submit(encoder);
         if self.fine_grid.is_none() {
+            let _s = ae_profile::span("letters readback");
             self.ascii.pipelined = self.pipelined_letters;
             self.ascii.apply(&self.device, n, grid, self.view, style)?;
             self.ascii.pipelined = false;
@@ -1949,12 +2018,14 @@ impl Gpu3D {
     /// Render the queued scene and read the G-buffer back as a [`Raster`]
     /// (for the CPU ASCII converter, tests and screenshots).
     pub fn render_raster(&mut self) -> Result<Raster, String> {
+        let _s = ae_profile::span("gpu3d render");
         self.upload_frame();
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut encoder = self.encoder();
         self.encode_scene(&mut encoder);
         let t = self.targets.as_ref().unwrap();
         let readback = t.encode_readback(&self.device, &mut encoder);
-        self.queue.submit([encoder.finish()]);
+        self.submit(encoder);
+        let _r = ae_profile::span("raster readback");
         readback.read(&self.device, self.pixel_aspect)
     }
 
@@ -1962,10 +2033,11 @@ impl Gpu3D {
     /// entirely on the GPU. Show it with `Ctx::set_backdrop`; the texture
     /// is reused while the size stays the same (the returned id too).
     pub fn render_layer(&mut self) -> Layer {
+        let _s = ae_profile::span("gpu3d render");
         self.glyph_pass = true;
         self.upload_frame();
         self.glyph_pass = false;
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut encoder = self.encoder();
         self.encode_scene(&mut encoder);
         // A new texture only when the size changes (the window keeps its
         // bind group); the pass itself follows G-buffer rebuilds.
@@ -1985,8 +2057,10 @@ impl Gpu3D {
             self.place_px(),
             self.bloom,
         );
-        self.queue.submit([encoder.finish()]);
-        layer.clone()
+        let layer = layer.clone();
+        self.mark(&mut encoder, "layer + bloom");
+        self.submit(encoder);
+        layer
     }
 
     /// Register glyphs for [`ae_raster::SurfaceGlyphs`], in any order: they
@@ -2039,8 +2113,9 @@ impl Gpu3D {
     /// Cells remember last frame's glyphs as `style.stability` says, so
     /// they don't shimmer while the camera or the scene moves.
     pub fn render_ascii(&mut self, grid: &mut Grid, style: &Style) -> Result<(), String> {
+        let _s = ae_profile::span("gpu3d render");
         self.upload_frame();
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut encoder = self.encoder();
         self.encode_scene(&mut encoder);
         self.ease_exposure(style);
         let t = self.targets.as_ref().unwrap();
@@ -2056,7 +2131,9 @@ impl Gpu3D {
             style,
             true,
         );
-        self.queue.submit([encoder.finish()]);
+        self.mark(&mut encoder, "letters convert");
+        self.submit(encoder);
+        let _r = ae_profile::span("letters readback");
         self.ascii.apply(&self.device, n, grid, self.view, style)
     }
 

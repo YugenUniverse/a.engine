@@ -67,6 +67,7 @@ In any game, Ctrl + wheel or Ctrl + `=` / `-` / `0` changes the font zoom in the
 | `AE_SNAPSHOT=out.png` | save the last frame as a PNG when the program ends |
 | `AE_EXIT_AFTER=N` | quit after N frames (smoke tests) |
 | `AE_COLOR=truecolor\|256` | terminal color mode |
+| F3, `AE_PROFILE=1` | the profiler: CPU and GPU time a frame against the budget, the costliest spans and GPU passes, the heap; `AE_PROFILE=1` starts with it shown and prints a summary at exit |
 
 ## Layout
 
@@ -76,7 +77,8 @@ In any game, Ctrl + wheel or Ctrl + `=` / `-` / `0` changes the font zoom in the
 | `crates/ae_core` | `Cell`, `Rgba`, `Grid`, `Layers`, auto-joining box drawing, color markup, CP437, geometry, input types, `Camera2D`, `Array2D`, `Rng`, text wrapping, bars, `MessageLog` |
 | `crates/ae_font` | fonts (bundled Noto Sans Mono, TTF, CP437 sheets, built-in 8×8), procedural box/block/braille glyphs, glyph atlas, software renderer |
 | `crates/ae_render` | `Backend` trait; GPU window (wgpu + winit, CRT post pass); diffing terminal backend; headless backend |
-| `crates/ae_app` | `Game` trait, `Ctx` (time, input, post FX, zoom), frame loop, backend selection, grid that follows the window |
+| `crates/ae_app` | `Game` trait, `Ctx` (time, input, post FX, zoom), frame loop, backend selection, grid that follows the window, the profiler overlay (F3) |
+| `crates/ae_profile` | profiling: CPU spans, GPU pass times, frame history and reports (p99, max), a counting allocator, optional Tracy (`tracy` feature) |
 | `crates/ae_rogue` | symmetric shadowcasting FOV, colored lights, A*, Dijkstra maps (chase/flee), BSP / cave / drunkard map generators |
 | `crates/ae_gpu3d` | wgpu 3D renderer (`Gpu3D`): meshes on the GPU, instanced draws, G-buffer, the ASCII pass as a compute shader (all modes, tested against `ae_raster`) |
 | `crates/ae_raster` | software 3D rasterizer (`Renderer3D`, depth/normal buffers, lights), `Camera3D` + `Orbit` + picking, meshes (primitives, OBJ), raster → glyph converters (ramp, edges, half/quadrant blocks, braille, shape matching), image conversion |

@@ -602,6 +602,9 @@ impl Game for Shader {
     }
 }
 
+// The heap shows in the profiler (F3).
+aengine::profile::count_heap!();
+
 fn main() -> std::io::Result<()> {
     let obj = std::env::args().skip(1).find(|a| !a.starts_with("--"));
     let config =

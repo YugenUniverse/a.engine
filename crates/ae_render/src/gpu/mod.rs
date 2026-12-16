@@ -546,6 +546,14 @@ fn cell_alpha(cell: &ae_core::Cell) -> (u8, u8) {
     (q(fg), q(bg))
 }
 
+/// The features a device is asked for when the adapter has them: GPU
+/// timestamps between passes, for the profiler (`ae_profile`). Nothing is
+/// required: without them GPU times are left out.
+pub fn timing_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    let want = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+    if adapter.features().contains(want) { want } else { wgpu::Features::empty() }
+}
+
 /// Request a device suited to the renderer. With compute shaders available
 /// it asks for `downlevel_defaults` limits, so the device can be shared with
 /// the 3D renderer ([`GpuContext`]); otherwise WebGL2-level limits.
@@ -554,6 +562,7 @@ pub(crate) fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, w
     let ask = |limits: wgpu::Limits| {
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("a.engine"),
+            required_features: timing_features(adapter),
             required_limits: limits.using_resolution(adapter.limits()),
             ..Default::default()
         }))

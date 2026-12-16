@@ -88,7 +88,9 @@ impl Sim {
     /// index, views and light up to date, so the next turn's rules and
     /// the next frame see its result.
     pub fn turn(&mut self) {
+        let _s = ae_profile::span("sim turn");
         self.turn.run(&mut self.world);
+        let _p = ae_profile::span("sim post");
         self.post.run(&mut self.world);
     }
 
@@ -137,6 +139,7 @@ impl Sim {
 
     /// Run one frame, `real` seconds after the last.
     pub fn frame(&mut self, real: f32) {
+        let _s = ae_profile::span("sim frame");
         if !self.started {
             self.started = true;
             self.startup.run(&mut self.world);
@@ -145,14 +148,22 @@ impl Sim {
             self.post.run(&mut self.world);
         }
         let steps = self.world.resource_mut::<Time>().advance(real);
+        let fixed = ae_profile::span("sim fixed");
         for _ in 0..steps {
             self.remember.run(&mut self.world);
             self.world.resource_mut::<Time>().enter_fixed();
             self.fixed.run(&mut self.world);
             self.world.resource_mut::<Time>().leave_fixed();
         }
-        self.update.run(&mut self.world);
-        self.post.run(&mut self.world);
+        drop(fixed);
+        {
+            let _s = ae_profile::span("sim update");
+            self.update.run(&mut self.world);
+        }
+        {
+            let _s = ae_profile::span("sim post");
+            self.post.run(&mut self.world);
+        }
         for update in &self.messages {
             update(&mut self.world);
         }

@@ -9,6 +9,7 @@ serde = { version = "1", features = ["derive"] }
 ron = "0.12"
 erased-serde = "0.4"
 ae_raster = { path = "../ae_raster" }
+ae_profile = { path = "../ae_profile" }
 bevy_ecs = { version = "0.20", default-features = false, features = ["std"] }
 ae_gpu3d = { path = "../ae_gpu3d" }
 ae_asset = { path = "../ae_asset" }

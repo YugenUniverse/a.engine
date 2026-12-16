@@ -146,6 +146,9 @@ impl Game for Gallery {
     }
 }
 
+// The heap shows in the profiler (F3).
+aengine::profile::count_heap!();
+
 fn main() -> std::io::Result<()> {
     let config =
         Config { title: "a.engine · ui gallery".into(), cols: 80, rows: 24, fit_window: true, ..Default::default() };

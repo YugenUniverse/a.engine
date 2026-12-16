@@ -1688,6 +1688,9 @@ impl Game for Crypt {
     }
 }
 
+// The heap shows in the profiler (F3).
+aengine::profile::count_heap!();
+
 fn main() -> std::io::Result<()> {
     let config =
         Config { title: "a.engine · crypt".into(), cols: 120, rows: 45, fit_window: true, ..Default::default() };

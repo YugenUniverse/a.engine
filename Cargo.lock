@@ -38,6 +38,7 @@ version = "0.1.0"
 dependencies = [
  "ae_core",
  "ae_font",
+ "ae_profile",
  "ae_render",
  "gilrs",
 ]
@@ -116,6 +117,7 @@ dependencies = [
  "ae_asset",
  "ae_core",
  "ae_font",
+ "ae_profile",
  "ae_raster",
  "ae_render",
  "bytemuck",
@@ -163,11 +165,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae_profile"
+version = "0.1.0"
+dependencies = [
+ "tracy-client",
+]
+
+[[package]]
 name = "ae_raster"
 version = "0.1.0"
 dependencies = [
  "ae_core",
  "ae_font",
+ "ae_profile",
  "glam 0.34.3",
  "image",
  "serde",
@@ -231,6 +241,7 @@ dependencies = [
  "ae_font",
  "ae_fx",
  "ae_gpu3d",
+ "ae_profile",
  "ae_raster",
  "ae_render",
  "ae_rogue",
@@ -257,6 +268,7 @@ dependencies = [
  "ae_io",
  "ae_nav",
  "ae_physics",
+ "ae_profile",
  "ae_raster",
  "ae_render",
  "ae_rogue",
@@ -3474,6 +3486,26 @@ name = "tracing-core"
 version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
+
+[[package]]
+name = "tracy-client"
+version = "0.19.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35acccc9485dbf035f1c6d5b73125e5c31141e8e4a7b7af0cfa5004fcd186db2"
+dependencies = [
+ "once_cell",
+ "tracy-client-sys",
+]
+
+[[package]]
+name = "tracy-client-sys"
+version = "0.31.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "971f90be8b682a04fb4df866413f0d39bf9ea64876df726e076e8e1450821872"
+dependencies = [
+ "cc",
+ "windows-targets",
+]
 
 [[package]]
 name = "triple_buffer"

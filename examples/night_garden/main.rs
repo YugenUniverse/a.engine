@@ -2988,6 +2988,9 @@ impl Garden {
     }
 }
 
+// The heap shows in the profiler (F3).
+aengine::profile::count_heap!();
+
 fn main() -> std::io::Result<()> {
     let config =
         Config {

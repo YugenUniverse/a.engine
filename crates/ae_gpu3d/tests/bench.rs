@@ -76,11 +76,17 @@ fn meadow_at_1080p() {
         g.render_scale = scale;
         g.fit_pixels(Rect::new(0, 0, 240, 68), (1920, 1080));
         let mut start = Instant::now();
+        // GPU time per frame too, from the timestamps (the slow end
+        // matters as much as the average).
+        ae_profile::set_enabled(true);
         for f in 0..FRAMES + 5 {
             if f == 5 {
                 g.wait();
+                g.flush_timings();
+                ae_profile::clear();
                 start = Instant::now();
             }
+            ae_profile::frame();
             let t = f as f32 / 60.0;
             // The walkers round the circle, the camera following and
             // turning, so every side of the meadow is seen.
@@ -148,11 +154,22 @@ fn meadow_at_1080p() {
         }
         g.wait();
         let ms = start.elapsed().as_secs_f64() * 1e3 / FRAMES as f64;
+        g.flush_timings();
+        ae_profile::frame();
         eprintln!(
             "{figures:2} figures, 1080p at {:3.0}% inside: {ms:5.1} ms a frame ({:3.0} fps)",
             scale * 100.0,
             1000.0 / ms
         );
+        let r = ae_profile::report(FRAMES + 1);
+        if let Some(gpu) = r.gpu {
+            eprintln!("   GPU {gpu}");
+            let mut passes = r.passes.clone();
+            passes.sort_by(|a, b| b.ms.total_cmp(&a.ms));
+            let top: Vec<String> = passes.iter().take(4).map(|p| format!("{} {:.2}", p.name, p.ms)).collect();
+            eprintln!("   costliest passes (ms): {}", top.join(" · "));
+        }
+        ae_profile::set_enabled(false);
         results.push((figures, scale, ms));
     }
     if let Ok(max) = std::env::var("AE_BENCH_MAX_MS").map(|v| v.parse::<f64>().expect("AE_BENCH_MAX_MS: a number")) {

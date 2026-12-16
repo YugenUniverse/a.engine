@@ -700,7 +700,21 @@ Plan:
     - Larger reworks are sorted into this milestone's backlog, not done on the spot.
     - Performance findings go to the backlog below.
   - **Done when:** every crate is marked read in `REVIEW.md`; every bug found is fixed and tested; `cargo test --workspace`, the examples' tests and clippy are clean; and the examples still run and look the same in the window.
-- Profiling: a frame timeline overlay, `tracy` integration, GPU timings, a memory view.
+  - [x] Done (2026-12-16): every crate read; 49 bugs fixed, each with a test; 71 risks recorded in `docs/REVIEW.md`; performance findings added to the backlog below.
+- [x] **Profiling** (2026-12-16): the new `ae_profile` crate, and an overlay in every game.
+  - **CPU spans:** `let _s = ae_profile::span("name");` times until the end of its scope, nested and per thread. While profiling is off, a span costs one atomic load. `ae_app` marks `update`, `draw`, `present` and the overlay itself; `Sim::frame` marks its schedules (`sim fixed`, `sim update`, `sim post`); `draw_world`, the CPU converter (`ascii convert`) and `Gpu3D`'s `upload`, `render`, `submit` and readbacks are marked too.
+  - **GPU timings:** wgpu 31's GL backend has timestamp queries (through `GL_ARB_timer_query`; the UHD 620 has them), so the old "GL has no timestamps" note was wrong. Devices ask for `TIMESTAMP_QUERY` and `TIMESTAMP_QUERY_INSIDE_ENCODERS` when the adapter has them (`ae_render::gpu::timing_features`). `Gpu3D` writes a timestamp after each group of passes: skinning, ground field, particles, shadows, sprite light, solids, scene, letters convert, sprites, layer + bloom, fine letters. They are read back through a ring of four buffers without waiting, and each time is filed under the frame that drew it. On a device without timestamps, the GPU lines say so.
+    - Mesa's GL quirk: the first timestamps of a submission, the ones before its first real GPU work, sometimes come from another clock, more than an hour off. Neither a buffer clear nor a render-pass clear before them helped. So the last timestamp is trusted, and a section is timed only if both its ends are consistent with it. In the night garden, 298 of 300 frames get timed; the first sections of some frames are left out.
+  - **Frames:** the last 300 are kept, each with its wall time, its CPU work time (from after the input wait to after `present`), its spans, its GPU passes, its numbers (`ae_profile::value`) and its allocations. `report` gives averages, p50/p95/p99/max (`FrameStats`) and the costliest spans.
+  - **The overlay (F3, or `AE_PROFILE=1`):**
+    - CPU and GPU time a frame, as two graphs on one scale against a dotted budget line. CPU bars are green within the budget, yellow within twice it, red beyond.
+    - The average of the last 30 frames, and the p99 and max of all 300.
+    - The costliest spans with their nesting, the GPU passes in draw order, and the heap.
+    - Profiling runs only while the overlay is shown. `AE_PROFILE=1` also prints the summary when the run ends.
+  - **Memory:** `ae_profile::count_heap!()` makes `CountingAlloc` the program's allocator. It counts the heap in use, its peak, and allocations per frame. The examples install it.
+  - **Tracy:** the `tracy` cargo feature of `ae_profile` sends spans, frame marks, GPU times and values to Tracy while it is connected.
+  - **Benchmarks:** `bench3d` times each frame and reports the max beside the average. The `ae_gpu3d` bench test reports per-frame GPU p50/p99/max and the costliest passes from the timestamps.
+  - Not done: GPU memory. wgpu's allocator report isn't available on GL; count our own buffers and textures if it's needed.
 - Optimization backlog, collected during development (each with where it was measured):
   - Native 1080p at 60 fps for the M5 meadow (59 fps headless, 48–60 in the window, 8 figures): the items below.
   - Making sounds in code at start (M8, 2026-12-12; `cargo test --release -p ae_audio synth_cost -- --ignored --nocapture`): the night garden's set takes ~0.6 s in a release build, most of it the two 12 s music pads (190 ms each: 20 detuned saw voices with a sine for drift each sample); a debug build ~3×. Caching the moving filter's coefficient saved little. If it matters: make them on a thread while the window opens, cache them to disk, or drop the per-sample drift sine.
@@ -723,14 +737,20 @@ Plan:
   - ae_ai: behavior trees recompute subtree sizes every tick (store them once); `perceive` rays every creature to every target each step (cull with the spatial index, spread checks over steps).
   - ae_script: each hook call builds a Scope, clones two Arcs, copies the RNG and allocates the hook's name to look it up; `run` collects and sorts every scripted entity each frame. Measure with a few thousand scripted entities.
   - ae_editor: inspector rows clone every value each frame (a terrain's heights too); the hierarchy walks the tree each frame and click; `ground_hit` marches up to 400 m with a patch scan a step (64 times for a brush ring). Undo keeps whole terrain patches per stroke: keep the touched region.
+  - First profiler readings (2026-12-16, F3 in the window at 1480×900, UHD 620):
+    - Meadow: GPU 10–15 ms a frame. Grass sprites are the largest pass at 3.9–4.6 ms; then letters convert 1.7, solids 0.9–1.0, sprite light 0.6–1.3, fine letters 0.6–0.9, layer + bloom 0.6–0.7, shadows 0.3–0.6. CPU 5.5–13 ms, of which `gpu3d submit` (the GL driver) takes 2.8–5.5 and `gpu3d upload` 0.7–2.3.
+    - Night garden: GPU 14–17 ms. Grass sprites 4.6 ms, letters convert 2.6–3.5 (max 11), solids 1.4–1.9, skinning 0.3–1.0.
+    - Allocations a frame: meadow ~1.5–2.5k, night garden ~4.3k, rogue_demo ~460. Find the steady per-frame ones and reuse their buffers; with the spans, this is where to look first.
+    - The `ae_gpu3d` bench (1080p headless, pipelined, the camera circling): with 8 figures, GPU avg 19.9 ms and p99 25.9; the single `scene` pass of `render_layer` takes 14.4 of it. With 32 figures: 25.5 ms, and skinning grows from 1.4 to 3.6 ms, most of the 32-figure cost (the "Many characters" item). At 80%: 15.5, p99 18.2.
+    - The overlay costs 0.6 ms of CPU a frame while shown (drawing it, and copying 300 frames out of the history). Draw it from the cached report and only the newest columns if that matters.
   - Many characters: 32 figures cost ~2.4 ms more than 8. Fewer dispatches (skin all characters in one), instanced drawing of copies.
   - Cascaded shadow maps for large views: one 2048 map reaches ~100 m ahead in the expanse, and past it there are no shadows. Two or three cascades (sharp near, coarse far, blended at their seams) would cover the view out to the fog for about the cost of one more pass each.
   - Shadows (~1.5 ms): keep a static shadow map for what doesn't move and redraw only moving casters; smaller maps far from the camera.
-  - GPU timings per pass: GL has no timestamp queries in wgpu, so costs are found by switching parts off; a portable timer (a Vulkan path, or query objects through GL) would make every item above measurable.
-  - Benchmarks: report the slowest frames as well as the average (a moving camera swings between 48 and 60).
+  - [x] GPU timings per pass: done with the profiler (timestamp queries work on GL). Costs no longer need finding by switching parts off: F3 shows them.
+  - [x] Benchmarks: report the slowest frames as well as the average. Done: `FrameStats` (p50/p95/p99/max) in `bench3d` and the `ae_gpu3d` bench.
   - World transforms (`ae_world::propagate`) are recomputed for every entity every frame: skip unchanged subtrees with change detection (`Changed<Transform>`, a dirty flag down the tree), and run big hierarchies in parallel. Fine at the caravan's 128 entities; measure at 10k+.
   - The caravan at 1080p (headless, pipelined, camera circling): 16–17 ms, 58–62 fps; the window adds ~2 ms, so auto resolution settles near 70%. Costs: grass 3.6 ms, shadows 1.6–2.3, bloom 1.5–2.1 (already at quarter resolution: look at the passes' fixed cost on GL), surface glyphs 1–2, ground field 0.5–0.9, particles, the walker and fog under 0.5 each.
-  - CPU time per frame can't be read on GL: submitting waits for the GPU (the CPU's share shrinks with resolution), so CPU and GPU costs need real timers (the GPU-timings item).
+  - CPU time per frame on GL: now measured with the profiler's spans. Submitting is where GL's driver works on the CPU: `gpu3d submit` takes 2.8–5.5 ms of the meadow's CPU frame (4.5–10 ms) and is the largest CPU span. See the profiler entries.
   - `animate` computes a pose for an animator's events and `draw_world` computes it again to draw: compute once a frame and keep it on the entity (also what attaching things to bones will need).
   - `draw_world` looks up each component per entity (`world.get`): use one query per kind over the visible set, and re-send a particle emitter only when its entity moved.
   - `draw_world` walks the hierarchy for `Hidden`, gathers draws by a linear search on (mesh, material) and allocates its lists each frame: keep the lists between frames, key the groups by a hash, and cache the visible set until something is hidden or re-parented. Frustum culling is per instance in `Gpu3D` now; culling here, before the per-entity work, would save the CPU side too.
