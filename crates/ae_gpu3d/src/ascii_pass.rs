@@ -50,6 +50,8 @@ pub struct AsciiPass {
     glow_pipelines: [wgpu::ComputePipeline; 3],
     /// Each cell's nearest depth (`Style::separation`).
     depth_pipeline: wgpu::ComputePipeline,
+    /// Glow's extract and the cell depths in one pass (both on).
+    pre_pipeline: wgpu::ComputePipeline,
     /// The automatic exposure's metering (`Style::auto_exposure`).
     meter_pipeline: wgpu::ComputePipeline,
     /// The automatic exposure, kept from frame to frame (exposure, metered,
@@ -103,6 +105,7 @@ impl AsciiPass {
         self.edge_pipeline = fresh.edge_pipeline;
         self.glow_pipelines = fresh.glow_pipelines;
         self.depth_pipeline = fresh.depth_pipeline;
+        self.pre_pipeline = fresh.pre_pipeline;
         self.meter_pipeline = fresh.meter_pipeline;
     }
 
@@ -178,6 +181,7 @@ impl AsciiPass {
             edge_pipeline: make("edges_main"),
             glow_pipelines: [make("glow_extract"), make("glow_blur_x"), make("glow_blur_y")],
             depth_pipeline: make("cell_depth_main"),
+            pre_pipeline: make("cell_pre_main"),
             meter_pipeline: make("meter_main"),
             meter: storage_buf(device, "ae ascii meter", 16, wgpu::BufferUsages::COPY_SRC),
             ease: 1.0,
@@ -367,13 +371,20 @@ impl AsciiPass {
                 pass.set_pipeline(&self.edge_pipeline);
                 pass.dispatch_workgroups(raster_size.0.div_ceil(8), raster_size.1.div_ceil(8), 1);
             }
-            if style.glow.is_some() {
+            let (glow, depth) = (style.glow.is_some(), style.separation > 0.0);
+            if glow && depth {
+                // One read of the frame for both.
+                for p in [&self.pre_pipeline, &self.glow_pipelines[1], &self.glow_pipelines[2]] {
+                    pass.set_pipeline(p);
+                    pass.dispatch_workgroups(cols.div_ceil(8), rows.div_ceil(8), 1);
+                }
+            } else if glow {
                 for p in &self.glow_pipelines {
                     pass.set_pipeline(p);
                     pass.dispatch_workgroups(cols.div_ceil(8), rows.div_ceil(8), 1);
                 }
             }
-            if style.separation > 0.0 {
+            if depth && !glow {
                 pass.set_pipeline(&self.depth_pipeline);
                 pass.dispatch_workgroups(cols.div_ceil(8), rows.div_ceil(8), 1);
             }

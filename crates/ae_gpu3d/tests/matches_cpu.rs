@@ -239,15 +239,19 @@ fn gpu_ascii_matches_cpu_ascii() {
     let c = cpu();
     let glyphs = std::sync::Arc::new(ae_raster::GlyphSet::ascii(4, 4));
     for mode in Mode::ALL {
-        for (color, bg, glow) in [
-            (ae_raster::ColorStyle::Full, ae_raster::Background::Keep, false),
-            (ae_raster::ColorStyle::Gray, ae_raster::Background::Shade(0.3), false),
-            (ae_raster::ColorStyle::Full, ae_raster::Background::Keep, true),
+        // Glow and separation together take a combined GPU pass.
+        for (color, bg, glow, sep) in [
+            (ae_raster::ColorStyle::Full, ae_raster::Background::Keep, false, 0.0),
+            (ae_raster::ColorStyle::Gray, ae_raster::Background::Shade(0.3), false, 0.0),
+            (ae_raster::ColorStyle::Full, ae_raster::Background::Keep, true, 0.0),
+            (ae_raster::ColorStyle::Full, ae_raster::Background::Keep, false, 0.3),
+            (ae_raster::ColorStyle::Full, ae_raster::Background::Keep, true, 0.3),
         ] {
             let mut style = Style::new(mode);
             style.color = color;
             style.background = bg;
             style.glow = glow.then_some(ae_raster::Glow { threshold: 0.4, radius: 3.0, ..Default::default() });
+            style.separation = sep;
             style.glyphs = Some(glyphs.clone());
             let (mut gc, mut gg) = (Grid::new(VIEW.w, VIEW.h), Grid::new(VIEW.w, VIEW.h));
             ascii::draw(&c, &mut gc, VIEW, &style);
@@ -272,7 +276,12 @@ fn gpu_ascii_matches_cpu_ascii() {
             if glow {
                 assert!(tinted > 100, "glow tints cells: {tinted}");
             }
-            eprintln!("{:8} {color:?} glow {glow}: glyphs {:.2}%  colors {:.2}%", mode.name(), gs * 100.0, cs * 100.0);
+            eprintln!(
+                "{:8} {color:?} glow {glow} sep {sep}: glyphs {:.2}%  colors {:.2}%",
+                mode.name(),
+                gs * 100.0,
+                cs * 100.0
+            );
             assert!(gs > 0.995, "{} glyphs agree in {:.2}%", mode.name(), gs * 100.0);
             assert!(cs > 0.99, "{} colors agree in {:.2}%", mode.name(), cs * 100.0);
         }

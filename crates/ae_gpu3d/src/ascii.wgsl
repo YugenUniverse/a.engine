@@ -234,17 +234,24 @@ var<private> dim: f32 = 1.0;
 // Occluder depths past this are ASCII art (see `fs_occluder`).
 const ART_OCCLUDER: f32 = 1e8;
 
-// The nearest view depth in cell (cx, cy) (3.4e38: nothing there), and
-// the style id of the surface there (1: a character).
-fn cell_min_depth(cx: u32, cy: u32) -> vec2<f32> {
+// The nearest view depth in cell (cx, cy) (3.4e38: nothing there), the
+// style id of the surface there (1: a character), and `cell_inv_depth`
+// (one read of the cell for both).
+fn cell_min_depth(cx: u32, cy: u32) -> vec3<f32> {
     var m = 3.4e38;
     var at = vec2<i32>(-1, -1);
+    var inv = 0.0;
+    var n = 0u;
     for (var y = cy * p.sub.y; y < (cy + 1u) * p.sub.y; y = y + 1u) {
         for (var x = cx * p.sub.x; x < (cx + 1u) * p.sub.x; x = x + 1u) {
+            let a = texel(x, y).a;
+            if (a > 0.0) {
+                inv = inv + 1.0 / max(a, 1e-6);
+                n = n + 1u;
+            }
             // Negative: an occluder (drawn behind the cells), counted here,
             // unless it is ASCII art (it hides only where it is drawn: the
             // cell keeps what shows through its gaps, and no outline).
-            let a = texel(x, y).a;
             if (a < -ART_OCCLUDER) { continue; }
             let d = abs(a);
             if (d > 0.0 && d < m) {
@@ -255,7 +262,8 @@ fn cell_min_depth(cx: u32, cy: u32) -> vec2<f32> {
     }
     var id = 0.0;
     if (at.x >= 0) { id = textureLoad(normal_tex, at, 0).w; }
-    return vec2<f32>(m, id);
+    if (n > 0u) { inv = inv / f32(n); }
+    return vec3<f32>(m, id, inv);
 }
 
 // Cell (cx, cy)'s nearest depth, from the `cell_depth_main` pass.
@@ -275,7 +283,7 @@ fn cell_depth_main(@builtin(global_invocation_id) id: vec3<u32>) {
     let cols = u32(p.view.z);
     if (id.x >= cols || id.y >= u32(p.view.w)) { return; }
     let d = cell_min_depth(id.x, id.y);
-    scratch[u32(p.look2.y) + id.y * cols + id.x] = vec4<f32>(d.x, d.y, 0.0, 0.0);
+    scratch[u32(p.look2.y) + id.y * cols + id.x] = vec4<f32>(d, 0.0);
 }
 
 fn texel(x: u32, y: u32) -> vec4<f32> {
@@ -643,19 +651,34 @@ fn shape_contrast() -> f32 {
 }
 
 fn shape_cell(idx: u32, cx: u32, cy: u32, px: i32, py: i32, prev: u32) -> u32 {
-    let a = part(cx, cy, 1u, 1u, 0u, 0u);
-    if (coverage(a) < p.f1.x * 0.5) { return 0u; }
     // A quick look at the quarters first: a flat cell (most of a surface)
-    // goes to the ramp without sampling the full glyph grid.
+    // goes to the ramp without sampling the full glyph grid. With at least
+    // 2 × 2 pixels the quarters split the cell exactly, so they add up to
+    // it (one read of the cell, not two).
+    let split = p.sub.x >= 2u && p.sub.y >= 2u;
+    var a: Acc;
+    a.covered = 0u;
+    a.total = 0u;
+    a.color = vec3<f32>(0.0);
+    if (!split) {
+        a = part(cx, cy, 1u, 1u, 0u, 0u);
+        if (coverage(a) < p.f1.x * 0.5) { return 0u; }
+    }
     var qlo = 3.4e38;
     var qhi = -3.4e38;
     for (var k = 0u; k < 4u; k = k + 1u) {
         let q = part(cx, cy, 2u, 2u, k % 2u, k / 2u);
+        if (split) {
+            a.covered = a.covered + q.covered;
+            a.total = a.total + q.total;
+            a.color = a.color + q.color;
+        }
         var v = 0.0;
         if (q.covered > 0u) { v = tone(mean(q)) * coverage(q); }
         qlo = min(qlo, v);
         qhi = max(qhi, v);
     }
+    if (coverage(a) < p.f1.x * 0.5) { return 0u; }
     if (qhi - qlo < shape_contrast() * 0.5) {
         return ramp_from(a, idx, px, py, prev);
     }
@@ -735,6 +758,43 @@ fn edges_main(@builtin(global_invocation_id) id: vec3<u32>) {
     scratch[id.y * p.counts.y + id.x] = vec4<f32>(e.strength, e.xx, e.yy, e.xy);
 }
 
+// Glow and separation on together: `glow_extract` and `cell_depth_main`
+// in one pass, reading each pixel once (each read of the frame costs ~2 ms
+// at 1080p on an Intel iGPU).
+@compute @workgroup_size(8, 8)
+fn cell_pre_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let cols = u32(p.view.z);
+    if (id.x >= cols || id.y >= u32(p.view.w)) { return; }
+    var sum = vec3<f32>(0.0);
+    var m = 3.4e38;
+    var at = vec2<i32>(-1, -1);
+    var inv = 0.0;
+    var n = 0u;
+    for (var y = id.y * p.sub.y; y < (id.y + 1u) * p.sub.y; y = y + 1u) {
+        for (var x = id.x * p.sub.x; x < (id.x + 1u) * p.sub.x; x = x + 1u) {
+            let t = texel(x, y);
+            if (t.a > 0.0) {
+                sum = sum + max(t.rgb - vec3<f32>(p.glow.x), vec3<f32>(0.0));
+                inv = inv + 1.0 / max(t.a, 1e-6);
+                n = n + 1u;
+            }
+            // As in `cell_min_depth`.
+            if (t.a < -ART_OCCLUDER) { continue; }
+            let d = abs(t.a);
+            if (d > 0.0 && d < m) {
+                m = d;
+                at = vec2<i32>(i32(x), i32(y));
+            }
+        }
+    }
+    let idx = id.y * cols + id.x;
+    scratch[p.offs.w + idx] = vec4<f32>(sum / f32(p.sub.x * p.sub.y), 0.0);
+    var fig = 0.0;
+    if (at.x >= 0) { fig = textureLoad(normal_tex, at, 0).w; }
+    if (n > 0u) { inv = inv / f32(n); }
+    scratch[u32(p.look2.y) + idx] = vec4<f32>(m, fig, inv, 0.0);
+}
+
 // Glow passes (one invocation per cell): bright part per cell, then blur
 // across, then down (× strength). Same math as ae_raster::ascii::glow_field.
 @compute @workgroup_size(8, 8)
@@ -802,7 +862,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         tint = pack(to255(cell_glow(id.x, id.y) * p.glow.z), 255u);
     }
     // Last frame's choice, unless the content changed under it (depth jump).
-    let inv = cell_inv_depth(id.x, id.y);
+    // (From the depth pass when separation is on.)
+    var inv = 0.0;
+    if (p.look.w > 0.0) {
+        inv = scratch[u32(p.look2.y) + idx].z;
+    } else {
+        inv = cell_inv_depth(id.x, id.y);
+    }
     var prev = 0u;
     if (p.stab.z > 0.5) {
         let old = cells[idx];
