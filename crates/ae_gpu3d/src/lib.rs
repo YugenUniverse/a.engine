@@ -36,7 +36,10 @@ mod shaders;
 mod skin;
 mod sprite_field;
 mod sprites;
+mod painted;
 mod timer;
+#[cfg(test)]
+mod variant_tests;
 
 use ascii_pass::AsciiPass;
 pub use ascii_sprite::{AsciiSprite, bake_ascii};
@@ -193,6 +196,16 @@ struct GlyphFit {
 }
 
 impl MaterialRaw {
+    /// Uses what only the rich variant of the scene shader has (`RICH` in
+    /// `scene.wgsl`, the same tests): terrain splat, a field surface,
+    /// smooth paper, a character's rim.
+    fn rich(&self) -> bool {
+        self.splat_n.iter().sum::<f32>() > 0.25
+            || self.extra[3] > 0.5
+            || self.extra[1] > 0.5
+            || (self.paper[3] > 0.5 && self.paper[..3].iter().any(|&c| c > 0.0))
+    }
+
     /// `layers`: each splat layer's glyph range (first, count), if its set
     /// is registered.
     fn from(m: &Material, fit: Option<GlyphFit>, layers: [Option<(u32, u32)>; 4]) -> Self {
@@ -330,6 +343,8 @@ struct DrawCmd {
     mirrored: bool,
     texture: Option<TextureId>,
     painted: bool,
+    /// Needs the rich scene shader ([`MaterialRaw::rich`]).
+    rich: bool,
 }
 
 /// Which draws a main pass issues.
@@ -338,6 +353,9 @@ enum Main {
     All,
     Solids,
     Sprites,
+    /// The sprites over the painted surfaces drawn small and pasted
+    /// ([`Gpu3D::painted_scale`]).
+    Strokes,
 }
 
 /// GPU scene renderer. One per view; it owns its own device so it also
@@ -364,6 +382,14 @@ pub struct Gpu3D {
     /// The biggest single lever on a weak GPU; [`DynamicScale`] drives it
     /// from frame times (dynamic resolution).
     pub render_scale: f32,
+    /// Share of the G-buffer's size that painted surfaces (the ground
+    /// under grass strokes) are shaded at in a hybrid frame
+    /// ([`Gpu3D::render_hybrid`]): 1 = full, 0.5 = half (a quarter of the
+    /// pixels, pasted back at full size, softer). Solids still hide them.
+    /// Surface glyphs with [`GlyphMapping::Screen`] on painted surfaces
+    /// come out larger by 1 / this.
+    pub painted_scale: f32,
+    painted_pass: painted::PaintedPass,
     /// The ground field grass and field-lit ground read (bend and point
     /// light per cell; see [`GroundField`]). `None` = off.
     pub field: Option<GroundField>,
@@ -390,6 +416,10 @@ pub struct Gpu3D {
     /// (a model with a negative determinant turns the winding over): cull,
     /// double, depth cull, depth double.
     pipes_mirrored: [wgpu::RenderPipeline; 4],
+    /// The color pipelines (cull, double, mirrored cull, mirrored double)
+    /// with the plain scene shader, for materials that aren't
+    /// [`MaterialRaw::rich`].
+    pipes_plain: [wgpu::RenderPipeline; 4],
     bind_layout: wgpu::BindGroupLayout,
     globals: wgpu::Buffer,
     lights_buf: wgpu::Buffer,
@@ -558,6 +588,7 @@ impl Gpu3D {
 
     fn with_device(device: wgpu::Device, queue: wgpu::Queue, adapter_name: String) -> Self {
         let timer = timer::GpuTimer::new(&device, &queue);
+        let painted_pass = painted::PaintedPass::new(&device);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ae scene"),
             source: wgpu::ShaderSource::Wgsl(crate::shaders::source("scene.wgsl")),
@@ -677,7 +708,8 @@ impl Gpu3D {
         // surfaces with their own letters, in the letters pass of a hybrid
         // frame): it writes only its depth, marked negative, so the letters
         // behind it are hidden and the converter outlines it.
-        let make_with = |cull: Option<wgpu::Face>, color: bool, front_face: wgpu::FrontFace| {
+        let make_rich = |cull: Option<wgpu::Face>, color: bool, front_face: wgpu::FrontFace, rich: bool| {
+            let constants = [("RICH", if rich { 1.0 } else { 0.0 })];
             let writes = wgpu::ColorWrites::ALL;
             let target =
                 |format: wgpu::TextureFormat| Some(wgpu::ColorTargetState { format, blend: None, write_mask: writes });
@@ -704,7 +736,10 @@ impl Gpu3D {
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some(if color { "fs" } else { "fs_occluder" }),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: if color { &constants } else { &[] },
+                        ..Default::default()
+                    },
                     targets: &[target(gbuffer::COLOR_FORMAT), target(gbuffer::NORMAL_FORMAT)],
                 }),
                 primitive: wgpu::PrimitiveState {
@@ -726,7 +761,14 @@ impl Gpu3D {
                 cache: None,
             })
         };
+        let make_with = |cull, color, front_face| make_rich(cull, color, front_face, true);
         let (ccw, cw) = (wgpu::FrontFace::Ccw, wgpu::FrontFace::Cw);
+        let pipes_plain = [
+            make_rich(Some(wgpu::Face::Back), true, ccw, false),
+            make_rich(None, true, ccw, false),
+            make_rich(Some(wgpu::Face::Back), true, cw, false),
+            make_rich(None, true, cw, false),
+        ];
         let pipe_cull = make_with(Some(wgpu::Face::Back), true, ccw);
         let pipe_double = make_with(None, true, ccw);
         let pipe_depth_cull = make_with(Some(wgpu::Face::Back), false, ccw);
@@ -822,7 +864,7 @@ impl Gpu3D {
             (instances_cap * std::mem::size_of::<InstanceRaw>()) as u64,
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         );
-        let clusters_cap = 2 * clusters::CLUSTERS + 4096;
+        let clusters_cap = clusters::HEADER + 4096;
         let clusters_buf = buf("ae light clusters", (clusters_cap * 4) as u64, storage_usage);
         let bind = Self::make_bind(&device, &bind_layout, &globals, &lights_buf, &materials_buf, &clusters_buf);
         let light_globals_bind =
@@ -854,6 +896,7 @@ impl Gpu3D {
             pipe_depth_cull,
             pipe_depth_double,
             pipes_mirrored,
+            pipes_plain,
             bind_layout,
             globals,
             lights_buf,
@@ -915,6 +958,8 @@ impl Gpu3D {
             sprite_frame_cap: 1,
             sprite_draws: Vec::new(),
             render_scale: 1.0,
+            painted_scale: 1.0,
+            painted_pass,
             out_size: (1, 1),
             pipe_sprite_light,
             skin_pass: None,
@@ -1073,6 +1118,8 @@ impl Gpu3D {
         self.pipe_depth_cull = fresh.pipe_depth_cull;
         self.pipe_depth_double = fresh.pipe_depth_double;
         self.pipes_mirrored = fresh.pipes_mirrored;
+        self.pipes_plain = fresh.pipes_plain;
+        self.painted_pass.take_pipelines(fresh.painted_pass);
         self.pipe_shadow = fresh.pipe_shadow;
         self.pipe_sprite = fresh.pipe_sprite;
         self.pipe_sprite_light = fresh.pipe_sprite_light;
@@ -1378,7 +1425,9 @@ impl Gpu3D {
         } else {
             models
         };
-        self.materials.push(MaterialRaw::from(material, fit, layers));
+        let raw = MaterialRaw::from(material, fit, layers);
+        let rich = raw.rich();
+        self.materials.push(raw);
         let first = self.instances.len() as u32;
         let letters = material.glyphs.filter(|g| g.mapping == GlyphMapping::Object).map(|g| self.letter_sizer(g.size));
         let (lo, hi) = ((bounds.0 + bounds.1) * 0.5, (bounds.1 - bounds.0).length() * 0.5);
@@ -1406,6 +1455,7 @@ impl Gpu3D {
             // Behind the cells in a hybrid frame: painted, or letters of
             // their own size.
             painted: material.painted || material.glyphs.is_some_and(|g| g.mapping == GlyphMapping::Object),
+            rich,
         });
     }
 
@@ -1437,10 +1487,10 @@ impl Gpu3D {
         }
         let grid = clusters::ClusterGrid::new(&self.camera, self.aspect());
         let lists = grid.build(&points, directional as u32);
-        self.stats.light_refs = lists.len() - 2 * clusters::CLUSTERS;
+        self.stats.light_refs = lists.len() - clusters::HEADER;
         self.stats.point_lights = {
             let mut seen = vec![false; points.len()];
-            for &l in &lists[2 * clusters::CLUSTERS..] {
+            for &l in &lists[clusters::HEADER..] {
                 seen[l as usize - directional] = true;
             }
             seen.iter().filter(|&&s| s).count()
@@ -1560,6 +1610,18 @@ impl Gpu3D {
         }
         if !self.instances.is_empty() {
             self.queue.write_buffer(&self.instances_buf, 0, bytemuck::cast_slice(&self.instances));
+        }
+        if ae_profile::enabled() {
+            // What the frame sends the GPU (`AE_PROFILE` lists them).
+            let bytes = std::mem::size_of_val(&self.instances[..])
+                + std::mem::size_of_val(&self.materials[..])
+                + std::mem::size_of_val(&self.sprite_frame[..])
+                + std::mem::size_of_val(&lights[..])
+                + std::mem::size_of_val(&lists[..]);
+            ae_profile::value("gpu3d upload KB", bytes as f64 / 1024.0);
+            ae_profile::value("gpu3d draws", self.draws.len() as f64);
+            ae_profile::value("gpu3d sprite draws", self.sprite_draws.len() as f64);
+            ae_profile::value("gpu3d instances", self.instances.len() as f64);
         }
         if rebind {
             self.bind = Self::make_bind(
@@ -1770,7 +1832,15 @@ impl Gpu3D {
         );
         self.mark(&mut encoder, "letters convert");
         self.ascii.read_back = true;
-        self.encode_main(&mut encoder, Main::Sprites);
+        let small = self.painted_scale < 0.999 && self.draws.iter().any(|d| d.painted);
+        if small {
+            let t = self.targets.as_ref().unwrap();
+            let full = (self.targets_gen, self.size);
+            self.painted_pass.prepare(&self.device, &self.queue, &self.globals, &t.color_view, full, self.painted_scale);
+            self.encode_painted_small(&mut encoder);
+            self.mark(&mut encoder, "painted");
+        }
+        self.encode_main(&mut encoder, if small { Main::Strokes } else { Main::Sprites });
         self.mark(&mut encoder, "sprites");
         if self.layer.as_ref().is_none_or(|l| l.1.size != self.out_size) {
             self.layer = Some(Layer::create(&self.device, self.out_size));
@@ -1944,6 +2014,10 @@ impl Gpu3D {
                     continue;
                 }
                 pass.set_pipeline(match (depth_only, d.double_sided, d.mirrored) {
+                    (false, false, false) if !d.rich => &self.pipes_plain[0],
+                    (false, true, false) if !d.rich => &self.pipes_plain[1],
+                    (false, false, true) if !d.rich => &self.pipes_plain[2],
+                    (false, true, true) if !d.rich => &self.pipes_plain[3],
                     (false, false, false) => &self.pipe_cull,
                     (false, true, false) => &self.pipe_double,
                     (true, false, false) => &self.pipe_depth_cull,
@@ -1969,7 +2043,7 @@ impl Gpu3D {
         let c = self.clear;
         // The sprites of a hybrid frame go over the solids' depth (kept) on
         // a fresh color target (the solids became glyphs).
-        let keep = what == Main::Sprites;
+        let keep = matches!(what, Main::Sprites | Main::Strokes);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ae scene"),
             color_attachments: &[
@@ -2004,6 +2078,10 @@ impl Gpu3D {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        if what == Main::Strokes {
+            // The painted surfaces, drawn small, under the strokes.
+            self.painted_pass.paste(&mut pass);
+        }
         pass.set_bind_group(0, &self.bind, &[]);
         pass.set_bind_group(2, self.env_bind(), &[]);
         pass.set_bind_group(3, &self.glyph_atlas.bind, &[]);
@@ -2012,7 +2090,21 @@ impl Gpu3D {
         if what != Main::Solids {
             self.draw_sprites_pass(&mut pass);
         }
-        self.draw_all(&mut pass, Some(what));
+        if what != Main::Strokes {
+            self.draw_all(&mut pass, Some(what));
+        }
+    }
+
+    /// A hybrid frame's painted surfaces on the small target
+    /// ([`Gpu3D::painted_scale`]).
+    fn encode_painted_small(&self, encoder: &mut wgpu::CommandEncoder) {
+        let c = self.clear;
+        let clear = wgpu::Color { r: c.x as f64, g: c.y as f64, b: c.z as f64, a: 0.0 };
+        let mut pass = self.painted_pass.begin(encoder, clear);
+        pass.set_bind_group(0, &self.bind, &[]);
+        pass.set_bind_group(2, self.env_bind(), &[]);
+        pass.set_bind_group(3, &self.glyph_atlas.bind, &[]);
+        self.draw_all(&mut pass, Some(Main::Sprites));
     }
 
     /// Render the queued scene and read the G-buffer back as a [`Raster`]

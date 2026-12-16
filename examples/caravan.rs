@@ -1123,6 +1123,8 @@ impl Caravan {
             None => self.auto.scale(),
             Some(i) => RESOLUTIONS[i],
         };
+        // Auto resolution lowers the painted ground first.
+        r.painted_scale = if self.resolution.is_none() { self.auto.painted() } else { 1.0 };
         if letters {
             r.fine_letters = self.fine;
             // (Grid letters: last frame's cells, the CPU never waits.)

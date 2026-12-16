@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::Gpu3D;
 
 /// Every shader file, built in.
-const EMBEDDED: [(&str, &str); 9] = [
+const EMBEDDED: [(&str, &str); 10] = [
     ("scene.wgsl", include_str!("scene.wgsl")),
     ("sprites.wgsl", include_str!("sprites.wgsl")),
     ("field.wgsl", include_str!("field.wgsl")),
@@ -26,11 +26,12 @@ const EMBEDDED: [(&str, &str); 9] = [
     ("layer.wgsl", include_str!("layer.wgsl")),
     ("bloom.wgsl", include_str!("bloom.wgsl")),
     ("letters.wgsl", include_str!("letters.wgsl")),
+    ("painted.wgsl", include_str!("painted.wgsl")),
 ];
 
 /// The shader programs: files put together (later ones see the earlier
 /// ones' declarations).
-const PROGRAMS: [&[&str]; 9] = [
+const PROGRAMS: [&[&str]; 10] = [
     &["scene.wgsl"],
     &["scene.wgsl", "sprites.wgsl"],
     &["scene.wgsl", "sprites.wgsl", "field.wgsl"],
@@ -40,6 +41,7 @@ const PROGRAMS: [&[&str]; 9] = [
     &["layer.wgsl"],
     &["bloom.wgsl"],
     &["letters.wgsl"],
+    &["painted.wgsl"],
 ];
 
 /// Where shaders are read from while watched (one folder for the process:

@@ -16,6 +16,9 @@ pub(crate) const TILES_X: u32 = 32;
 pub(crate) const TILES_Y: u32 = 18;
 pub(crate) const SLICES: u32 = 48;
 pub(crate) const CLUSTERS: usize = (TILES_X * TILES_Y * SLICES) as usize;
+/// Entries before the light numbers in [`ClusterGrid::build`]'s lists:
+/// where each cluster's list starts, and where the last one ends.
+pub(crate) const HEADER: usize = CLUSTERS + 1;
 /// The tiles reach this far past the screen edge (in NDC halves), so points
 /// shaded just outside the screen (sprite middles) still find their lights.
 pub(crate) const GUARD: f32 = 0.1;
@@ -119,11 +122,13 @@ impl ClusterGrid {
     }
 
     /// Lists for point lights given as (position, range), numbered from
-    /// `first`: a header of (offset, count) per cluster, offsets counting
+    /// `first`: a header of [`HEADER`] offsets (cluster `c`'s lights are
+    /// at `out[out[c]..out[c + 1]]`; 110 KB, sent each frame), counting
     /// from the start of the buffer, then the light numbers.
     pub(crate) fn build(&self, lights: &[(Vec3, f32)], first: u32) -> Vec<u32> {
         let mut counts = vec![0u32; CLUSTERS];
-        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        // A small light reaches some tens of clusters.
+        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(lights.len() * 64);
         for (i, &(pos, range)) in lights.iter().enumerate() {
             let light = first + i as u32;
             self.cover(pos, range, |c| {
@@ -131,18 +136,20 @@ impl ClusterGrid {
                 pairs.push((c as u32, light));
             });
         }
-        let header = 2 * CLUSTERS;
-        let mut out = vec![0u32; header + pairs.len()];
-        let mut offset = header as u32;
+        let mut out = vec![0u32; HEADER + pairs.len()];
+        let mut offset = HEADER as u32;
         for (c, &n) in counts.iter().enumerate() {
-            out[2 * c] = offset;
+            out[c] = offset;
             offset += n;
         }
+        out[CLUSTERS] = offset;
+        // Fill each list from its start; `counts` becomes the fill so far.
+        counts.fill(0);
         for (c, light) in pairs {
             let c = c as usize;
-            let at = out[2 * c] + out[2 * c + 1];
-            out[at as usize] = light;
-            out[2 * c + 1] += 1;
+            let at = (out[c] + counts[c]) as usize;
+            out[at] = light;
+            counts[c] += 1;
         }
         out
     }
@@ -257,7 +264,7 @@ mod tests {
                 continue;
             }
             let c = grid.cluster_of(p);
-            let (off, n) = (lists[2 * c] as usize, lists[2 * c + 1] as usize);
+            let (off, n) = (lists[c] as usize, (lists[c + 1] - lists[c]) as usize);
             checked += 1;
             assert!(lists[off..off + n].contains(&(5 + li as u32)), "light {li} missing from cluster {c}");
             listed += n;

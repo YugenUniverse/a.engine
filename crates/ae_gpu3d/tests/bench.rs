@@ -162,13 +162,7 @@ fn meadow_at_1080p() {
             1000.0 / ms
         );
         let r = ae_profile::report(FRAMES + 1);
-        if let Some(gpu) = r.gpu {
-            eprintln!("   GPU {gpu}");
-            let mut passes = r.passes.clone();
-            passes.sort_by(|a, b| b.ms.total_cmp(&a.ms));
-            let top: Vec<String> = passes.iter().take(4).map(|p| format!("{} {:.2}", p.name, p.ms)).collect();
-            eprintln!("   costliest passes (ms): {}", top.join(" · "));
-        }
+        eprintln!("  {}", r.gpu_line());
         ae_profile::set_enabled(false);
         results.push((figures, scale, ms));
     }

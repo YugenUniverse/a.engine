@@ -85,6 +85,9 @@ pub struct SpanTime {
     /// Its start from the frame's start, and its length (milliseconds).
     pub start: f32,
     pub ms: f32,
+    /// Allocations made while it ran (by any thread; counted with
+    /// [`CountingAlloc`], else 0).
+    pub allocs: u32,
 }
 
 thread_local! {
@@ -100,6 +103,7 @@ thread_local! {
 pub struct Span {
     name: &'static str,
     start: Option<Instant>,
+    allocs: u64,
     #[cfg(feature = "tracy")]
     _tracy: Option<tracy_client::Span>,
 }
@@ -110,6 +114,7 @@ pub fn span(name: &'static str) -> Span {
         return Span {
             name,
             start: None,
+            allocs: 0,
             #[cfg(feature = "tracy")]
             _tracy: None,
         };
@@ -117,6 +122,7 @@ pub fn span(name: &'static str) -> Span {
     DEPTH.with(|d| d.set(d.get().saturating_add(1)));
     Span {
         name,
+        allocs: allocations(),
         start: Some(Instant::now()),
         #[cfg(feature = "tracy")]
         _tracy: tracy_client::Client::running().map(|c| c.span_alloc(Some(name), "", "", 0, 0)),
@@ -127,6 +133,7 @@ impl Drop for Span {
     fn drop(&mut self) {
         let Some(start) = self.start else { return };
         let end = Instant::now();
+        let allocs = allocations().saturating_sub(self.allocs).min(u32::MAX as u64) as u32;
         let depth = DEPTH.with(|d| {
             let n = d.get().saturating_sub(1);
             d.set(n);
@@ -139,7 +146,8 @@ impl Drop for Span {
             Some(d) => d.as_secs_f32() * 1000.0,
             None => -(s.start - start).as_secs_f32() * 1000.0,
         };
-        let span = SpanTime { name: self.name, thread, depth, start: from, ms: (end - start).as_secs_f32() * 1000.0 };
+        let ms = (end - start).as_secs_f32() * 1000.0;
+        let span = SpanTime { name: self.name, thread, depth, start: from, ms, allocs };
         s.current.spans.push(span);
     }
 }
@@ -268,6 +276,14 @@ pub fn frames(n: usize) -> Vec<Frame> {
     s.history.iter().skip(s.history.len().saturating_sub(n)).cloned().collect()
 }
 
+/// Calls `f` with the frames kept, oldest first, without copying them.
+/// (Starting or ending a span inside `f` waits forever: the history is
+/// locked.)
+pub fn with_frames<R>(f: impl FnOnce(&[Frame]) -> R) -> R {
+    let mut s = state();
+    f(s.history.make_contiguous())
+}
+
 /// Forgets the frames recorded (a new measurement).
 pub fn clear() {
     let mut s = state();
@@ -330,6 +346,8 @@ pub struct Stat {
     pub max: f32,
     /// Times a frame it ran, on average.
     pub calls: f32,
+    /// Allocations a frame while it ran, on average (CPU spans).
+    pub allocs: f32,
 }
 
 /// The last frames summed up ([`report`]).
@@ -345,7 +363,20 @@ pub struct Report {
     pub passes: Vec<Stat>,
     /// Allocations a frame, on average, and the heap at the end.
     pub allocs: f32,
+    /// Each value ([`value`]) averaged over the frames that kept it.
+    pub values: Vec<(&'static str, f64)>,
     pub heap: usize,
+}
+
+impl Report {
+    /// The GPU's time and its passes as text, for benchmarks
+    /// (`GPU avg … · p99 … | shadows 0.6 · sprites 4.4 …`); empty when no
+    /// frame was timed.
+    pub fn gpu_line(&self) -> String {
+        let Some(gpu) = self.gpu else { return String::new() };
+        let passes: Vec<String> = self.passes.iter().map(|p| format!("{} {:.2}", p.name, p.ms)).collect();
+        format!("GPU {gpu}\n  passes (ms): {}", passes.join(" · "))
+    }
 }
 
 /// The last `n` frames summed up.
@@ -360,22 +391,23 @@ pub fn report_of(frames: &[Frame]) -> Report {
         return Report::default();
     }
     let n = frames.len() as f32;
-    // (A name, its depth and its time.)
-    type Entry = (&'static str, u8, f32);
+    // (A name, its depth, its time and its allocations.)
+    type Entry = (&'static str, u8, f32, u32);
     // Averaged over the frames `n`.
     let gather = |of: &dyn Fn(&Frame) -> Vec<Entry>, n: f32| {
         let mut stats: Vec<Stat> = Vec::new();
         for f in frames {
             let mut this: Vec<(usize, f32)> = Vec::new();
-            for (name, depth, ms) in of(f) {
+            for (name, depth, ms, allocs) in of(f) {
                 let i = match stats.iter().position(|s| s.name == name) {
                     Some(i) => i,
                     None => {
-                        stats.push(Stat { name, depth, ms: 0.0, max: 0.0, calls: 0.0 });
+                        stats.push(Stat { name, depth, ms: 0.0, max: 0.0, calls: 0.0, allocs: 0.0 });
                         stats.len() - 1
                     }
                 };
                 stats[i].calls += 1.0;
+                stats[i].allocs += allocs as f32;
                 match this.iter_mut().find(|t| t.0 == i) {
                     Some(t) => t.1 += ms,
                     None => this.push((i, ms)),
@@ -389,15 +421,16 @@ pub fn report_of(frames: &[Frame]) -> Report {
         for s in &mut stats {
             s.ms /= n;
             s.calls /= n;
+            s.allocs /= n;
         }
         stats
     };
-    let mut cpu = gather(&|f| f.spans.iter().map(|s| (s.name, s.depth, s.ms)).collect(), n);
+    let mut cpu = gather(&|f| f.spans.iter().map(|s| (s.name, s.depth, s.ms, s.allocs)).collect(), n);
     cpu.sort_by(|a, b| b.ms.total_cmp(&a.ms));
     // GPU passes over the frames that were timed (a frame may not be: its
     // readback was busy, or profiling just began).
     let timed = frames.iter().filter(|f| !f.gpu.is_empty()).count().max(1) as f32;
-    let mut passes = gather(&|f| f.gpu.iter().map(|g| (g.0, 0, g.1)).collect(), timed);
+    let mut passes = gather(&|f| f.gpu.iter().map(|g| (g.0, 0, g.1, 0)).collect(), timed);
     // In the order drawn: by where each usually sits in its frame (a
     // frame may miss some).
     let place = |name: &str| {
@@ -412,6 +445,16 @@ pub fn report_of(frames: &[Frame]) -> Report {
         cpu,
         passes,
         allocs: frames.iter().map(|f| f.allocs as f32).sum::<f32>() / n,
+        values: {
+            let mut sums: Vec<(&'static str, f64, u32)> = Vec::new();
+            for (name, v) in frames.iter().flat_map(|f| &f.values) {
+                match sums.iter_mut().find(|s| s.0 == *name) {
+                    Some(s) => (s.1, s.2) = (s.1 + v, s.2 + 1),
+                    None => sums.push((name, *v, 1)),
+                }
+            }
+            sums.into_iter().map(|(name, sum, n)| (name, sum / n as f64)).collect()
+        },
         heap: frames.last().map_or(0, |f| f.heap),
     }
 }

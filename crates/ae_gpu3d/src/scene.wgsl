@@ -310,8 +310,8 @@ fn shade(world: vec3<f32>, n: vec3<f32>, base: vec3<f32>, m: Mat, wrap: f32) -> 
         }
     } else {
         let ci = cluster_index(world);
-        first = clusters[2u * ci];
-        end = first + clusters[2u * ci + 1u];
+        first = clusters[ci];
+        end = clusters[ci + 1u];
     }
     for (var k = first; k < end; k = k + 1u) {
         let l = lights[clusters[k]];
@@ -421,13 +421,19 @@ fn surface_uv(i: VsOut, m: Mat) -> vec2<f32> {
     return select(i.uv, q * m.uv.xy, m.ink.w > 0.5);
 }
 
+// Off in the plain variant of the scene pipelines (`MaterialRaw::rich`):
+// materials with no terrain splat, field surface (water, ripples), smooth
+// paper or character rim get a shader without them, which runs more
+// pixels at once (a smaller shader on Intel: ~10% on the meadow's ground).
+override RICH: bool = true;
+
 @fragment
 fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     let m = mats[i.mat];
     let t = textureSample(tex, samp, surface_uv(i, m));
     var n = normalize(i.normal);
     // Field surfaces: the slope per pixel (ripples finer than the mesh).
-    if (m.extra.w > 0.5 && field_uv(i.world).x >= 0.0) {
+    if (RICH && m.extra.w > 0.5 && field_uv(i.world).x >= 0.0) {
         let f = field_surface(m, i.world);
         n = normalize(vec3<f32>(-f.y, 1.0, -f.z));
     }
@@ -448,7 +454,7 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     let ny = dpdy(n);
     let cx = dpdx(i.color);
     let cy = dpdy(i.color);
-    let splat = splat_on(m);
+    let splat = RICH && splat_on(m);
     if (t.a < m.uv.z) {
         discard;
     }
@@ -508,7 +514,7 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
         // Smooth paper: the paper between glyphs is lit per pixel, so it
         // shades with no steps at cell borders (a second lighting). Else it
         // takes the cell's light, below.
-        paper_on = m.paper.w > 0.5 && any(m.paper.rgb > vec3<f32>(0.0));
+        paper_on = RICH && m.paper.w > 0.5 && any(m.paper.rgb > vec3<f32>(0.0));
     }
     var lit = vec3<f32>(0.0);
     var paper = vec3<f32>(0.0);
@@ -520,7 +526,7 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
         var c = shade(pw, pn, select(base_c, pixel_base, second), m, 0.0);
         // Water mirrors the sky, more at grazing angles (Schlick's Fresnel):
         // every ripple tilts the normal and changes the light.
-        if (m.extra.w > 0.5 && m.extra.w < 1.5) {
+        if (RICH && m.extra.w > 0.5 && m.extra.w < 1.5) {
             let v = normalize(g.eye.xyz - pw);
             let fr = 0.02 + 0.98 * pow(1.0 - clamp(dot(pn, v), 0.0, 1.0), 5.0);
             c = c + m.surf.rgb * fr;
@@ -544,7 +550,7 @@ fn fs(i: VsOut, @builtin(front_facing) front: bool) -> FsOut {
         }
     }
     // A character: darker toward its middle, a rim of light at its edges.
-    if (m.extra.y > 0.5) {
+    if (RICH && m.extra.y > 0.5) {
         let v = normalize(g.eye.xyz - i.world);
         let facing = clamp(dot(n, v), 0.0, 1.0);
         let edge = pow(1.0 - facing, 2.5);

@@ -2,7 +2,12 @@
 //! scene holds its frame rate where it gets heavy (close to glyph-covered
 //! walls, a crowd, a big fire) and looks its sharpest elsewhere.
 //!
+//! Detail that is cheap to lose goes first: the painted ground under the
+//! grass strokes drops to a lower resolution ([`Gpu3D::painted_scale`])
+//! before the whole picture does, and comes back last.
+//!
 //! [`Gpu3D::render_scale`]: crate::Gpu3D::render_scale
+//! [`Gpu3D::painted_scale`]: crate::Gpu3D::painted_scale
 
 /// Steps [`Gpu3D::render_scale`](crate::Gpu3D::render_scale) down quickly
 /// when frames run long and back up slowly when there is room again.
@@ -12,7 +17,8 @@
 /// ```
 /// # use ae_gpu3d::DynamicScale;
 /// let mut auto = DynamicScale::new(60.0);
-/// // Each frame: feed the frame time, use the scale.
+/// // Each frame: feed the frame time, use the scale (or `auto.apply(&mut
+/// // gpu3d)`, which also sets the painted ground's).
 /// let scale = auto.update(1.0 / 40.0);
 /// assert!(scale <= DynamicScale::new(60.0).scale());
 /// ```
@@ -22,7 +28,12 @@ pub struct DynamicScale {
     pub target: f32,
     pub min: f32,
     pub max: f32,
+    /// The lowest [`Gpu3D::painted_scale`](crate::Gpu3D::painted_scale),
+    /// reached in one step before the render scale goes down (1: leave
+    /// the painted ground alone).
+    pub painted_min: f32,
     scale: f32,
+    painted: f32,
     /// Smoothed frame time.
     avg: f32,
     /// Seconds since the scale last changed.
@@ -54,7 +65,9 @@ impl DynamicScale {
             target,
             min: 0.5,
             max: 1.0,
+            painted_min: 0.5,
             scale: 0.75,
+            painted: 1.0,
             avg: target,
             since: 0.0,
             wait: 1.5,
@@ -68,28 +81,54 @@ impl DynamicScale {
         self.scale
     }
 
+    /// The painted ground's scale to use now
+    /// ([`Gpu3D::painted_scale`](crate::Gpu3D::painted_scale)).
+    pub fn painted(&self) -> f32 {
+        self.painted
+    }
+
+    /// Sets the renderer's render scale and painted scale (call after
+    /// [`DynamicScale::update`]).
+    pub fn apply(&self, g: &mut crate::Gpu3D) {
+        g.render_scale = self.scale;
+        g.painted_scale = self.painted;
+    }
+
     /// Feed the last frame's duration (seconds); returns the scale to use.
     pub fn update(&mut self, dt: f32) -> f32 {
         let dt = dt.clamp(0.0, 0.5);
         self.avg += (dt - self.avg) * 0.15;
         self.since += dt;
         let snap = |s: f32| (s / Self::STEP).round() * Self::STEP;
-        if self.avg > self.target * Self::SLOW && self.since > 0.25 && self.scale > self.min {
-            // Too slow: a step down, then give it a moment to show.
+        let painted_min = self.painted_min.clamp(0.1, 1.0);
+        let can_drop = self.scale > self.min || self.painted > painted_min;
+        let can_raise = self.scale < self.max || self.painted < 1.0;
+        if self.avg > self.target * Self::SLOW && self.since > 0.25 && can_drop {
+            // Too slow: a step down (the painted ground first), then give
+            // it a moment to show.
             if self.tried_up && self.since < 3.0 {
                 self.backoff = (self.backoff * 2.0).min(60.0);
             }
-            self.scale = snap(self.scale - Self::STEP).max(self.min);
+            if self.painted > painted_min {
+                self.painted = painted_min;
+            } else {
+                self.scale = snap(self.scale - Self::STEP).max(self.min);
+            }
             self.since = 0.0;
             self.wait = self.backoff;
             self.tried_up = false;
-        } else if self.avg < self.target * Self::ROOM && self.since > self.wait && self.scale < self.max {
+        } else if self.avg < self.target * Self::ROOM && self.since > self.wait && can_raise {
             // A step up that holds for a while: the scene got lighter, so
             // be quick to try again.
             if self.tried_up {
                 self.backoff = 4.0;
             }
-            self.scale = snap(self.scale + Self::STEP).min(self.max);
+            // The whole picture first, the painted ground last.
+            if self.scale < self.max {
+                self.scale = snap(self.scale + Self::STEP).min(self.max);
+            } else {
+                self.painted = 1.0;
+            }
             self.since = 0.0;
             self.wait = 1.5;
             self.tried_up = true;
@@ -147,6 +186,40 @@ mod tests {
         // Steps stay on the grid.
         let k = auto.scale() / DynamicScale::STEP;
         assert!((k - k.round()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_painted_ground_goes_first_and_comes_back_last() {
+        let mut auto = DynamicScale { scale: 1.0, ..DynamicScale::new(60.0) };
+        let vsync = 1.0 / 60.0;
+        // A little too heavy, and the ground's step is enough.
+        let mut t = 0.0;
+        while t < 3.0 {
+            let dt = if auto.painted() < 1.0 { vsync } else { 0.020 };
+            auto.update(dt);
+            t += dt;
+        }
+        assert_eq!((auto.painted(), auto.scale()), (0.5, 1.0));
+        // Heavier: then the picture.
+        run(&mut auto, 3.0, 0.040, vsync);
+        assert!(auto.scale() < 1.0 && auto.painted() == 0.5);
+        // Light again: the picture back to full, then the ground.
+        let mut order = vec![];
+        let mut t = 0.0;
+        while t < 60.0 {
+            auto.update(vsync);
+            t += vsync;
+            let now = (auto.scale(), auto.painted());
+            if order.last() != Some(&now) {
+                order.push(now);
+            }
+        }
+        assert_eq!(order.last(), Some(&(1.0, 1.0)));
+        assert!(order.iter().all(|&(s, p)| p == 0.5 || s == 1.0), "{order:?}");
+        // Off: the ground stays at full.
+        let mut off = DynamicScale { painted_min: 1.0, ..DynamicScale::new(60.0) };
+        run(&mut off, 6.0, 0.040, vsync);
+        assert_eq!(off.painted(), 1.0);
     }
 
     #[test]

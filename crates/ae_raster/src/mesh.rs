@@ -222,6 +222,50 @@ impl Mesh {
         m
     }
 
+    /// A flat grid facing up through the given x and z lines (each in
+    /// increasing order), UVs 0..1 across it: a plane with detail only
+    /// where it needs it (around a dip or a crater), since far triangles a
+    /// pixel or two across cost the GPU a whole 2×2 block of pixels each
+    /// (a uniform 200 × 200 ground cost the meadow ~3 ms at 1080p). See
+    /// [`Mesh::lines`] for spacing them.
+    pub fn plane_lines(xs: &[f32], zs: &[f32]) -> Self {
+        let mut m = Mesh::default();
+        let (Some(&x0), Some(&x1), Some(&z0), Some(&z1)) = (xs.first(), xs.last(), zs.first(), zs.last()) else {
+            return m;
+        };
+        let (w, d) = ((x1 - x0).max(1e-6), (z1 - z0).max(1e-6));
+        for &z in zs {
+            for &x in xs {
+                let uv = Vec2::new((x - x0) / w, (z - z0) / d);
+                m.vertices.push(Vertex::new(Vec3::new(x, 0.0, z), Vec3::Y).with_uv(uv));
+            }
+        }
+        if xs.len() > 1 && zs.len() > 1 {
+            grid_indices(&mut m.indices, xs.len() as u32 - 1, zs.len() as u32 - 1);
+        }
+        m
+    }
+
+    /// Lines from `from` to `to` (for [`Mesh::plane_lines`]), `coarse`
+    /// apart, and `fine` apart between `detail.0` and `detail.1`.
+    pub fn lines(from: f32, to: f32, coarse: f32, detail: (f32, f32), fine: f32) -> Vec<f32> {
+        let (coarse, fine) = (coarse.max(1e-3), fine.max(1e-3));
+        let mut out = vec![from];
+        let mut x = from;
+        while x < to {
+            let step = if x + 1e-4 >= detail.0 && x < detail.1 { fine } else { coarse };
+            // Land on the detail's edges, and on the end.
+            let mut next = x + step;
+            if x < detail.0 && next > detail.0 {
+                next = detail.0;
+            }
+            next = next.min(to);
+            out.push(next);
+            x = next;
+        }
+        out
+    }
+
     /// A UV sphere.
     pub fn sphere(radius: f32, segments: u32, rings: u32) -> Self {
         let (seg, rings) = (segments.max(3), rings.max(2));
@@ -465,6 +509,27 @@ fn grid_indices(out: &mut Vec<u32>, cols: u32, rows: u32) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn planes_through_lines_are_fine_only_where_asked() {
+        let xs = Mesh::lines(-10.0, 10.0, 2.0, (-1.0, 1.0), 0.25);
+        assert_eq!((xs[0], *xs.last().unwrap()), (-10.0, 10.0));
+        assert!(xs.windows(2).all(|w| w[1] > w[0]));
+        assert!(xs.contains(&-1.0) && xs.contains(&1.0), "{xs:?}");
+        let fine = xs.windows(2).filter(|w| (w[1] - w[0] - 0.25).abs() < 1e-4).count();
+        assert_eq!(fine, 8);
+        assert!(xs.len() < 30, "{}", xs.len());
+        let m = Mesh::plane_lines(&xs, &[0.0, 1.0, 3.0]);
+        assert_eq!(m.vertices.len(), xs.len() * 3);
+        assert_eq!(m.indices.len(), (xs.len() - 1) * 2 * 6);
+        let last = m.vertices.last().unwrap();
+        assert_eq!((last.pos, last.uv, last.normal), (Vec3::new(10.0, 0.0, 3.0), Vec2::ONE, Vec3::Y));
+        // Faces up, like `plane`.
+        let p = |k: usize| m.vertices[m.indices[k] as usize].pos;
+        let n = (p(1) - p(0)).cross(p(2) - p(0)).normalize();
+        assert!(n.y > 0.99, "{n}");
+        assert!(Mesh::plane_lines(&[], &[1.0]).vertices.is_empty());
+    }
 
     #[test]
     fn rocks_are_lumpy_flat_bottomed_and_differ_by_seed() {

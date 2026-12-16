@@ -45,13 +45,15 @@ impl Overlay {
     }
 
     pub fn draw(&mut self, screen: &mut Grid) {
-        let frames = ae_profile::frames(ae_profile::HISTORY);
         let now = ae_profile::frame_index();
-        if now >= self.refreshed + REFRESH || self.report.frame.count == 0 {
-            self.report = ae_profile::report_of(&frames[frames.len().saturating_sub(AVERAGE)..]);
-            self.refreshed = now;
-        }
-        draw(screen, &frames, &self.report, self.budget);
+        let refresh = now >= self.refreshed + REFRESH || self.report.frame.count == 0;
+        ae_profile::with_frames(|frames| {
+            if refresh {
+                self.report = ae_profile::report_of(&frames[frames.len().saturating_sub(AVERAGE)..]);
+                self.refreshed = now;
+            }
+            draw(screen, frames, &self.report, self.budget);
+        });
     }
 }
 
@@ -193,12 +195,19 @@ fn graph(
 
 /// The last frames summed up as text, for the end of a run (`AE_PROFILE`).
 pub(crate) fn summary(budget_fps: u32) -> String {
-    let frames = ae_profile::frames(ae_profile::HISTORY);
+    let mut frames = ae_profile::frames(ae_profile::HISTORY);
+    // The first second (loading, first uses) apart, when there's more.
+    let warm = budget_fps.max(1) as usize;
+    let first = frames.first().map_or(0, |f| f.index);
+    if frames.len() >= 2 * warm && first <= warm as u64 {
+        frames.retain(|f| f.index > first + warm as u64);
+    }
     let r = ae_profile::report_of(&frames);
     let cpu = ae_profile::FrameStats::from_times(&frames.iter().map(cpu_ms).collect::<Vec<_>>());
     let mut out = format!(
-        "a.engine profile: last {} frames, budget {:.1} ms\n",
+        "a.engine profile: {} frames from frame {}, budget {:.1} ms\n",
         r.frame.count,
+        frames.first().map_or(0, |f| f.index),
         1000.0 / budget_fps.max(1) as f32
     );
     out += &format!("  CPU   {cpu}\n  wall  {}\n", r.frame);
@@ -207,12 +216,16 @@ pub(crate) fn summary(budget_fps: u32) -> String {
     }
     for s in &r.cpu {
         out += &format!(
-            "  {:<28}{:>8.3} ms  max {:>8.3}  ×{:.1}\n",
+            "  {:<28}{:>8.3} ms  max {:>8.3}  ×{:<5.1} {:>6.0} allocs\n",
             format!("{}{}", "  ".repeat(s.depth as usize), s.name),
             s.ms,
             s.max,
-            s.calls
+            s.calls,
+            s.allocs
         );
+    }
+    for (name, v) in r.values.iter().filter(|v| v.0 != CPU) {
+        out += &format!("  {name:<28}{v:>10.1}\n");
     }
     for p in &r.passes {
         out += &format!("  gpu {:<24}{:>8.3} ms  max {:>8.3}\n", p.name, p.ms, p.max);

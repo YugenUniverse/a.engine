@@ -1401,7 +1401,9 @@ impl Scene {
             }
         }
         Ok(Self {
-            ground: r.upload(&land.mesh(240)),
+            // 1 m cells: the hills are gentle, and finer far triangles
+            // cost ~0.8 ms (shadows, solids, painted) for no visible gain.
+            ground: r.upload(&land.mesh(120)),
             pillar: r.upload(&Mesh::cylinder(0.42, 1.0, 24)),
             floor: r.upload(&Mesh::cylinder(RING + 0.5, 0.16, 64)),
             cube: r.upload(&Mesh::cube(1.0)),
@@ -2529,6 +2531,8 @@ impl Garden {
             None => self.auto.scale(),
             Some(i) => SCALES[i],
         };
+        // Auto resolution lowers the painted ground first.
+        r.painted_scale = if self.scale.is_none() { self.auto.painted() } else { 1.0 };
         if letters {
             r.fine_letters = self.fine;
             r.fit_hybrid(view, px);

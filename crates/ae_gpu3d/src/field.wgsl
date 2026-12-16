@@ -205,8 +205,8 @@ fn cs_field_sim(@builtin(global_invocation_id) id: vec3<u32>) {
 fn field_point_light(p: vec3<f32>, n: vec3<f32>, wrap: f32) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     let ci = cluster_index(p);
-    let first = clusters[2u * ci];
-    let end = first + clusters[2u * ci + 1u];
+    let first = clusters[ci];
+    let end = clusters[ci + 1u];
     for (var k = first; k < end; k = k + 1u) {
         let l = lights[clusters[k]];
         let d = l.a.xyz - p;

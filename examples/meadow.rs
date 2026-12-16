@@ -15,7 +15,10 @@
 //! off: all the level of detail keeps) · l: firefly and ember lights on/off · e: shockwave from
 //! the walker · p: throw a stone into the pond · r: render scale (auto by
 //! default: fewer pixels when frames run slow, to hold 60 fps; or fixed
-//! 100 / 75 / 50% of the window pixels) · b: bloom · f: fog · space: pause · q: quit.
+//! 100 / 75 / 50% of the window pixels) · h: the ground under the grass:
+//! auto (automatic resolution lowers it to half first), full or half
+//! resolution · b: bloom · f: fog · space:
+//! pause · q: quit.
 //!
 //! Needs the GPU window (the picture goes straight to the screen); in a
 //! terminal it says so and quits.
@@ -112,6 +115,10 @@ struct Meadow {
     /// When the last shockwave started.
     blast: Option<f32>,
     crosswind: bool,
+    /// The ground shaded at this share of the resolution (`h`: auto, then
+    /// 100% or 50%); auto follows the automatic resolution, which lowers
+    /// the ground first.
+    painted_scale: Option<f32>,
     /// Stones in the air or just landed.
     stones: Vec<Stone>,
     rng: Rng,
@@ -239,6 +246,8 @@ impl Meadow {
             paused: false,
             blast: None,
             crosswind: false,
+            // `MEADOW_GROUND=0.5` starts with the ground at half resolution.
+            painted_scale: std::env::var("MEADOW_GROUND").ok().and_then(|v| v.parse().ok()),
             stones: Vec::new(),
             rng: Rng::new(99),
             t: 0.0,
@@ -259,7 +268,12 @@ fn walker_at(t: f32) -> (Vec3, Vec3) {
 
 /// The meadow floor: flat, with a smooth bowl dug for the pond.
 fn ground_mesh() -> Mesh {
-    let mut m = Mesh::plane(FIELD * 2.0, 200);
+    // Fine (0.14 m) only across the pond's dip, coarse elsewhere: the
+    // ground is flat there, and far triangles a pixel wide cost the GPU
+    // (a uniform fine grid cost ~3 ms at 1080p).
+    let dip = POND_RADIUS + 0.3;
+    let lines = |c: f32| Mesh::lines(-FIELD, FIELD, 0.56, (c - dip, c + dip), 0.14);
+    let mut m = Mesh::plane_lines(&lines(POND.x), &lines(POND.z));
     for v in &mut m.vertices {
         let d = Vec2::new(v.pos.x - POND.x, v.pos.z - POND.z).length() / (POND_RADIUS + 0.3);
         if d < 1.0 {
@@ -368,6 +382,13 @@ impl Game for Meadow {
         if ctx.pressed(Key::Char('e')) {
             self.blast = Some(self.t);
         }
+        if ctx.pressed(Key::Char('h')) {
+            self.painted_scale = match self.painted_scale {
+                None => Some(1.0),
+                Some(s) if s >= 1.0 => Some(0.5),
+                Some(_) => None,
+            };
+        }
         if ctx.pressed(Key::Char('x')) {
             self.crosswind = !self.crosswind;
         }
@@ -429,7 +450,7 @@ impl Game for Meadow {
         let status = format!(
             " meadow · [#fff]{}[/] fps · {}k sprites · {} lights · wind [#8cf]{}[/] · \
              cross [#8cf]{}[/] · grass [#8cf]{}[/] [#8cf]{}[/] · small lights [#8cf]{}[/] · \
-             res [#8cf]{}[/] · bloom [#8cf]{}[/] · fog [#8cf]{}[/]",
+             res [#8cf]{}[/] · ground [#8cf]{}[/] · bloom [#8cf]{}[/] · fog [#8cf]{}[/]",
             ctx.fps().round(),
             sc.r.stats.sprites / 1000,
             sc.r.stats.point_lights,
@@ -445,12 +466,16 @@ impl Game for Meadow {
                 None => format!("auto {}%", (self.auto.scale() * 100.0).round()),
                 Some(i) => format!("{}%", (SCALES[i] * 100.0).round()),
             },
+            match self.painted_scale {
+                None => format!("auto {}%", (self.auto.painted() * 100.0).round()),
+                Some(s) => format!("{}%", (s * 100.0).round()),
+            },
             on(self.bloom),
             on(self.fog),
         );
         let keys = " [#fff]drag[/] orbit · [#fff]wheel[/] zoom · [#fff]w[/] wind · [#fff]x[/] cross · [#fff]g[/] grass · \
                     [#fff]k[/] budget · [#fff]l[/] lights · [#fff]e[/] shockwave · [#fff]p[/] stone · [#fff]r[/] res · \
-                    [#fff]b[/] bloom · [#fff]f[/] fog · [#fff]space[/] pause · [#fff]q[/] quit";
+                    [#fff]h[/] ground res · [#fff]b[/] bloom · [#fff]f[/] fog · [#fff]space[/] pause · [#fff]q[/] quit";
         let bar = Rect::new(0, 0, s.width(), 2);
         s.fill(bar, Cell::new(' ', Rgba::WHITE, Rgba::new(0, 0, 0, 160)));
         s.print_markup(pt(1, 0), &status, rgb(170, 180, 200), Rgba::TRANSPARENT);
@@ -478,6 +503,12 @@ impl Meadow {
         } else {
             r.fit_pixels(view, px);
         }
+        r.painted_scale = match (self.painted_scale, self.scale) {
+            (Some(s), _) => s,
+            // Auto resolution lowers the painted ground first.
+            (None, None) => self.auto.painted(),
+            (None, Some(_)) => 1.0,
+        };
         r.time = t;
         r.winds = winds(self.wind, self.crosswind);
         r.bloom = self.bloom.then_some(Bloom { threshold: 0.55, radius: 0.045, strength: 2.2 });
@@ -802,14 +833,21 @@ mod tests {
             let mut m = Meadow::new();
             m.scene = Some(Scene::new(Gpu3D::with_context(&ctx).unwrap()).unwrap());
             (m.budget, m.scale, m.grass_on) = (k, Some(res), grass);
+            // `AE_BENCH_PAINTED=0.5`: the ground at half resolution.
+            m.painted_scale = Some(std::env::var("AE_BENCH_PAINTED").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0));
             let view = Rect::new(0, 0, 240, 68);
             let frames = 300;
             let (mut start, mut most, mut least, mut sent) = (Instant::now(), 0, usize::MAX, 0);
+            // Each pass's GPU time too (`ae_profile`).
+            aengine::profile::set_enabled(true);
             for f in 0..frames + 10 {
                 if f == 10 {
-                    m.scene.as_ref().unwrap().r.wait();
+                    m.scene.as_mut().unwrap().r.wait();
+                    m.scene.as_mut().unwrap().r.flush_timings();
+                    aengine::profile::clear();
                     start = Instant::now();
                 }
+                aengine::profile::frame();
                 m.t += 1.0 / 60.0;
                 // Round the meadow, in close and back out: light and heavy views.
                 m.orbit.rotate(0.02, 0.0);
@@ -822,6 +860,12 @@ mod tests {
             }
             m.scene.as_ref().unwrap().r.wait();
             let ms = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+            m.scene.as_mut().unwrap().r.flush_timings();
+            aengine::profile::frame();
+            let report = aengine::profile::report(frames + 1);
+            let cpu: Vec<String> = report.cpu.iter().take(4).map(|s| format!("{} {:.2}", s.name, s.ms)).collect();
+            let gpu = format!("{}\n  CPU spans (ms): {}", report.gpu_line(), cpu.join(" · "));
+            aengine::profile::set_enabled(false);
             eprintln!(
                 "{name:<11} {ms:5.1} ms ({:3.0} fps) · grass blades a frame {}k avg, {}k–{}k",
                 1000.0 / ms,
@@ -829,6 +873,7 @@ mod tests {
                 least / 1000,
                 most / 1000
             );
+            eprintln!("  {gpu}");
         }
     }
 }
