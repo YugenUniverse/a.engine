@@ -335,3 +335,67 @@ fn the_example_scripts_run() {
     assert!((deepest + 2.0).abs() < 1e-3, "reached the far end: {deepest}");
     assert!(z > deepest + 0.5 && z <= 0.0, "turned back: {z}");
 }
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Desc {
+    r: f32,
+    tag: String,
+}
+
+#[derive(Component, Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+enum Body {
+    #[default]
+    None,
+    Ball(Desc),
+    Pair((f32, f32)),
+    Box {
+        w: f32,
+        h: f32,
+    },
+}
+
+/// Variants of every shape go through a script and back: a newtype
+/// variant holding a struct or a tuple (one value, as the inspector keeps
+/// it: `Ball[0].r`), a struct variant, and a unit variant.
+#[test]
+fn scripts_edit_variants_of_every_shape() {
+    let dir = Dir::new("variants");
+    let mut r = SceneRegistry::new();
+    r.register_default::<Body>("Body");
+    register(&mut r);
+    let mut sim = Sim::new();
+    install(&mut sim, Scripts::new(&dir.0, Arc::new(r)));
+    let e = sim.world.spawn(Body::Ball(Desc { r: 1.0, tag: "a".into() })).id();
+    let run = |sim: &mut Sim, src: &str| {
+        let mut s = sim.world.remove_resource::<Scripts>().unwrap();
+        let r = s.eval(&mut sim.world, &src.replace("E", "find_all(\"x\")[0]"));
+        sim.world.insert_resource(s);
+        let _ = r.expect("the snippet runs");
+    };
+    sim.world.entity_mut(e).insert(Name::new("x"));
+    run(&mut sim, r#"let b = E.get("Body"); b.Ball[0].r = 2; E.set("Body", b);"#);
+    assert_eq!(sim.world.get::<Body>(e), Some(&Body::Ball(Desc { r: 2.0, tag: "a".into() })));
+    run(&mut sim, r#"E.set("Body", "Ball.0.tag", "b");"#);
+    assert_eq!(sim.world.get::<Body>(e), Some(&Body::Ball(Desc { r: 2.0, tag: "b".into() })));
+    *sim.world.get_mut::<Body>(e).unwrap() = Body::Pair((1.0, 2.0));
+    run(&mut sim, r#"let b = E.get("Body"); b.Pair[0][1] = 5; E.set("Body", b);"#);
+    assert_eq!(sim.world.get::<Body>(e), Some(&Body::Pair((1.0, 5.0))));
+    *sim.world.get_mut::<Body>(e).unwrap() = Body::Box { w: 1.0, h: 1.0 };
+    run(&mut sim, r#"let b = E.get("Body"); b.Box.h = 3; E.set("Body", b);"#);
+    assert_eq!(sim.world.get::<Body>(e), Some(&Body::Box { w: 1.0, h: 3.0 }));
+    run(&mut sim, r#"E.set("Body", "None");"#);
+    assert_eq!(sim.world.get::<Body>(e), Some(&Body::None));
+    assert!(errors(&mut sim).is_empty());
+}
+
+/// A script asking for a giant string or array (one operation, so the
+/// operation limit doesn't stop it) gets an error, not the memory.
+#[test]
+fn giant_values_are_refused() {
+    let dir = Dir::new("giant");
+    let mut sim = sim(&dir);
+    let mut s = sim.world.remove_resource::<Scripts>().unwrap();
+    assert!(s.eval(&mut sim.world, r#"let t = "x"; t.pad(100_000_000, 'x'); t.len"#).is_err());
+    assert!(s.eval(&mut sim.world, "let a = []; a.pad(50_000_000, 0); a.len").is_err());
+    assert_eq!(s.eval(&mut sim.world, r#"let t = "x"; t.pad(1000, 'x'); t.len"#).unwrap().as_int().unwrap(), 1000);
+}

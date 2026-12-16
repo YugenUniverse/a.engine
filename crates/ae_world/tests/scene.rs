@@ -225,3 +225,43 @@ fn components_are_inspected_and_edited_as_values() {
         assert_eq!(reg.inspect_one(&w, cart, &name).unwrap(), v, "{name}: {}", v.to_ron());
     }
 }
+
+/// Enum variants holding one value of any shape (a tuple, a struct, a
+/// list, an option) write RON that reads back: an inspector can edit them.
+#[test]
+fn variants_of_every_shape_go_through_the_inspector() {
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Spot {
+        x: f32,
+        y: f32,
+    }
+    #[derive(Component, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    enum Shape {
+        Pair((f32, f32)),
+        At(Spot),
+        Path(Vec<u8>),
+        Maybe(Option<u8>),
+        Two(u8, u8),
+    }
+    let mut reg = SceneRegistry::new();
+    reg.register::<Shape>("Shape");
+    let mut w = World::new();
+    for shape in [
+        Shape::Pair((1.0, 2.0)),
+        Shape::At(Spot { x: 3.0, y: 4.0 }),
+        Shape::Path(vec![1, 2]),
+        Shape::Maybe(Some(5)),
+        Shape::Two(6, 7),
+    ] {
+        let e = w.spawn((Transform::default(), shape.clone())).id();
+        let v = reg.inspect_one(&w, e, "Shape").unwrap();
+        w.entity_mut(e).remove::<Shape>();
+        reg.apply(&mut w, e, "Shape", &v).unwrap_or_else(|err| panic!("{shape:?} as {}: {err}", v.to_ron()));
+        assert_eq!(w.get::<Shape>(e), Some(&shape));
+        // And through a saved scene.
+        let text = reg.save(&reg.capture(&w, &[e])).unwrap();
+        let mut back = World::new();
+        let e2 = reg.load(&text).unwrap().spawn(&mut back)[0];
+        assert_eq!(back.get::<Shape>(e2), Some(&shape), "{text}");
+    }
+}

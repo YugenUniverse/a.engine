@@ -122,3 +122,44 @@ fn terrain_streams_around_the_focus() {
     g.render_layer();
     assert!(g.stats.instances > 0 && g.stats.culled > 0, "{:?}", g.stats);
 }
+
+/// Settings changed after the stream starts take effect: chunks are built
+/// at the new size (the workers sample only inside them), and fewer
+/// detail levels don't panic on chunks loaded at a level now gone.
+#[test]
+fn stream_settings_can_change_while_it_runs() {
+    let ctx = match ae_render::gpu::headless_context() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipping stream test: {e}");
+            return;
+        }
+    };
+    let mut g = Gpu3D::with_context(&ctx).unwrap();
+    let widest = Arc::new(std::sync::Mutex::new(0.0f32));
+    let seen = widest.clone();
+    let field: Arc<dyn HeightField> = Arc::new(move |x: f32, _z: f32| {
+        let mut w = seen.lock().unwrap();
+        *w = w.max(x.abs());
+        0.0
+    });
+    let mut stream = TerrainStream::new(field, 16.0, Material::default());
+    stream.lods =
+        vec![ChunkLod { within: 20.0, div: 4 }, ChunkLod { within: 40.0, div: 2 }, ChunkLod { within: 60.0, div: 1 }];
+    stream.uploads_per_frame = 100;
+    let mut w = World::new();
+    settle(&mut stream, &mut w, &mut g, Vec3::ZERO);
+    assert!(chunks(&mut w).iter().any(|c| c.lod == 2));
+
+    // One level only, and smaller chunks, far from the old ones.
+    stream.lods = vec![ChunkLod { within: 10.0, div: 4 }];
+    stream.chunk_size = 4.0;
+    let focus = Vec3::new(1000.0, 0.0, 0.0);
+    *widest.lock().unwrap() = 0.0;
+    settle(&mut stream, &mut w, &mut g, focus);
+    // Chunks within 10 m of x = 1000, 4 m wide: x from 988 to 1012.
+    let max = *widest.lock().unwrap();
+    // (A little past the edge for normals.)
+    assert!(max > 1000.0 && max <= 1012.5, "sampled out to x = {max}");
+    assert!(chunks(&mut w).iter().all(|c| c.lod == 0));
+}

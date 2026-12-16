@@ -260,3 +260,22 @@ fn quests_carry_fields_of_the_games_own() {
     let e = &j.entries(&q)[0];
     assert_eq!((e.quest.as_str(), e.stage.as_str()), ("wolf", "asked"), "the entry names them, to look the fields up");
 }
+
+/// A node that jumps round without saying anything (to itself, or two
+/// nodes to each other while a condition is false) ends the
+/// conversation instead of hanging the game.
+#[test]
+fn a_silent_jump_loop_ends() {
+    let text = "title: A\n---\n<<if $ready>>\nready now\n<<endif>>\n<<jump B>>\n===\ntitle: B\n---\n<<jump A>>\n===\n\
+         title: C\n---\n<<jump C>>\n===\n";
+    for node in ["A", "C"] {
+        let mut vars = Vars::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut d = Script::parse(text).unwrap().start(node).unwrap();
+            let _ = tx.send(d.next(&mut vars));
+        });
+        let step = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("a silent loop hangs");
+        assert_eq!(step, Step::End);
+    }
+}

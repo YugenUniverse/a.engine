@@ -206,3 +206,17 @@ fn files_by_extension() {
     assert!(matches!(save(&d, dir.join("a.doc")), Err(IoError::Unknown(_))));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Sizes and counts come from the file: a corrupt or hostile one is an
+/// error or is cut off, never an allocation that takes the program down.
+#[test]
+fn huge_counts_in_files_are_refused() {
+    let doc = sample();
+    let text = aeg::write(&doc).unwrap();
+    // A run long enough to exhaust memory if believed.
+    let bad = text.replacen("fg: \"", "fg: \"0*99999999999999 ", 1);
+    assert!(aeg::read(&bad).is_err());
+    // Cursor moves far past any art: the cells there are dropped.
+    let g = ansi::read(b"\x1b[999999999Cx\x1b[999999999By\x1b[999999999;999999999Hz", None);
+    assert!(g.width() <= ansi::MAX_SIDE as i32 && g.height() <= ansi::MAX_SIDE as i32, "{}×{}", g.width(), g.height());
+}

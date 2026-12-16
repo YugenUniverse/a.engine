@@ -102,4 +102,19 @@ mod tests {
         assert_eq!(img.pixel(11, 3), Rgba::BLUE);
         assert_eq!(img.upscale(2).pixel(6, 6), Rgba::RED);
     }
+
+    #[test]
+    fn bold_thickens_and_underline_fills_the_bottom() {
+        let mut atlas = Atlas::new(FontSpec::builtin_8x8().load().unwrap());
+        let mut g = Grid::new(3, 1);
+        g.put(pt(0, 0), '|', Rgba::WHITE, Rgba::BLACK);
+        g.set(pt(1, 0), g.get(pt(0, 0)).copied().unwrap().with_flags(CellFlags::BOLD));
+        g.set(pt(2, 0), ae_core::Cell::new(' ', Rgba::WHITE, Rgba::BLACK).with_flags(CellFlags::UNDERLINE));
+        let img = render(&g, &mut atlas);
+        // (Row 1: the 8×8 font's bar has a gap on row 3.)
+        let lit = |x0: u32| (0..8).filter(|x| img.pixel(x0 + x, 1) == Rgba::WHITE).count();
+        assert!(lit(8) > lit(0), "bold is wider: {} vs {}", lit(8), lit(0));
+        assert!((16..24).all(|x| img.pixel(x, 7) == Rgba::WHITE), "underline row");
+        assert!((16..24).all(|x| img.pixel(x, 3) == Rgba::BLACK), "only the bottom");
+    }
 }

@@ -172,12 +172,18 @@ impl Clip {
 
     /// A tag of an [`Animation`](ae_core::Animation) (from an `.aeg` an
     /// artist drew), each frame its own time; a ping-pong tag's way back
-    /// included. None if it has no such tag.
+    /// included. None if it has no such tag, or the tag holds no frame
+    /// (it starts past the last frame, or ends before it starts); a tag
+    /// running past the last frame stops there.
     pub fn from_animation(anim: &ae_core::Animation, tag: &str, anchor: Point) -> Option<Self> {
         let t = anim.tag(tag)?;
-        let mut order: Vec<usize> = (t.from..=t.to.min(anim.frames.len().checked_sub(1)?)).collect();
+        let to = t.to.min(anim.frames.len().checked_sub(1)?);
+        let mut order: Vec<usize> = (t.from..=to).collect();
+        if order.is_empty() {
+            return None;
+        }
         if t.playback == ae_core::Playback::PingPong && order.len() > 2 {
-            order.extend((t.from + 1..t.to).rev());
+            order.extend((t.from + 1..to).rev());
         }
         let frames = order.iter().map(|&i| anim.frames[i].grid.clone()).collect();
         let mut clip = Self::new(frames, 10.0, anchor);
@@ -499,7 +505,10 @@ pub fn draw_grid_art<T: Tile>(
             if !tiles.contains(pt(pos.x as i32, pos.y as i32)) {
                 continue;
             }
-            match sprite.and_then(|s| s.current().map(|(c, t)| (c, t, s.left))) {
+            // (A clip without frames draws as the glyph.)
+            let playing =
+                sprite.and_then(|s| s.current().filter(|(c, _)| !c.frames.is_empty()).map(|(c, t)| (c, t, s.left)));
+            match playing {
                 Some((clip, t, left)) => {
                     let (frame, anchor) = clip.frame(t, left);
                     let feet = pt(

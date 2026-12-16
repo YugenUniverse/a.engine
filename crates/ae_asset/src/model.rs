@@ -357,6 +357,13 @@ fn mesh(m: &gltf::Mesh, buffers: &[gltf::buffer::Data]) -> Result<ModelMesh, Str
         if indices.iter().any(|&i| i as usize >= n) {
             return Err(format!("mesh {name:?}: index out of range"));
         }
+        let short = |len: Option<usize>| len.is_some_and(|l| l < n);
+        if short(normals.as_ref().map(Vec::len))
+            || short(uvs.as_ref().map(Vec::len))
+            || short(colors.as_ref().map(Vec::len))
+        {
+            return Err(format!("mesh {name:?}: fewer normals, UVs or colours than positions"));
+        }
         let vertices = (0..n)
             .map(|i| Vertex {
                 pos: positions[i],
@@ -473,6 +480,14 @@ mod tests {
             assert!(m.abs_diff_eq(Mat4::IDENTITY, 1e-3), "joint {j}: {m}");
         }
         assert!(!fig.animations.is_empty());
+    }
+
+    /// Attributes with fewer values than positions (a broken exporter):
+    /// an error, not an index out of bounds.
+    #[test]
+    fn short_attributes_are_an_error() {
+        let gltf = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":48,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":12}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5126,"count":1,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1}}]}],"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}"#;
+        assert!(Model::from_slice(gltf.as_bytes()).is_err());
     }
 
     #[test]

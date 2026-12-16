@@ -146,3 +146,21 @@ fn strings_by_language_with_fallbacks() {
     assert_eq!(s.get("hello"), "one\ntwo");
     assert!(s.add("xx", "bad", "no equals").is_err());
 }
+
+/// A slot is a name, not a path: one typed by the player that climbs out
+/// of the saves folder (onto the settings beside it) is refused.
+#[test]
+fn slots_stay_in_the_saves_folder() {
+    let dir = std::env::temp_dir().join(format!("ae_game_slots_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Store::at(&dir, 1);
+    store.save_settings("settings", &7u32).unwrap();
+    for slot in ["../settings", "a/b", "a\\b", "", ".", ".."] {
+        assert!(matches!(store.save(slot, "", &1u32), Err(StoreError::Format(_))), "{slot:?}");
+        assert!(store.load::<u32>(slot).is_err() && store.info(slot).is_none() && store.delete(slot).is_err());
+    }
+    assert_eq!(store.try_load_settings::<u32>("settings").unwrap(), 7);
+    store.save("slot 1 (the fire)", "", &1u32).unwrap();
+    assert_eq!(store.load::<u32>("slot 1 (the fire)").unwrap(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

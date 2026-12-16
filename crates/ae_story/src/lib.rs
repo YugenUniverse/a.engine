@@ -579,7 +579,15 @@ impl Dialogue {
             // (Waiting for a choice.)
             return Step::End;
         }
+        // (Nodes jumping round without a word, `<<jump A>>` in A, would
+        // run forever: past this many steps with nothing to show, it ends.)
+        let mut budget = 100_000u32;
         loop {
+            budget -= 1;
+            if budget == 0 {
+                self.stack.clear();
+                return Step::End;
+            }
             let Some((block, i)) = self.stack.last_mut() else { return Step::End };
             let Some(st) = block.get(*i).cloned() else {
                 self.stack.pop();

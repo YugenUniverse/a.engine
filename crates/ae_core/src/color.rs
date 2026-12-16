@@ -42,7 +42,8 @@ impl Rgba {
     /// Parse `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa` (the `#` is optional).
     pub fn hex(s: &str) -> Option<Self> {
         let s = s.strip_prefix('#').unwrap_or(s);
-        if !s.is_ascii() {
+        // Hex digits only (`from_str_radix` would also take a leading `+`).
+        if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let nib = |i: usize| u8::from_str_radix(&s[i..i + 1], 16).ok().map(|v| v * 17);
@@ -124,6 +125,8 @@ mod tests {
         assert_eq!(Rgba::hex("#10203040"), Some(Rgba::new(16, 32, 48, 64)));
         assert_eq!(Rgba::hex("#12"), None);
         assert_eq!(Rgba::hex("#zzz"), None);
+        assert_eq!(Rgba::hex("+f+f+f"), None);
+        assert_eq!(Rgba::hex("#+fff"), None);
     }
 
     #[test]

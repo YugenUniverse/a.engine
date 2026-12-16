@@ -6,7 +6,7 @@
 //! - [`Mesh`]: primitives (cube, sphere, torus, cylinder, plane) and OBJ loading.
 //! - [`ascii`]: pixels → glyphs (ramp, edges, half blocks, quadrants, braille,
 //!   shape matching), with color, background and dithering options.
-//! - [`image`](mod@crate::picture): pictures → raster, for converting images.
+//! - [`picture`]: pictures → raster, for converting images.
 
 pub mod ascii;
 pub mod camera;

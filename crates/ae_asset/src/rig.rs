@@ -67,6 +67,7 @@ impl Rig {
     /// A part skinned to `bones` by distance: each vertex follows the
     /// bone segment nearest to it, blending with any other within `blend`
     /// (world units) of that, so joints bend smoothly.
+    /// With no bones it follows the first bone of the rig.
     pub fn part(&mut self, name: &str, mesh: Mesh, material: Material, bones: &[Bone], blend: f32) {
         let weights = mesh.vertices.iter().map(|v| self.weights_at(v.pos, bones, blend)).collect();
         self.parts.push((name.to_string(), mesh, material, weights));
@@ -83,7 +84,11 @@ impl Rig {
         let dist = |b: &Bone| segment_distance(p, self.heads[b.0], self.tails[b.0]);
         let mut near: Vec<(f32, usize)> = bones.iter().map(|b| (dist(b), b.0)).collect();
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let Some(&(closest, _)) = near.first() else { return SkinWeights::default() };
+        let Some(&(closest, _)) = near.first() else {
+            // No bones given: rigid on the first (all-zero weights would
+            // squash the part to the origin).
+            return SkinWeights { joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0] };
+        };
         let blend = blend.max(1e-6);
         let mut out = SkinWeights::default();
         let mut sum = 0.0;
@@ -241,6 +246,23 @@ mod tests {
         let profile: Vec<_> = (0..=8).map(|k| ae_raster::glam::Vec2::new(0.1, k as f32 * 0.25)).collect();
         rig.part("stalk", Mesh::lathe(&profile, 8), Material::default(), &[base, top], 0.2);
         (rig.build(), top)
+    }
+
+    /// A part given no bones stays whole (rigid on the first bone), not
+    /// squashed to the origin by all-zero weights.
+    #[test]
+    fn a_part_without_bones_keeps_its_shape() {
+        let mut rig = Rig::new();
+        rig.bone("only", None, Vec3::ZERO, Vec3::Y);
+        let mut cube = Mesh::cube(1.0);
+        cube.transform(Mat4::from_translation(Vec3::new(2.0, 1.0, 0.0)));
+        rig.part("loose", cube.clone(), Material::default(), &[], 0.1);
+        let m = rig.build();
+        let prim = &m.meshes[0].primitives[0];
+        let rest = skin_mesh(prim, &Pose::rest(&m).skin_matrices(&m, 0));
+        for (a, b) in rest.vertices.iter().zip(&cube.vertices) {
+            assert!(a.pos.distance(b.pos) < 1e-5, "{} became {}", b.pos, a.pos);
+        }
     }
 
     #[test]

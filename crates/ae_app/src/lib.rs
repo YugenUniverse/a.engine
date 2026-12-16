@@ -586,12 +586,15 @@ pub fn run_with<G: Game>(config: &Config, mut game: G, backend: &mut dyn Backend
             backend.set_zoom(ctx.zoom);
             ctx.zoom = backend.zoom();
         }
-        if let Some(size) = fit_size(backend)
-            && size != screen.size()
-        {
-            screen = Grid::filled(size.x, size.y, config.clear);
-            ctx.size = size;
-            events.push(Event::Resize { cols: size.x, rows: size.y });
+        if let Some(size) = fit_size(backend) {
+            // The grid follows the output: the loop reports the new grid
+            // size once (a terminal reports its own resize too).
+            events.retain(|e| !matches!(e, Event::Resize { .. }));
+            if size != screen.size() {
+                screen = Grid::filled(size.x, size.y, config.clear);
+                ctx.size = size;
+                events.push(Event::Resize { cols: size.x, rows: size.y });
+            }
         }
 
         ctx.layer_px = backend.layer_px(ctx.size);
@@ -648,6 +651,62 @@ mod tests {
         let mut b = Headless::new(5).with_event(1, Event::press(Key::Right)).with_event(3, Event::press(Key::Right));
         let last = run_with(&cfg(), Mover { p: pt(0, 0) }, &mut b).unwrap();
         assert_eq!(last.to_text(), "  @\n");
+    }
+
+    /// A backend whose output grows on frame 2, reporting it like a
+    /// terminal does.
+    struct Growing {
+        frame: u32,
+        size: Point,
+    }
+    impl Backend for Growing {
+        fn present(&mut self, _: &Grid) -> io::Result<()> {
+            self.frame += 1;
+            Ok(())
+        }
+        fn poll(&mut self, _: Duration, out: &mut Vec<Event>) -> io::Result<()> {
+            if self.frame == 2 {
+                self.size = pt(9, 3);
+                out.push(Event::Resize { cols: 9, rows: 3 });
+            }
+            Ok(())
+        }
+        fn supports_key_release(&self) -> bool {
+            false
+        }
+        fn fixed_step(&self) -> bool {
+            true
+        }
+        fn finished(&self) -> bool {
+            self.frame >= 4
+        }
+        fn output_cells(&self) -> Option<Point> {
+            Some(self.size)
+        }
+        fn name(&self) -> &'static str {
+            "growing"
+        }
+    }
+
+    #[test]
+    fn a_resize_is_reported_once() {
+        type Seen = std::rc::Rc<RefCell<(Vec<usize>, Point)>>;
+        struct Count(Seen);
+        impl Game for Count {
+            fn update(&mut self, ctx: &mut Ctx) {
+                let mut seen = self.0.borrow_mut();
+                seen.0.push(ctx.events().iter().filter(|e| matches!(e, Event::Resize { .. })).count());
+                seen.1 = ctx.size();
+            }
+            fn draw(&mut self, _: &Ctx, _: &mut Grid) {}
+        }
+        let config = Config { fit_window: true, ..cfg() };
+        let mut b = Growing { frame: 0, size: pt(5, 1) };
+        let seen = Seen::default();
+        let last = run_with(&config, Count(seen.clone()), &mut b).unwrap();
+        let seen = seen.borrow();
+        assert_eq!(seen.0, [0, 0, 1, 0], "one resize, on the frame it happened");
+        assert_eq!((seen.1, last.size()), (pt(9, 3), pt(9, 3)));
     }
 
     #[test]

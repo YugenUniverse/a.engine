@@ -375,13 +375,14 @@ pub fn glow_tint(g: Vec3, glow: &Glow) -> Rgba {
     to_rgba(g * glow.background)
 }
 
-/// Add a glow tint to the background of the cell at `p` (transparent = black).
 /// Brightness with a soft shoulder (see `Style::shoulder`): `s` = 0 is
 /// `l` itself.
 fn soft(l: f32, s: f32) -> f32 {
     if s <= 1e-4 { l } else { (1.0 - (-s * l.max(0.0)).exp()) / s.min(1.0) }
 }
 
+/// Add a glow tint to the background of the cell at `p` (a see-through
+/// cell takes the glow's hue, as opaque as the glow is bright).
 pub fn add_glow_bg(grid: &mut Grid, p: Point, tint: Rgba) {
     if tint.r == 0 && tint.g == 0 && tint.b == 0 {
         return;

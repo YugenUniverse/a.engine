@@ -158,6 +158,7 @@ impl Editor {
 
     /// Goes to frame `i` (wrapping).
     pub fn go_frame(&mut self, i: i32) {
+        self.end_stroke();
         self.end_text();
         self.frame = i.rem_euclid(self.doc.frames.len() as i32) as usize;
     }
@@ -199,6 +200,7 @@ impl Editor {
             self.playing = false;
             return;
         }
+        self.end_stroke();
         self.end_text();
         // (Times, tags and events only: the grids aren't needed to play.)
         let anim = Animation {

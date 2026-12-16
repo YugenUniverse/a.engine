@@ -6,11 +6,15 @@
 //! - **Modern** (`cat` in a terminal): UTF-8, 256 and 24-bit colours, bold,
 //!   italic, underline as attributes.
 //!
-//! [`read`] takes either (UTF-8 if the bytes are, else CP437). [`write`]
+//! [`read`] takes either (UTF-8 if the bytes are, else CP437). [`write()`]
 //! writes the modern kind (nothing lost but alpha); [`write_classic`] the
 //! classic (CP437, the nearest of the 16 colours, a SAUCE record).
 
 use ae_core::{Cell, CellFlags, Grid, Rgba, cp437, pt};
+
+/// Most columns and rows [`read`] keeps: cursor moves past them (a
+/// corrupt file, `ESC[999999999C`) drop what is drawn there.
+pub const MAX_SIDE: usize = 4096;
 
 /// The 16 colours of the VGA text mode (and classic ANSI art).
 pub const VGA: [Rgba; 16] = [
@@ -176,6 +180,9 @@ pub fn read(bytes: &[u8], width: Option<usize>) -> Grid {
     let mut pen = Pen::new();
     let mut i = 0;
     let put = |rows: &mut Vec<Vec<Cell>>, x: usize, y: usize, c: Cell| {
+        if x >= MAX_SIDE || y >= MAX_SIDE {
+            return;
+        }
         if rows.len() <= y {
             rows.resize(y + 1, Vec::new());
         }

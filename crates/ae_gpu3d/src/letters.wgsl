@@ -68,8 +68,8 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32, c: VsIn)
 @fragment
 fn fs(i: VsOut) -> @location(0) vec4<f32> {
     let uv = (i.pos.xy - u.place.xy) / u.place.zw;
-    let f = textureSampleLevel(front_tex, front_samp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
     let front = textureSampleLevel(front_tex, front_samp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+    let f = front.rgb;
     // Bright light in front (fire, sparks) covers the letters; so does ASCII
     // art drawn in front (its occluder depth is marked past 1e8, see
     // `fs_occluder`): art hides what is behind it where it is drawn.

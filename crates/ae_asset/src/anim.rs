@@ -90,9 +90,21 @@ impl Animation {
         for c in &self.channels {
             let Some(local) = pose.locals.get_mut(c.node) else { continue };
             match &c.values {
-                ChannelValues::Translation(v) => local.translation = sample(c, v, t, Vec3::lerp),
-                ChannelValues::Rotation(v) => local.rotation = sample(c, v, t, nlerp).normalize(),
-                ChannelValues::Scale(v) => local.scale = sample(c, v, t, Vec3::lerp),
+                ChannelValues::Translation(v) => {
+                    if let Some(x) = sample(c, v, t, Vec3::lerp) {
+                        local.translation = x;
+                    }
+                }
+                ChannelValues::Rotation(v) => {
+                    if let Some(x) = sample(c, v, t, nlerp) {
+                        local.rotation = x.normalize();
+                    }
+                }
+                ChannelValues::Scale(v) => {
+                    if let Some(x) = sample(c, v, t, Vec3::lerp) {
+                        local.scale = x;
+                    }
+                }
             }
         }
     }
@@ -102,7 +114,7 @@ impl Animation {
     pub fn translation_at(&self, node: usize, t: f32) -> Option<Vec3> {
         let t = t.clamp(0.0, self.duration.max(0.0));
         self.channels.iter().find_map(|c| match &c.values {
-            ChannelValues::Translation(v) if c.node == node => Some(sample(c, v, t, Vec3::lerp)),
+            ChannelValues::Translation(v) if c.node == node => sample(c, v, t, Vec3::lerp),
             _ => None,
         })
     }
@@ -194,7 +206,10 @@ fn nlerp(a: Quat, b: Quat, t: f32) -> Quat {
     (a * (1.0 - t) + b * t).normalize()
 }
 
-fn sample<T>(c: &Channel, values: &[T], t: f32, lerp: fn(T, T, f32) -> T) -> T
+/// The channel's value at `t`; `None` if it has no keys. A NaN time, or
+/// one before the first key, is the first key; keys out of order don't
+/// panic (they just interpolate oddly).
+fn sample<T>(c: &Channel, values: &[T], t: f32, lerp: fn(T, T, f32) -> T) -> Option<T>
 where
     T: Copy + std::ops::Mul<f32, Output = T> + std::ops::Add<Output = T>,
 {
@@ -204,19 +219,19 @@ where
     let value = |k: usize| if cubic { values[3 * k + 1] } else { values[k] };
     let n = times.len().min(if cubic { values.len() / 3 } else { values.len() });
     if n == 0 {
-        return values[0];
+        return None;
     }
-    if n == 1 || t <= times[0] {
-        return value(0);
+    if n == 1 || t.is_nan() || t <= times[0] {
+        return Some(value(0));
     }
     if t >= times[n - 1] {
-        return value(n - 1);
+        return Some(value(n - 1));
     }
-    let k = times[..n].partition_point(|&x| x <= t) - 1;
+    let k = times[..n].partition_point(|&x| x <= t).saturating_sub(1).min(n - 2);
     let (t0, t1) = (times[k], times[k + 1]);
     let dt = t1 - t0;
     let u = if dt > 0.0 { (t - t0) / dt } else { 0.0 };
-    match c.interpolation {
+    Some(match c.interpolation {
         Interpolation::Step => value(k),
         Interpolation::Linear => lerp(value(k), value(k + 1), u),
         Interpolation::CubicSpline => {
@@ -225,7 +240,7 @@ where
             let (u2, u3) = (u * u, u * u * u);
             p0 * (2.0 * u3 - 3.0 * u2 + 1.0) + m0 * (u3 - 2.0 * u2 + u) + p1 * (-2.0 * u3 + 3.0 * u2) + m1 * (u3 - u2)
         }
-    }
+    })
 }
 
 /// A skinned primitive bent by joint matrices (from [`Pose::skin_matrices`]),
@@ -331,6 +346,36 @@ mod tests {
         assert!(fig.stride(1).ground.abs() < 0.03);
     }
 
+    /// Bad times or empty channels (a broken file, a NaN from a game's
+    /// clock) sample as the first key or leave the node alone: no panic.
+    #[test]
+    fn odd_channels_and_times_dont_panic() {
+        let key = |times: Vec<f32>, v: Vec<Vec3>| Channel {
+            node: 0,
+            interpolation: Interpolation::Linear,
+            times,
+            values: ChannelValues::Translation(v),
+        };
+        let anim = Animation {
+            name: "odd".into(),
+            channels: vec![key(vec![0.0, 1.0], vec![Vec3::X, Vec3::Y])],
+            duration: 1.0,
+            events: Vec::new(),
+        };
+        let mut pose = Pose { locals: vec![Transform::default()] };
+        anim.sample_into(f32::NAN, &mut pose);
+        assert_eq!(pose.locals[0].translation, Vec3::X);
+        assert_eq!(anim.translation_at(0, f32::NAN), Some(Vec3::X));
+        // Keys out of order.
+        let unsorted = Animation { channels: vec![key(vec![0.5, 0.2, 0.9], vec![Vec3::X; 3])], ..anim.clone() };
+        unsorted.sample_into(0.6, &mut pose);
+        // No values at all: the node keeps its transform.
+        let empty = Animation { channels: vec![key(vec![0.0, 1.0], vec![])], ..anim };
+        let mut pose = Pose { locals: vec![Transform::default()] };
+        empty.sample_into(0.5, &mut pose);
+        assert_eq!(pose.locals[0], Transform::default());
+    }
+
     #[test]
     fn cubic_spline_hits_its_keys() {
         let c = Channel {
@@ -341,9 +386,9 @@ mod tests {
         };
         // (in, value, out) per key: 0 → 10 with flat tangents.
         let v = [Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::splat(10.0), Vec3::ZERO];
-        assert_eq!(sample(&c, &v, 0.0, Vec3::lerp), Vec3::ZERO);
-        assert_eq!(sample(&c, &v, 1.0, Vec3::lerp), Vec3::splat(10.0));
-        let mid = sample(&c, &v, 0.5, Vec3::lerp);
+        assert_eq!(sample(&c, &v, 0.0, Vec3::lerp).unwrap(), Vec3::ZERO);
+        assert_eq!(sample(&c, &v, 1.0, Vec3::lerp).unwrap(), Vec3::splat(10.0));
+        let mid = sample(&c, &v, 0.5, Vec3::lerp).unwrap();
         assert!(mid.abs_diff_eq(Vec3::splat(5.0), 1e-4), "{mid}");
     }
 }

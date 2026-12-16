@@ -663,12 +663,14 @@ impl UiFrame<'_> {
         // (Labels up to 15 letters line their bars up.)
         let label_w = how.label_width.unwrap_or_else(|| (r.w / 2).min((label.chars().count() as i32 + 3).max(18)));
         let bar = Rect::new(r.x + label_w, r.y, (r.w - label_w - how.value_width - 2).max(4), 1);
+        // (A range may run high to low: right goes toward `max`.)
+        let toward = if max < min { -step } else { step };
         if focused {
             if Self::took(&mut self.input.left) {
-                *value -= step;
+                *value -= toward;
             }
             if Self::took(&mut self.input.right) {
-                *value += step;
+                *value += toward;
             }
         }
         if let Some(m) = self.input.mouse
@@ -677,13 +679,18 @@ impl UiFrame<'_> {
         {
             let k = (m.x - bar.x) as f32 / (bar.w - 1).max(1) as f32;
             *value = min + (max - min) * k;
-            *value = min + ((*value - min) / step).round() * step;
+            if step > 0.0 {
+                *value = min + ((*value - min) / step).round() * step;
+            }
         }
-        *value = value.clamp(min, max);
+        if value.is_nan() {
+            *value = was;
+        }
+        *value = value.clamp(min.min(max), max.max(min));
         let (fg, bg) = self.row_bg(r, focused);
         let marker = if focused { self.ui.theme.marker } else { ' ' };
         self.g.print(pt(r.x, r.y), &format!("{marker} {label}"), fg, bg);
-        let k = (*value - min) / (max - min).max(1e-9);
+        let k = if (max - min).abs() > 1e-9 { ((*value - min) / (max - min)).clamp(0.0, 1.0) } else { 0.0 };
         let filled = (k * bar.w as f32).round() as i32;
         let t = &self.ui.theme;
         for x in 0..bar.w {

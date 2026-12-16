@@ -21,8 +21,13 @@ pub struct Layout {
 impl Layout {
     pub fn new(size: Point) -> Self {
         let (w, h) = (size.x.max(40), size.y.max(12));
-        let left = (w / 5).clamp(18, 30);
-        let right = (w * 2 / 7).clamp(26, 46);
+        let mut left = (w / 5).clamp(18, 30);
+        let mut right = (w * 2 / 7).clamp(26, 46);
+        // (Narrow: the panels give way so the view keeps 8 cells, the
+        // inspector first.)
+        let short = (8 - (w - left - right)).max(0);
+        right -= short.min(right - 16);
+        left -= (8 - (w - left - right)).max(0);
         Self {
             top: Rect::new(0, 0, w, 1),
             hierarchy: Rect::new(0, 1, left, h - 2 - (h - 2) * 2 / 5),

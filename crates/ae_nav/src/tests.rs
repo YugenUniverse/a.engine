@@ -266,3 +266,20 @@ fn columns_on_a_heightfields_grid_lines_find_it() {
     let g = NavGrid::from_physics(sim.world.resource::<Physics>(), lo, lo + V2::splat(9.0), settings);
     assert_eq!(g.len(), 30 * 30, "a floor in every column");
 }
+
+/// A cell size of zero or less is held to the smallest (1 mm) everywhere,
+/// not only when sizing the grid: floors are where their columns are and
+/// the way across is found.
+#[test]
+fn a_zero_cell_is_the_smallest_cell() {
+    let settings = NavSettings { cell: 0.0, ..NavSettings::default() };
+    let flat = |_: Vec2| vec![Floor { y: 0.0, up: 1.0, headroom: f32::INFINITY }];
+    let g = NavGrid::build(Vec2::ZERO, Vec2::splat(0.01), settings, flat, |_, _| false);
+    assert_eq!(g.len(), 100);
+    assert_eq!(g.settings().cell, 1e-3);
+    let far = g.pos(99);
+    assert!((far - Vec3::new(0.0095, 0.0, 0.0095)).length() < 1e-5, "{far}");
+    assert_eq!(g.floor_at(Vec3::new(0.0095, 0.0, 0.0095)), Some(99));
+    let path = g.path(Vec3::new(0.0005, 0.0, 0.0005), Vec3::new(0.0095, 0.0, 0.0095), 0.0).unwrap();
+    assert!((path.last().unwrap().xz() - Vec2::splat(0.0095)).length() < 1e-4);
+}

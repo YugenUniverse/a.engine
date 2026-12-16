@@ -442,3 +442,31 @@ fn pipelined_letters_arrive_a_frame_later() {
     assert_eq!(late[1], now[0], "the second frame shows the first's cells");
     assert_eq!(late[2], now[1]);
 }
+
+/// Pipelined letters over a resize: last frame's cells were laid out for
+/// last frame's view, so they are dropped rather than written into the new
+/// one row-wrapped at the wrong width.
+#[test]
+fn pipelined_letters_skip_a_frame_made_for_another_view() {
+    let Ok(ctx) = headless_context() else { return };
+    let mut g = Gpu3D::with_context(&ctx).unwrap();
+    g.camera = Camera3D::looking_at(Vec3::new(2.0, 1.5, 3.0), Vec3::ZERO, 50.0);
+    g.pipelined_letters = true;
+    let cube = g.upload(&Mesh::cube(1.5));
+    let frame = |g: &mut Gpu3D, view: Rect| {
+        g.fit_hybrid(view, (view.w as u32 * 10, view.h as u32 * 15));
+        g.begin(Vec3::ZERO);
+        g.draw(cube, Mat4::IDENTITY, &Material::color(Vec3::splat(0.6)));
+        let mut grid = Grid::new(40, 20);
+        grid.fill(Rect::new(0, 0, 40, 20), Cell::TRANSPARENT);
+        g.render_hybrid(&mut grid, &Style::letters()).unwrap();
+        grid
+    };
+    frame(&mut g, Rect::new(0, 0, 40, 20));
+    // Smaller now (no new buffers): last frame's 40-wide rows don't fit.
+    let grid = frame(&mut g, Rect::new(0, 0, 30, 20));
+    assert!(grid.to_text().trim().is_empty(), "stale cells written:\n{}", grid.to_text());
+    // And the frame after shows the new view's cells as usual.
+    let grid = frame(&mut g, Rect::new(0, 0, 30, 20));
+    assert!(!grid.to_text().trim().is_empty());
+}

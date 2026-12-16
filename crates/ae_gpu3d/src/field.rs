@@ -139,9 +139,14 @@ impl Default for GroundField {
 }
 
 impl GroundField {
+    /// Cells per side as simulated: `resolution` kept within 8..=2048.
+    pub fn cells(&self) -> u32 {
+        self.resolution.clamp(8, 2048)
+    }
+
     /// World size of one cell.
     pub fn cell(&self) -> f32 {
-        self.size.max(1e-3) / self.resolution.max(1) as f32
+        self.size.max(1e-3) / self.cells() as f32
     }
 
     /// The corner (min x, min z) with the center snapped to whole cells.
@@ -434,7 +439,7 @@ impl FieldPass {
     /// Make sure textures match the field (new ones start calm). Returns
     /// true when they were (re)made: the scene's group 2 must follow.
     pub fn ensure(&mut self, device: &wgpu::Device, field: &GroundField) -> bool {
-        let n = field.resolution.clamp(8, 2048);
+        let n = field.cells();
         if self.textures.as_ref().is_some_and(|t| t.resolution == n) {
             return false;
         }
@@ -520,5 +525,21 @@ impl FieldPass {
         pass.set_pipeline(&self.light);
         pass.dispatch_workgroups(groups, groups, 1);
         self.current = 1 - self.current;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cells are sized as simulated: a resolution outside 8..=2048 is
+    /// clamped for the textures, and the cell size and snapping follow.
+    #[test]
+    fn cell_size_matches_the_simulated_grid() {
+        let f = GroundField { size: 16.0, resolution: 4, ..GroundField::default() };
+        assert_eq!(f.cells(), 8);
+        assert_eq!(f.cell(), 2.0);
+        let f = GroundField { size: 16.0, resolution: 64, ..GroundField::default() };
+        assert_eq!((f.cells(), f.cell()), (64, 0.25));
     }
 }

@@ -65,19 +65,9 @@ pub(crate) fn validate() -> Result<(), String> {
     for names in PROGRAMS {
         let parts: Vec<Cow<str>> = names.iter().map(|n| source(n)).collect();
         let src = parts.join("\n");
-        let fail = |offset: Option<usize>, message: String| {
-            // Which file the error is in, and the line within it.
-            let Some(at) = offset else { return format!("{}: {message}", names.join(" + ")) };
-            let mut start = 0;
-            for (name, part) in names.iter().zip(&parts) {
-                let end = start + part.len() + 1;
-                if at < end {
-                    let line = part[..(at - start).min(part.len())].lines().count().max(1);
-                    return format!("{name}:{line}: {message}");
-                }
-                start = end;
-            }
-            format!("{}: {message}", names.join(" + "))
+        let fail = |offset: Option<usize>, message: String| match offset.and_then(|at| locate(names, &parts, at)) {
+            Some((name, line)) => format!("{name}:{line}: {message}"),
+            None => format!("{}: {message}", names.join(" + ")),
         };
         let module = naga::front::wgsl::parse_str(&src).map_err(|e| {
             let at = e.location(&src).map(|l| l.offset as usize);
@@ -91,6 +81,21 @@ pub(crate) fn validate() -> Result<(), String> {
             })?;
     }
     Ok(())
+}
+
+/// Which file of a program (`parts` joined by newlines) byte `at` is in,
+/// and its line there (from 1).
+fn locate<'a>(names: &[&'a str], parts: &[Cow<str>], at: usize) -> Option<(&'a str, usize)> {
+    let mut start = 0;
+    for (name, part) in names.iter().zip(parts) {
+        let end = start + part.len() + 1;
+        if at < end {
+            let before = part.get(..(at - start).min(part.len()))?;
+            return Some((name, before.matches('\n').count() + 1));
+        }
+        start = end;
+    }
+    None
 }
 
 /// What's being watched.
@@ -168,5 +173,23 @@ impl Gpu3D {
             p.take_pipeline(fresh);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_point_at_their_file_and_line() {
+        let parts = [Cow::Borrowed("a\nb\n"), Cow::Borrowed("c\nd")];
+        let names = ["one.wgsl", "two.wgsl"];
+        // The joined program: "a\nb\n" + "\n" + "c\nd".
+        assert_eq!(locate(&names, &parts, 0), Some(("one.wgsl", 1)));
+        // At the start of a line (column 0): that line, not the one before.
+        assert_eq!(locate(&names, &parts, 2), Some(("one.wgsl", 2)));
+        assert_eq!(locate(&names, &parts, 5), Some(("two.wgsl", 1)));
+        assert_eq!(locate(&names, &parts, 7), Some(("two.wgsl", 2)));
+        assert_eq!(locate(&names, &parts, 50), None);
     }
 }

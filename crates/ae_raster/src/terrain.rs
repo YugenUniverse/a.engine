@@ -271,8 +271,6 @@ pub fn smooth_band(x: f32, lo: f32, hi: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-impl Heightmap {}
-
 #[cfg(test)]
 mod tests {
     use super::*;

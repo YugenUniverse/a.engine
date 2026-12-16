@@ -118,7 +118,7 @@ pub fn stand_on_ground(terrain: Option<Res<Terrain>>, mut q: Query<(&mut Transfo
 /// square grid of `resolution × resolution` samples, `size` wide and
 /// centred on its entity. Saved in scenes.
 ///
-/// [`crate::draw_world`] meshes it, again whenever it changes, and draws
+/// [`crate::render::draw_world`] meshes it, again whenever it changes, and draws
 /// it with `material` (give that [`ae_raster::Splat`] layers to show the
 /// paint). With `ground` set, it is also the world's [`Terrain`] (what
 /// [`OnGround`] stands on): the first such patch drawn.
@@ -150,13 +150,18 @@ fn falloff(d: f32, radius: f32) -> f32 {
 }
 
 impl TerrainPatch {
+    /// The most samples a side (a hand-shaped piece of ground; a whole
+    /// land streams instead). Larger resolutions, from a file or a slip,
+    /// are held to it.
+    pub const MAX_RESOLUTION: u32 = 2049;
+
     pub fn flat(size: f32, resolution: u32, material: ae_raster::Material) -> Self {
-        let n = resolution.max(2);
+        let n = resolution.clamp(2, Self::MAX_RESOLUTION);
         Self { size, resolution: n, heights: vec![0.0; (n * n) as usize], paint: Vec::new(), material, ground: true }
     }
 
     fn n(&self) -> usize {
-        self.resolution.max(2) as usize
+        self.resolution.clamp(2, Self::MAX_RESOLUTION) as usize
     }
 
     /// Distance between samples.

@@ -55,12 +55,19 @@ impl Mesh {
         self
     }
 
-    /// Transform positions and normals in place.
+    /// Transform positions and normals in place. A mirroring transform
+    /// (negative determinant) also reverses the winding, so the faces stay
+    /// counter-clockwise from the front.
     pub fn transform(&mut self, m: Mat4) {
         let n = Mat3::from_mat4(m).inverse().transpose();
         for v in &mut self.vertices {
             v.pos = m.transform_point3(v.pos);
             v.normal = (n * v.normal).normalize_or_zero();
+        }
+        if Mat3::from_mat4(m).determinant() < 0.0 {
+            for t in self.indices.as_chunks_mut::<3>().0 {
+                t.swap(1, 2);
+            }
         }
     }
 
@@ -577,6 +584,19 @@ mod tests {
         c.compute_normals(false);
         assert_eq!(c.vertices.len(), 36);
         assert_outward(&c, "flat cube");
+    }
+
+    #[test]
+    fn mirroring_keeps_faces_outward() {
+        let mut m = Mesh::torus(1.0, 0.3, 16, 8);
+        m.transform(Mat4::from_scale(Vec3::new(-1.0, 1.0, 2.0)));
+        assert_outward(&m, "mirrored torus");
+        // Mirrored twice is the original winding again.
+        let mut c = Mesh::cube(1.0);
+        let before = c.indices.clone();
+        c.transform(Mat4::from_scale(Vec3::new(-1.0, -1.0, 1.0)));
+        assert_eq!(c.indices, before, "two mirrors are a turn");
+        assert_outward(&c, "turned cube");
     }
 
     #[test]

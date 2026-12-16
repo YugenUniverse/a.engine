@@ -1,12 +1,13 @@
 [package]
 name = "ae_render"
-description = "a.engine backends: terminal (crossterm) and headless; GPU comes in M1"
+description = "a.engine backends: GPU window (wgpu + winit), terminal (crossterm) and headless"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
 ae_core = { path = "../ae_core" }
 crossterm.workspace = true
+unicode-width = "0.2"
 ae_font = { path = "../ae_font" }
 wgpu = "31"
 winit = "0.30"

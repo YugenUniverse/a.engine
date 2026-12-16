@@ -216,6 +216,12 @@ impl Scripts {
         // A runaway loop in a script stops with an error, not the game.
         engine.set_max_operations(2_000_000);
         engine.set_max_call_levels(64);
+        // A single call can ask for a giant string or array (`pad`): sizes
+        // are held to what a game needs, so a mod's script can't take the
+        // memory.
+        engine.set_max_string_size(1 << 22);
+        engine.set_max_array_size(1 << 20);
+        engine.set_max_map_size(1 << 20);
         bind::register(&mut engine);
         let log = Arc::new(Mutex::new(Vec::new()));
         let l = log.clone();

@@ -29,7 +29,8 @@ pub enum Val {
     /// A struct (fields in order); a tuple struct has fields "0", "1"…
     Struct(Vec<(String, Val)>),
     /// An enum's variant and what it holds (`Unit`, a value, a `Tuple`
-    /// or a `Struct`).
+    /// or a `Struct`). A variant holding one tuple or struct holds it in
+    /// a one-value `Tuple` (path `"Variant.0.x"`).
     Variant(String, Box<Val>),
     /// RON text as typed (an inspector's free edit): written as it is, and
     /// checked when the component is read back.
@@ -361,7 +362,14 @@ impl ser::Serializer for ValSer {
         variant: &'static str,
         v: &T,
     ) -> R {
-        Ok(Val::Variant(variant.into(), Box::new(v.serialize(ValSer)?)))
+        let inner = v.serialize(ValSer)?;
+        // One tuple or struct in a variant: kept apart from a variant with
+        // several values or named fields (`Pair((1, 2))`, not `Pair(1, 2)`).
+        let inner = match inner {
+            Val::Tuple(_) | Val::Struct(_) => Val::Tuple(vec![inner]),
+            v => v,
+        };
+        Ok(Val::Variant(variant.into(), Box::new(inner)))
     }
     fn serialize_seq(self, len: Option<usize>) -> Result<Seq, ValError> {
         Ok(Seq(Vec::with_capacity(len.unwrap_or(0)), Kind::List))

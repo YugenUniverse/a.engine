@@ -498,3 +498,100 @@ fn what_is_underfoot() {
     // In the air: nothing.
     assert_eq!(surface_under(&sim.world, Vec3::new(-3.0, 3.0, 0.0), &[w]), None);
 }
+
+/// Setting a dynamic body's `Transform` moves it there (a respawn, a
+/// teleport), instead of the next step putting it back.
+#[test]
+fn a_dynamic_body_moved_by_the_game_goes_there() {
+    let mut sim = sim();
+    floor(&mut sim);
+    let ball = ball_at(&mut sim, Vec3::new(0.0, 0.5, 0.0), 0.25);
+    run(&mut sim, 1.0);
+    sim.world.get_mut::<Transform>(ball).unwrap().translation = Vec3::new(8.0, 3.0, -2.0);
+    run(&mut sim, 0.05);
+    let p = at(&sim, ball);
+    assert!((p.x - 8.0).abs() < 0.05 && (p.z + 2.0).abs() < 0.05 && p.y > 2.5, "{p}");
+    // It falls from there and lands.
+    run(&mut sim, 2.0);
+    let p = at(&sim, ball);
+    assert!((p - Vec3::new(8.0, 0.25, -2.0)).length() < 0.1, "{p}");
+}
+
+/// Something despawned inside a trigger leaves it: a "stopped" contact,
+/// so a pressure plate or a zone count doesn't keep it for ever.
+#[test]
+fn despawned_things_leave_their_triggers() {
+    let mut sim = sim();
+    let zone = sim.world.spawn((Transform::IDENTITY, Collider::cuboid(Vec3::splat(2.0)).sensor())).id();
+    let w = walker(&mut sim, Vec3::new(0.0, -0.5, 0.0));
+    sim.world.get_mut::<CharacterController>(w).unwrap().gravity = 0.0;
+    let mut seen = Vec::new();
+    let mut cursor = sim.world.resource::<ae_world::bevy_ecs::message::Messages<Contact>>().get_cursor();
+    let mut read = |sim: &mut Sim, seen: &mut Vec<bool>| {
+        let msgs = sim.world.resource::<ae_world::bevy_ecs::message::Messages<Contact>>();
+        seen.extend(cursor.read(msgs).filter(|c| c.other(zone) == Some(w)).map(|c| c.started));
+    };
+    for _ in 0..10 {
+        sim.frame(1.0 / 60.0);
+        read(&mut sim, &mut seen);
+    }
+    assert_eq!(seen, [true], "entered");
+    sim.world.despawn(w);
+    for _ in 0..10 {
+        sim.frame(1.0 / 60.0);
+        read(&mut sim, &mut seen);
+    }
+    assert_eq!(seen, [true, false], "left when despawned");
+}
+
+/// A joint from a body to itself (an editor slip) joins nothing: no panic,
+/// the body falls as if it weren't there.
+#[test]
+fn a_joint_to_itself_is_ignored() {
+    let mut sim = sim();
+    floor(&mut sim);
+    let ball = ball_at(&mut sim, Vec3::new(0.0, 2.0, 0.0), 0.25);
+    sim.world.spawn(Joint::ball(ball).to(ball));
+    run(&mut sim, 1.5);
+    assert!((at(&sim, ball).y - 0.25).abs() < 0.05, "{}", at(&sim, ball));
+}
+
+/// Odd and broken shapes (a NaN size from bad maths or a file, a zero
+/// scale, a mesh indexing past its vertices) make no collider, instead of
+/// panicking inside rapier, and leave the rest of the world working.
+#[test]
+fn broken_shapes_are_left_out() {
+    let mut sim = sim();
+    floor(&mut sim);
+    let shapes = [
+        Collider::ball(-1.0),
+        Collider::ball(0.0),
+        Collider::cuboid(Vec3::new(0.0, -1.0, 1.0)),
+        Collider::capsule(-1.0, 0.0),
+        Collider::new(Shape::ConvexHull(vec![Vec3::ZERO, Vec3::X])),
+        Collider::new(Shape::TriMesh { vertices: vec![Vec3::ZERO], indices: vec![[0, 1, 2]] }),
+        Collider::new(Shape::HeightField { heights: vec![0.0; 3], resolution: 2, size: 1.0 }),
+        Collider::ball(f32::NAN),
+        Collider::cuboid(Vec3::new(1.0, f32::INFINITY, 1.0)),
+        Collider::ball(1.0).offset(Vec3::NAN),
+    ];
+    for c in shapes {
+        sim.world.spawn((Transform::from_xyz(3.0, 2.0, 0.0), Body::Dynamic, c.clone()));
+        sim.world.spawn((Transform::from_xyz(3.0, 2.0, 0.0), c));
+    }
+    sim.world.spawn((Transform::from_scale(Vec3::ZERO), Body::Dynamic, Collider::ball(1.0)));
+    sim.world.spawn((Transform::from_xyz(f32::NAN, 1.0, 0.0), Body::Dynamic, Collider::ball(1.0)));
+    let ball = ball_at(&mut sim, Vec3::new(-3.0, 2.0, 0.0), 0.25);
+    // Made, then sent to NaN; a character asked to walk at NaN.
+    let lost = ball_at(&mut sim, Vec3::new(6.0, 2.0, 0.0), 0.25);
+    let lift = sim.world.spawn((Transform::from_xyz(-6.0, 1.0, 0.0), Body::Kinematic, Collider::ball(0.5))).id();
+    let w = walker(&mut sim, Vec3::new(0.0, 0.0, 5.0));
+    run(&mut sim, 0.1);
+    sim.world.get_mut::<Transform>(lost).unwrap().translation = Vec3::NAN;
+    sim.world.get_mut::<Transform>(lift).unwrap().rotation = Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0);
+    sim.world.get_mut::<CharacterMove>(w).unwrap().velocity = Vec3::new(f32::NAN, 0.0, 1.0);
+    sim.world.get_mut::<CharacterMove>(w).unwrap().push = Vec3::INFINITY;
+    run(&mut sim, 1.5);
+    assert!((at(&sim, ball).y - 0.25).abs() < 0.05, "the rest still works: {}", at(&sim, ball));
+    assert!(at(&sim, w).is_finite(), "the walker stays somewhere: {}", at(&sim, w));
+}

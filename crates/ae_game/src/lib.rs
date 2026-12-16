@@ -254,14 +254,20 @@ impl Store {
         write_safely(&path, &text)
     }
 
-    fn slot_file(&self, slot: &str) -> Option<PathBuf> {
-        self.saves.as_ref().map(|d| d.join(format!("{slot}.ron")))
+    /// A slot's file. A slot is a name (the player may type it), not a
+    /// path: empty, with `/` or `\`, or starting with `.` (`..`, a hidden
+    /// file) it's refused, so no slot lands outside the saves folder.
+    fn slot_file(&self, slot: &str) -> Result<PathBuf, StoreError> {
+        if slot.is_empty() || slot.starts_with('.') || slot.contains(['/', '\\', '\0']) {
+            return Err(StoreError::Format(format!("`{slot}` isn't a slot name")));
+        }
+        self.saves.as_ref().map(|d| d.join(format!("{slot}.ron"))).ok_or(StoreError::Nowhere)
     }
 
     /// Saves `data` in `slot` at this store's version, with a line to show
     /// in a list of saves.
     pub fn save<T: Serialize>(&self, slot: &str, summary: &str, data: &T) -> Result<(), StoreError> {
-        let path = self.slot_file(slot).ok_or(StoreError::Nowhere)?;
+        let path = self.slot_file(slot)?;
         let saved = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let file = SaveFile { version: self.version, saved, summary: summary.to_string(), data };
         let text = ron::ser::to_string_pretty(&file, pretty()).map_err(|e| StoreError::Format(e.to_string()))?;
@@ -289,7 +295,7 @@ impl Store {
         slot: &str,
         read: impl FnOnce(u32, SaveData) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        let path = self.slot_file(slot).ok_or(StoreError::Nowhere)?;
+        let path = self.slot_file(slot)?;
         let text = std::fs::read_to_string(path)?;
         let head: SaveFile<serde::de::IgnoredAny> =
             ron::from_str(&text).map_err(|e| StoreError::Format(e.to_string()))?;
@@ -301,7 +307,7 @@ impl Store {
 
     /// What a slot holds (none: nothing saved there, or it doesn't read).
     pub fn info(&self, slot: &str) -> Option<SaveInfo> {
-        let text = std::fs::read_to_string(self.slot_file(slot)?).ok()?;
+        let text = std::fs::read_to_string(self.slot_file(slot).ok()?).ok()?;
         let f: SaveFile<serde::de::IgnoredAny> = ron::from_str(&text).ok()?;
         Some(SaveInfo { slot: slot.to_string(), version: f.version, saved: f.saved, summary: f.summary })
     }
@@ -322,7 +328,7 @@ impl Store {
     }
 
     pub fn delete(&self, slot: &str) -> Result<(), StoreError> {
-        std::fs::remove_file(self.slot_file(slot).ok_or(StoreError::Nowhere)?)?;
+        std::fs::remove_file(self.slot_file(slot)?)?;
         Ok(())
     }
 }

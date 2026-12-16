@@ -783,3 +783,104 @@ fn the_scene_file_opens_again_when_it_changes_on_disk() {
     assert!(b.find(b.layout().hierarchy, "ball").is_some());
     std::fs::remove_file(&path).ok();
 }
+
+/// The game despawns what the editor made or has selected (a script, a
+/// level change): undo, redo and the commands on the selection go on
+/// without it instead of panicking.
+#[test]
+fn entities_gone_behind_the_editors_back_are_let_go() {
+    let mut b = Bench::new();
+    let made = b.with(|ed, s| ed.add_entity(s, false));
+    b.with(|ed, s| ed.rename(s, made, "lamp post"));
+    b.world.despawn(made);
+    b.ctrl('z');
+    b.ctrl('z');
+    b.ctrl('y');
+    b.ctrl('y');
+    // A selection gone stale between frames, then the commands on it.
+    let ball = b.world.spawn((Transform::default(), Name::new("doomed"), InScene)).id();
+    b.ed.selected = Some(ball);
+    b.world.despawn(ball);
+    b.with(|ed, s| {
+        ed.duplicate(s);
+        ed.toggle_hidden(s);
+        ed.add_entity(s, true);
+        ed.delete(s);
+    });
+    // The mouse off the screen's edges.
+    for p in [pt(-5, -5), pt(SIZE.0 + 3, 5), pt(5, SIZE.1 + 9)] {
+        b.mouse_to(p);
+        b.click(p);
+    }
+    b.step(vec![]);
+}
+
+/// `inf` and `NaN` typed into a number aren't numbers to the editor (Rust
+/// reads them as floats): the value stays, and it says so.
+#[test]
+fn typed_numbers_must_be_finite() {
+    let mut b = Bench::new();
+    let e = b.crate_;
+    b.ed.selected = Some(e);
+    for (comp, path, text) in [
+        (inspector::TRANSFORM, "scale.0", "inf"),
+        (inspector::TRANSFORM, "translation.1", "NaN"),
+        ("Lantern", "brightness", "-infinity"),
+    ] {
+        let before = (b.t(e), b.lantern());
+        b.ed.inspector.edit = Some(inspector::Typing {
+            comp: comp.into(),
+            path: path.into(),
+            kind: inspector::Kind::Number,
+            text: text.into(),
+        });
+        b.with(inspector::commit);
+        assert_eq!((b.t(e), b.lantern()), before, "{text} into {comp} {path}");
+        assert!(b.ed.message().is_some_and(|m| m.contains("not a number")));
+    }
+}
+
+/// A palette item with nothing in it (an empty prefab file) places and
+/// scatters nothing, rather than panicking.
+#[test]
+fn an_empty_palette_item_does_nothing() {
+    let mut b = Bench::new();
+    let empty = b.registry.capture(&World::new(), &[]);
+    b.ed.palette = vec![PaletteItem::new("nothing", empty)];
+    b.ed.chosen = Some(0);
+    let before = Editor::roots(&mut b.world).len();
+    for tool in [Tool::Place, Tool::Scatter] {
+        b.ed.tool = tool;
+        let c = b.view_centre();
+        b.hold(c, 30, Mods::empty());
+    }
+    assert!(Editor::roots(&mut b.world).len() <= before + 1, "at most the scatter group");
+}
+
+/// However small the window, the view (the game renders into it) is
+/// inside the screen and never negative, has room from 40 cells across,
+/// and the editor runs there with the mouse about.
+#[test]
+fn small_screens_keep_a_view() {
+    for w in [1, 20, 40, 44, 50, 60, 80] {
+        for h in [1, 6, 12, 20] {
+            let v = Editor::new().viewport(pt(w, h));
+            let inside = v.w >= 0
+                && v.h >= 0
+                && v.x >= 0
+                && v.y >= 0
+                && v.right() < w.max(v.x + 1)
+                && v.bottom() < h.max(v.y + 1);
+            assert!(inside, "{w}×{h}: {v:?}");
+            assert!(w < 40 || h < 12 || v.w >= 8, "{w}×{h}: {v:?}");
+            let mut b = Bench::new();
+            b.screen = Grid::new(w, h);
+            for p in [pt(0, 0), pt(w / 2, h / 2), pt(w - 1, h - 1)] {
+                b.click(p);
+                b.press_at(p, 1);
+                b.mouse_to(p + pt(2, 1));
+                b.release(1);
+            }
+        }
+    }
+}

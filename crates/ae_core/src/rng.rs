@@ -38,7 +38,8 @@ impl Rng {
             return lo;
         }
         let span = (hi as i64 - lo as i64) as u64;
-        lo + ((self.next_u32() as u64 * span) >> 32) as i32
+        // In i64: an offset into a span wider than i32::MAX doesn't fit an i32.
+        (lo as i64 + ((self.next_u32() as u64 * span) >> 32) as i64) as i32
     }
 
     /// Uniform in `[0, 1)`.
@@ -95,5 +96,16 @@ mod tests {
         assert!(seen.iter().all(|&s| s));
         assert_eq!(r.range(5, 5), 5);
         assert_ne!(Rng::new(1).next_u32(), Rng::new(2).next_u32());
+    }
+
+    #[test]
+    fn the_widest_ranges_dont_overflow() {
+        let mut r = Rng::new(3);
+        for _ in 0..1000 {
+            let v = r.range(i32::MIN, i32::MAX);
+            assert!(v < i32::MAX);
+            let v = r.range(-5, i32::MAX);
+            assert!(v >= -5);
+        }
     }
 }

@@ -116,3 +116,17 @@ fn terrain_patches_are_shaped_painted_and_saved() {
     let map = p.heightmap(Vec3::new(5.0, 1.0, 0.0));
     assert!((map.height_at(5.0, 0.0) - 1.25).abs() < 1e-5);
 }
+
+/// A patch's resolution from a file (or a slip of the editor) is held to
+/// `TerrainPatch::MAX_RESOLUTION`: no overflow, no allocation of billions.
+#[test]
+fn huge_patch_resolutions_are_held_down() {
+    use ae_world::TerrainPatch;
+    let p = TerrainPatch::flat(10.0, 70_000, Default::default());
+    assert_eq!(p.resolution, TerrainPatch::MAX_RESOLUTION);
+    assert_eq!(p.heights.len(), (TerrainPatch::MAX_RESOLUTION as usize).pow(2));
+    // Read from a scene with no heights: the map is the capped size.
+    let loaded = TerrainPatch { resolution: u32::MAX, heights: Vec::new(), ..TerrainPatch::default() };
+    assert_eq!(loaded.heightmap(Vec3::ZERO).resolution, TerrainPatch::MAX_RESOLUTION);
+    assert_eq!(loaded.height_at(0.0, 0.0), 0.0);
+}

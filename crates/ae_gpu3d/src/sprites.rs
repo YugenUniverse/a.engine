@@ -167,7 +167,7 @@ impl SpriteStyle {
     }
 }
 
-/// The wind that bends sprites (see [`crate::Gpu3D::wind`]).
+/// The wind that bends sprites (see [`crate::Gpu3D::winds`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Wind {
     /// Direction over the ground (world x, z); normalized when used.

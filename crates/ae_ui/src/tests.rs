@@ -322,3 +322,40 @@ fn a_dialogue_box_spells_out_and_takes_a_choice() {
     assert_eq!(frame(&mut ui, &mut s, keys(&[Key::Enter])).0, SpeechDid::Next);
     assert_eq!(frame(&mut ui, &mut s, keys(&[Key::Escape])).0, SpeechDid::Closed);
 }
+
+/// A slider over a range given high to low (a "less is more" setting) or
+/// with a step of 0 neither panics nor turns its value to NaN.
+#[test]
+fn odd_slider_ranges_hold() {
+    let mut ui = Ui::default();
+    let click = |x: i32| UiInput { mouse: Some(pt(x, 0)), click: true, ..UiInput::default() };
+    for (min, max, step) in [(1.0, 0.0, 0.1), (0.0, 1.0, 0.0), (0.0, 0.0, 0.1)] {
+        let mut v = 0.5;
+        for input in [UiInput::default(), keys(&[Key::Right]), click(30), keys(&[Key::Left])] {
+            let mut g = Grid::new(40, 1);
+            let mut f = ui.frame(input, &mut g);
+            f.slider(Rect::new(0, 0, 40, 1), id("s"), "value", &mut v, min, max, step);
+            f.end();
+            assert!(v.is_finite() && v >= min.min(max) && v <= max.max(min), "{min}..{max} by {step}: {v}");
+        }
+    }
+}
+
+/// A line said again with fewer choices (some no longer on offer) keeps
+/// the highlight on one that's there.
+#[test]
+fn fewer_choices_keep_the_pick_in_range() {
+    let mut s = Speech::new();
+    let three: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+    s.say(1, "fox", "well?", &three);
+    s.finish();
+    s.set_pick(2);
+    s.say(1, "fox", "well?", &three[..1]);
+    assert_eq!(s.picked(), 0);
+    let mut ui = Ui::default();
+    let mut g = Grid::new(60, 12);
+    let mut f = ui.frame(keys(&[Key::Enter]), &mut g);
+    let did = f.speech(Rect::new(0, 0, 60, 12), id("talk"), &mut s);
+    f.end();
+    assert_eq!(did, SpeechDid::Chose(0));
+}

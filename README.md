@@ -19,6 +19,12 @@ cargo run --release --example model_viewer [model.glb]  # M5: a glTF model with 
 cargo run --release --example meadow                     # night meadow: grass and a pond by a bonfire on one fluid field, crossing winds rolling in waves, a walking @ trampling, fireflies, glyph fire; x: crosswind, p: stone, e: shockwave (GPU window)
 cargo run --release --example bench3d                    # CPU vs GPU 3D → ASCII timings
 cargo run --release --example donut3d     # the classic spinning donut
+cargo run --release --example caravan                    # M6: a walker leads a cart round a windmill at night; meshes, an animated walker, lantern, campfire, cat, fireflies, grass, all entities (GPU window)
+cargo run --release --example crypt                      # M6: a cave crawl in the ECS: turns, field of view, coloured light, Dijkstra chasing; v: grid, 2.5D or 3D views
+cargo run --release --example expanse                    # M6: an endless land streamed round the camera: hills, mountains, forests, out to 400 m (GPU window)
+cargo run --release --example rope_bridge                # 2D physics and joints in letters: a plank bridge, chain, wrecking ball, seesaw, windmill (also --term)
+cargo run --release --example ui_gallery                 # ae_ui's widgets: an item grid, a list, settings, themes (also --term)
+cargo run --release --example hollow                     # M11: an area built in ae_editor with scripted lanterns, sentry and gate (GPU window)
 cargo run --release -p ae_cli -- convert photo.jpg --mode edges   # image → ASCII art
 cargo run --example hello -- --term       # force the terminal
 AE_FONT=8x8 cargo run --example colors    # classic square 8×8 font

@@ -55,7 +55,6 @@ struct Mat {
 @group(2) @binding(0) var shadow_tex: texture_depth_2d;
 // Nearest + compare: one texel per tap, 1 when ref <= stored (GL can't textureLoad depth).
 @group(2) @binding(1) var shadow_cmp: sampler_comparison;
-// Surface glyph bitmaps: one layer per glyph, mipmapped.
 // The ground field (see field.wgsl): bend state and point light per cell.
 @group(2) @binding(2) var field_state: texture_2d<f32>;
 @group(2) @binding(3) var field_light_grass: texture_2d<f32>;
@@ -64,6 +63,7 @@ struct Mat {
 @group(2) @binding(6) var field_soft: texture_2d<f32>;   // trample xy, dent z
 @group(2) @binding(7) var field_water: texture_2d<f32>;  // height x
 
+// Surface glyph bitmaps: one layer per glyph, mipmapped.
 @group(3) @binding(0) var glyph_tex: texture_2d_array<f32>;
 @group(3) @binding(1) var glyph_samp: sampler;
 

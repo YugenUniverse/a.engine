@@ -70,10 +70,10 @@ pub struct AsciiPass {
     glyph_cache: Option<((usize, usize), Vec<f32>)>,
     cells: wgpu::Buffer,
     /// Two readback buffers, taken in turn (`slot` is this frame's), and
-    /// how many cells each holds still to be read.
+    /// how many cells each holds still to be read, for which view.
     readback: [wgpu::Buffer; 2],
     slot: usize,
-    pending: [Option<usize>; 2],
+    pending: [Option<(usize, Rect)>; 2],
     /// Set when each one's map has completed.
     mapped: [std::sync::Arc<std::sync::atomic::AtomicBool>; 2],
     cells_cap: usize,
@@ -439,11 +439,11 @@ impl AsciiPass {
                 self.readback[this].map_async(wgpu::MapMode::Read, ..bytes, move |_| {
                     done.store(true, std::sync::atomic::Ordering::Release)
                 });
-                self.pending[this] = Some(n);
+                self.pending[this] = Some((n, view));
             }
             self.slot = 1 - this;
             let last = 1 - this;
-            let Some(m) = self.pending[last].take() else { return Ok(()) };
+            let Some((m, made_for)) = self.pending[last].take() else { return Ok(()) };
             // Wait only for last frame's copy (normally done): not for the
             // frame just submitted, as a full wait would.
             while !self.mapped[last].load(std::sync::atomic::Ordering::Acquire) {
@@ -451,6 +451,11 @@ impl AsciiPass {
                 if !self.mapped[last].load(std::sync::atomic::Ordering::Acquire) {
                     std::thread::yield_now();
                 }
+            }
+            // Made for another view (a resize): its rows don't fit this one.
+            if made_for != view {
+                self.readback[last].unmap();
+                return Ok(());
             }
             (last, m)
         } else {

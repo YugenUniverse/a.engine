@@ -368,3 +368,21 @@ fn clips_from_an_animation_keep_each_frames_time() {
     assert!(sheet.clips.contains_key("all") && sheet.clips.contains_key("breathe"));
     assert!(Clip::from_animation(&anim, "nope", pt(0, 0)).is_none());
 }
+
+/// Tags past the frames (an `.aeg` edited by hand, frames deleted after
+/// tagging) make a clip of the frames there are, or none: no panic.
+#[test]
+fn clips_from_tags_past_the_frames_dont_panic() {
+    use ae_core::{Animation, Playback};
+    use ae_world::Clip;
+    let grids = (0..3).map(|_| Grid::new(1, 1)).collect();
+    let anim = Animation::from_grids(grids, 10.0)
+        .with_tag("long", 0, 6, Playback::PingPong)
+        .with_tag("gone", 5, 7, Playback::Loop)
+        .with_tag("backward", 2, 1, Playback::PingPong);
+    let c = Clip::from_animation(&anim, "long", pt(0, 0)).unwrap();
+    assert_eq!(c.frames.len(), 4, "0 1 2 1: the way back from the last frame there is");
+    assert_eq!(c.times.len(), 4);
+    assert!(Clip::from_animation(&anim, "gone", pt(0, 0)).is_none(), "no frames: no clip");
+    assert!(Clip::from_animation(&anim, "backward", pt(0, 0)).is_none());
+}

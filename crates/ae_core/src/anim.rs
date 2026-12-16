@@ -117,6 +117,9 @@ pub struct AnimPlayer {
     time: f32,
     forward: bool,
     done: bool,
+    /// The first frame's events have been told (they are, with the first
+    /// update after starting a tag).
+    told_first: bool,
     /// 1 is as authored; 2 twice as fast.
     pub speed: f32,
     /// The tag playing.
@@ -133,6 +136,7 @@ impl Default for AnimPlayer {
             time: 0.0,
             forward: true,
             done: false,
+            told_first: false,
             speed: 1.0,
             tag: String::new(),
         }
@@ -181,11 +185,16 @@ impl AnimPlayer {
         self.done
     }
 
-    /// On by `dt` seconds; returns the events of the frames entered.
+    /// On by `dt` seconds; returns the events of the frames entered (the
+    /// first frame's with the first update after the tag starts).
     pub fn update<'a>(&mut self, anim: &'a Animation, dt: f32) -> Vec<&'a str> {
         let mut out = Vec::new();
         if self.done || anim.frames.is_empty() {
             return out;
+        }
+        if !self.told_first {
+            self.told_first = true;
+            out.extend(anim.events_on(self.frame));
         }
         self.time += dt * self.speed;
         // (At most a full lap of frames per update: a long pause doesn't
@@ -304,5 +313,23 @@ mod tests {
         assert_eq!(p.frame(), 0);
         p.restart(&a, "swing");
         assert_eq!(p.frame(), 1);
+    }
+
+    #[test]
+    fn the_first_frames_events_are_told_too() {
+        // A swing's whoosh on its first frame: heard once, when it starts.
+        let a = anim().with_event(1, "whoosh");
+        let mut p = AnimPlayer::new(&a, "swing");
+        assert_eq!(p.update(&a, 0.01), ["whoosh"]);
+        let mut heard = Vec::new();
+        for _ in 0..6 {
+            heard.extend(p.update(&a, 0.1));
+        }
+        assert_eq!(heard, ["step"], "not again: {heard:?}");
+        // Restarting tells it again; playing on doesn't.
+        p.restart(&a, "swing");
+        assert_eq!(p.update(&a, 0.01), ["whoosh"]);
+        p.play(&a, "swing");
+        assert!(p.update(&a, 0.01).is_empty());
     }
 }

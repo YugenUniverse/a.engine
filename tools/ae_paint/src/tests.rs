@@ -394,3 +394,56 @@ fn it_draws_at_any_size() {
         eprintln!("{}", b.screen.to_text());
     }
 }
+
+/// Keys that change the frame or layer (or undo) in the middle of a drag
+/// end the drag first: the frame or layer gone to isn't painted over
+/// with the one the drag began on, and undo puts each back where it was.
+#[test]
+fn a_drag_ends_when_the_frame_or_layer_changes() {
+    for change in [Key::Char('.'), Key::Char('n'), Key::PageUp, Key::Char(' ')] {
+        let mut b = Bench::new(20, 10);
+        b.keys("l");
+        // Frame 1: an `x` at the far corner; frame 2 (and a layer above) blank.
+        b.ed.brush.glyph = 'x';
+        b.click(b.at(pt(19, 9)), 0);
+        b.ed.add_frame(false);
+        b.ed.add_layer();
+        b.ed.go_frame(0);
+        b.ed.layer = 0;
+        let frame1 = b.ed.doc.frames[0].clone();
+        b.ed.brush.glyph = '#';
+        b.press_at(b.at(pt(0, 0)), 0, Mods::empty());
+        b.mouse_to(b.at(pt(5, 0)), Mods::empty());
+        b.key(change, Mods::empty());
+        // (Playing: frames go by.)
+        while b.ed.playing && b.ed.frame == 0 {
+            b.step(vec![]);
+        }
+        if b.ed.playing {
+            b.ed.toggle_play();
+        }
+        b.mouse_to(b.at(pt(8, 3)), Mods::empty());
+        b.release(0);
+        let other = (b.ed.frame, b.ed.layer);
+        assert!(other != (0, 0), "{change:?} moved on");
+        let drawn = b.ed.doc.frames[0].layers[0].get(pt(5, 0)).unwrap().glyph;
+        assert_eq!(drawn, '#', "{change:?}: the line drawn so far stays on frame 1");
+        let g = &b.ed.doc.frames[other.0].layers[other.1];
+        // (`n` copies the frame, on purpose.)
+        let copied = g.get(pt(19, 9)).unwrap().glyph == 'x';
+        assert!(change == Key::Char('n') || !copied, "{change:?}: frame 1 copied onto {other:?}");
+        assert!(g.get(pt(8, 3)).unwrap().glyph != '#', "{change:?}: the drag went on on {other:?}");
+        if b.ed.playing {
+            b.ed.toggle_play();
+        }
+        // Undo (past a frame or layer added after the drag) takes the line
+        // off frame 1, and goes no further than the drag.
+        for _ in 0..2 {
+            if b.ed.doc.frames[0].layers[0] != frame1.layers[0] {
+                b.ed.undo();
+            }
+        }
+        assert_eq!(b.ed.doc.frames[0].layers[0], frame1.layers[0], "{change:?}: undo puts frame 1 back");
+        assert_eq!(b.ed.doc.layers.len(), 2, "{change:?}: undid no further than the drag");
+    }
+}

@@ -21,7 +21,7 @@ const HELP: &str = "\
 ae convert <image> [options]     image → ASCII art
 
   --mode M        ramp (default) | edges | half | quad | braille | shapes
-  --cols N        width in cells (default: terminal width or 100)
+  --cols N        width in cells, 1-4096 (default: terminal width or 100)
   --rows N        height limit in cells (default: no limit)
   --color C       full (default) | gray | mono:#rrggbb
   --bg B          keep (default) | black | shade[:0.3] | #rrggbb
@@ -40,7 +40,7 @@ ae export <in> <out> [options]   art file → art file or picture
   in:  .aeg .xp .ans .txt         out: .aeg .xp .ans .txt .png .gif
   --frame N       the frame for .xp .ans .txt .png (default 0)
   --font SPEC     font for .png and .gif
-  --scale N       .png and .gif N times bigger
+  --scale N       .png and .gif N times bigger (1-32)
   --classic       .ans as classic ANSI art (CP437, 16 colours, SAUCE)
 
 ae show <file> [--frame N] [--once]   art in the terminal (frames play)
@@ -100,8 +100,8 @@ fn convert(args: &[String]) -> Result<(), String> {
                 let v = val("--mode")?;
                 style.mode = Mode::parse(&v).ok_or(format!("unknown mode {v:?}"))?;
             }
-            "--cols" => cols = Some(num(val("--cols")?, "--cols")? as u32),
-            "--rows" => rows = num(val("--rows")?, "--rows")? as u32,
+            "--cols" => cols = Some(cells(&val("--cols")?, "--cols")?),
+            "--rows" => rows = cells(&val("--rows")?, "--rows")?,
             "--color" => {
                 let v = val("--color")?;
                 style.color = match v.as_str() {
@@ -157,7 +157,7 @@ fn convert(args: &[String]) -> Result<(), String> {
     if invert {
         style.ramp.reverse();
     }
-    let cols = cols.unwrap_or_else(terminal_cols);
+    let cols = cols.unwrap_or_else(terminal_cols).clamp(1, MAX_CELLS);
 
     let img = picture::load(&input)?;
     let grid = picture::convert(&img, cols, rows, aspect, &style);
@@ -178,6 +178,18 @@ fn convert(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The most cells across or down a picture is made at.
+const MAX_CELLS: u32 = 4096;
+
+/// A count of cells from the command line: a whole number, 1 to
+/// [`MAX_CELLS`] (more is no picture, only memory).
+fn cells(s: &str, name: &str) -> Result<u32, String> {
+    s.parse::<u32>()
+        .ok()
+        .filter(|n| (1..=MAX_CELLS).contains(n))
+        .ok_or(format!("{name}: a whole number from 1 to {MAX_CELLS}, not {s}"))
+}
+
 /// Options after the file names: `--name value` pairs and lone flags.
 struct Opts {
     files: Vec<String>,
@@ -195,7 +207,9 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         let mut val = |n: &str| it.next().cloned().ok_or(format!("{n} needs a value"));
         match a.as_str() {
             "--frame" => o.frame = val("--frame")?.parse().map_err(|_| "--frame: a number")?,
-            "--scale" => o.scale = val("--scale")?.parse().map_err(|_| "--scale: a number")?,
+            "--scale" => {
+                o.scale = val("--scale")?.parse().ok().filter(|s| (1..=32).contains(s)).ok_or("--scale: 1 to 32")?
+            }
             "--font" => o.font = ae_font::FontSpec::parse(&val("--font")?).map_err(|e| e.to_string())?,
             "--classic" => o.classic = true,
             "--once" => o.once = true,
@@ -306,4 +320,31 @@ fn info(args: &[String]) -> Result<(), String> {
 
 fn terminal_cols() -> u32 {
     std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()).unwrap_or(100)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    /// Sizes past what a picture can be are refused when read, with the
+    /// option named, rather than tried (`--cols 99999999` asked for 53 PB
+    /// and aborted; `--scale 100000` ran out of memory).
+    #[test]
+    fn sizes_out_of_range_are_refused() {
+        for a in ["--cols 99999999", "--cols 0", "--cols -5", "--cols nan", "--rows 0", "--rows 1e12"] {
+            let e = convert(&args(&format!("missing.png {a}"))).unwrap_err();
+            let opt = a.split(' ').next().unwrap();
+            assert!(e.contains(opt), "{a}: {e}");
+        }
+        for a in ["--scale 0", "--scale 100000"] {
+            let e = opts(&args(&format!("a.aeg b.png {a}"))).err().unwrap();
+            assert!(e.contains("--scale"), "{a}: {e}");
+        }
+        assert!(opts(&args("a.aeg b.png --scale 4")).is_ok());
+        assert!(convert(&args("missing.png --cols 80 --rows 40")).unwrap_err().contains("missing.png"));
+    }
 }

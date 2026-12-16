@@ -140,7 +140,10 @@ impl NavGrid {
         mut floors: impl FnMut(Vec2) -> Vec<Floor>,
         mut blocked: impl FnMut(Vec3, Vec3) -> bool,
     ) -> Self {
+        // (The cell everything else uses: a zero or negative one would put
+        // every column at the origin.)
         let cell = settings.cell.max(1e-3);
+        let settings = NavSettings { cell, ..settings };
         let size = ((max - min) / cell).ceil().max(Vec2::ONE);
         let (cols, rows) = (size.x as i32, size.y as i32);
         let mut g = NavGrid { origin: min, cols, rows, settings, ..Default::default() };

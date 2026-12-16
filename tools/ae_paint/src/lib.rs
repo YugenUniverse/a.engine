@@ -1,6 +1,6 @@
 //! `ae_paint`: an ASCII art and animation editor, made with the engine.
 //!
-//! The art is an [`ae_io::Document`]: layers over frames, saved as `.aeg`
+//! The art is an [`aengine::io::Document`]: layers over frames, saved as `.aeg`
 //! (everything), REXPaint `.xp`, ANSI `.ans`, `.txt`, `.png` or `.gif`.
 //!
 //! [`Editor`] holds the art and everything about editing it; it takes a
@@ -375,8 +375,17 @@ impl Editor {
         }
     }
 
+    /// Ends a drag in progress where it is (one undo step): before the
+    /// frame or layer changes under it, or an undo.
+    pub(crate) fn end_stroke(&mut self) {
+        if let Some(s) = self.stroke.take() {
+            self.keep(s.before);
+        }
+    }
+
     /// Keeps all of it, before a change to layers, frames or size.
     pub fn keep_all(&mut self) {
+        self.end_stroke();
         self.end_text();
         self.undo.push(Undo::All { doc: Box::new(self.doc.clone()), frame: self.frame, layer: self.layer });
         self.redo.clear();
@@ -404,6 +413,7 @@ impl Editor {
     }
 
     pub fn undo(&mut self) {
+        self.end_stroke();
         self.end_text();
         if let Some(u) = self.undo.pop() {
             let r = self.swap(u);
@@ -415,6 +425,7 @@ impl Editor {
     }
 
     pub fn redo(&mut self) {
+        self.end_stroke();
         if let Some(u) = self.redo.pop() {
             let r = self.swap(u);
             self.undo.push(r);
@@ -800,6 +811,7 @@ impl Editor {
                 }
                 Key::Delete | Key::Backspace => self.delete(),
                 Key::PageUp | Key::PageDown => {
+                    self.end_stroke();
                     self.end_text();
                     let by = if key == Key::PageUp { 1 } else { -1 };
                     self.layer = (self.layer as i32 + by).clamp(0, self.doc.layers.len() as i32 - 1) as usize;

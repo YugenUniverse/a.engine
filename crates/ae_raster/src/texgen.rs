@@ -34,6 +34,8 @@ fn noise(x: f32, y: f32, period: i32, seed: u32) -> f32 {
 /// at the coarsest octave.
 fn fbm(x: usize, y: usize, size: usize, cells: i32, octaves: u32, seed: u32) -> f32 {
     let (mut sum, mut amp, mut total, mut period) = (0.0, 1.0, 0.0, cells);
+    // (A size of 0, from a tiny texture, would make the lattice infinite.)
+    let size = size.max(1);
     for o in 0..octaves {
         let k = period as f32 / size as f32;
         sum += amp * noise(x as f32 * k, y as f32 * k, period, seed + o);
@@ -52,8 +54,8 @@ fn grey(v: f32) -> Vec4 {
 /// Stone bricks in running bond: `rows` courses per tile, each brick its
 /// own shade, chipped edges, dark mortar, grainy faces, a few cracks.
 pub fn bricks(size: usize, rows: usize, seed: u32) -> Texture {
-    let rows = rows.max(1);
-    let course = size / rows;
+    // (At least a pixel a course: more rows than pixels would underflow.)
+    let course = (size / rows.max(1)).max(1);
     let brick_w = course * 2;
     Texture::from_fn(size, size, |x, y| {
         let row = y / course.max(1);
@@ -167,6 +169,15 @@ mod tests {
             let seam: f32 = (0..64).map(|y| (t.texel(63, y).x - t.texel(0, y).x).abs()).sum::<f32>() / 64.0;
             let inner: f32 = (0..64).map(|y| (t.texel(31, y).x - t.texel(32, y).x).abs()).sum::<f32>() / 64.0;
             assert!(seam < inner * 3.0 + 0.1, "seam {seam} vs inner {inner}");
+        }
+    }
+
+    #[test]
+    fn tiny_sizes_dont_panic() {
+        for size in [1, 2, 3, 7] {
+            for t in [bricks(size, 16, 1), planks(size, 16, 1), rock(size, 1), bark(size, 1), foliage(size, 1)] {
+                assert_eq!((t.width(), t.height()), (size, size));
+            }
         }
     }
 }

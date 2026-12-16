@@ -80,15 +80,26 @@ impl SpatialIndex {
 
     /// Everything within `radius` of `center` (in 3D), nearest first.
     pub fn within(&self, center: Vec3, radius: f32) -> Vec<(Entity, Vec3)> {
+        let mut found = Vec::new();
+        if radius.is_nan() {
+            return found;
+        }
+        let near = |p: Vec3| p.distance_squared(center) <= radius * radius;
         let lo = self.key(center - Vec3::splat(radius));
         let hi = self.key(center + Vec3::splat(radius));
-        let mut found = Vec::new();
-        for z in lo.y..=hi.y {
-            for x in lo.x..=hi.x {
-                for &e in self.cells.get(&IVec2::new(x, z)).into_iter().flatten() {
-                    let p = self.at[&e].1;
-                    if p.distance_squared(center) <= radius * radius {
-                        found.push((e, p));
+        let span = |a: i32, b: i32| (b as i64 - a as i64 + 1) as u64;
+        if span(lo.x, hi.x).saturating_mul(span(lo.y, hi.y)) > self.cells.len() as u64 {
+            // More cells in range than cells with anything in them (a
+            // huge radius): look at what there is instead.
+            found.extend(self.at.iter().filter(|(_, (_, p))| near(*p)).map(|(&e, &(_, p))| (e, p)));
+        } else {
+            for z in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    for &e in self.cells.get(&IVec2::new(x, z)).into_iter().flatten() {
+                        let p = self.at[&e].1;
+                        if near(p) {
+                            found.push((e, p));
+                        }
                     }
                 }
             }
@@ -121,5 +132,28 @@ pub fn index_spatial(
     }
     for (e, g) in &moved {
         index.insert(e, g.translation());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A huge radius ("everything in range") is answered from the
+    /// entities there are, not by walking billions of empty cells.
+    #[test]
+    fn a_huge_radius_answers_at_once() {
+        let mut world = World::new();
+        let (a, b) = (world.spawn_empty().id(), world.spawn_empty().id());
+        let mut index = SpatialIndex::new(1.0);
+        index.insert(a, Vec3::new(3.0, 0.0, 0.0));
+        index.insert(b, Vec3::new(-50.0, 0.0, 20.0));
+        let started = std::time::Instant::now();
+        let all = index.within(Vec3::ZERO, 1e7);
+        assert_eq!(all.iter().map(|e| e.0).collect::<Vec<_>>(), [a, b]);
+        assert!(index.within(Vec3::ZERO, f32::INFINITY).len() == 2);
+        assert!(index.within(Vec3::ZERO, f32::NAN).is_empty());
+        assert!(started.elapsed().as_secs_f32() < 1.0);
+        assert_eq!(index.within(Vec3::ZERO, 4.0).len(), 1);
     }
 }

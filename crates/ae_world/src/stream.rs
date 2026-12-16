@@ -59,6 +59,10 @@ struct Job {
     key: IVec2,
     lod: usize,
     div: u32,
+    /// The stream's chunk size and skirt when the job was sent (they can
+    /// change while it runs).
+    size: f32,
+    skirt: f32,
 }
 
 struct Built {
@@ -130,18 +134,16 @@ impl TerrainStream {
         let (done, built) = channel::<Built>();
         let rx = Arc::new(Mutex::new(rx));
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(1).clamp(1, 4);
-        let skirt = chunk_size / 8.0;
         let workers = (0..threads)
             .map(|_| {
                 let (rx, done, field, weights) = (rx.clone(), done.clone(), field.clone(), weights.clone());
-                let size = chunk_size;
                 std::thread::spawn(move || {
                     loop {
                         let job = { rx.lock().ok().and_then(|r| r.recv().ok()) };
                         let Some(job) = job else { return };
-                        let corner = job.key.as_vec2() * size;
+                        let corner = job.key.as_vec2() * job.size;
                         let w = weights.as_deref().map(|w| w as &dyn Fn(Vec3, Vec3) -> Vec4);
-                        let mesh = chunk_mesh(field.as_ref(), corner, size, job.div, skirt, w);
+                        let mesh = chunk_mesh(field.as_ref(), corner, job.size, job.div, job.skirt, w);
                         if done.send(Built { key: job.key, lod: job.lod, mesh }).is_err() {
                             return;
                         }
@@ -153,7 +155,7 @@ impl TerrainStream {
         Self {
             chunk_size,
             lods,
-            skirt,
+            skirt: chunk_size / 8.0,
             material,
             uploads_per_frame: 6,
             populate_within: 96.0,
@@ -202,7 +204,7 @@ impl TerrainStream {
     fn wanted(&self, d: f32, current: Option<usize>) -> Option<usize> {
         if let Some(c) = current {
             let outer = self.lods.get(c).map_or(0.0, |l| l.within) * 1.1;
-            let inner = if c == 0 { 0.0 } else { self.lods[c - 1].within * 0.9 };
+            let inner = if c == 0 { 0.0 } else { self.lods.get(c - 1).map_or(f32::INFINITY, |l| l.within) * 0.9 };
             if d <= outer && d >= inner {
                 return Some(c);
             }
@@ -284,7 +286,8 @@ impl TerrainStream {
         let room = (self.workers.len() * 3).saturating_sub(self.building.len());
         if let Some(jobs) = &self.jobs {
             for (_, key, lod) in wanted.into_iter().take(room) {
-                if jobs.send(Job { key, lod, div: self.lods[lod].div }).is_ok() {
+                let job = Job { key, lod, div: self.lods[lod].div, size: self.chunk_size, skirt: self.skirt };
+                if jobs.send(job).is_ok() {
                     self.building.insert((key, lod));
                 }
             }

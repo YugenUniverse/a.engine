@@ -667,8 +667,18 @@ impl Renderer3D {
             })
             .collect();
         let n = verts.len() as u32;
+        // A mirroring model (negative determinant) turns the winding over:
+        // turn it back, so front faces stay front faces.
+        let mirrored = Mat3::from_mat4(model).determinant() < 0.0;
         // Bad indices: skip the triangle, don't panic.
-        let tris = mesh.indices.as_chunks::<3>().0.iter().filter(|t| t.iter().all(|&i| i < n)).copied().collect();
+        let tris = mesh
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|t| t.iter().all(|&i| i < n))
+            .map(|&[a, b, c]| if mirrored { [a, c, b] } else { [a, b, c] })
+            .collect();
         self.queue.push(Queued { verts, tris, mat: *mat });
     }
 
@@ -898,6 +908,20 @@ mod tests {
         assert!(r.raster.depth[mid] > 3.5 && r.raster.depth[mid] < 5.0, "depth {}", r.raster.depth[mid]);
         assert!(r.stats.triangles_drawn <= 6, "back faces culled: {:?}", r.stats);
         assert!(!r.raster.is_covered(0), "corners empty");
+    }
+
+    #[test]
+    fn a_mirrored_model_shows_its_near_faces() {
+        for model in [Mat4::IDENTITY, Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0))] {
+            let mut r = renderer();
+            r.begin(Vec3::ZERO);
+            r.draw(&Mesh::cube(1.5), model, &Material::default());
+            r.end();
+            let mid = r.raster.index(32, 24);
+            // The near face is 0.75 in front of the centre, 5 away.
+            assert!((r.raster.depth[mid] - 4.25).abs() < 0.01, "{model}: depth {}", r.raster.depth[mid]);
+            assert!(r.raster.normal[mid].z > 0.99, "{model}: faces the camera");
+        }
     }
 
     #[test]

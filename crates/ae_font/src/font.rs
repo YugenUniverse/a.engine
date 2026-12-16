@@ -12,6 +12,8 @@ use crate::procedural;
 pub const DEFAULT_TTF: &[u8] = include_bytes!("../../../assets/fonts/NotoSansMono-Regular.ttf");
 /// Default pixel size for TTF fonts.
 pub const DEFAULT_PX: f32 = 16.0;
+/// The largest TTF pixel size (a cell must fit the glyph atlas).
+pub const MAX_PX: f32 = 1024.0;
 
 /// Fonts for glyphs the main font lacks (Noto Sans Symbols 2, Symbols and
 /// Math, OFL 1.1), cut down to what ASCII art draws with: arrows, maths,
@@ -152,6 +154,15 @@ impl FontSpec {
     }
 
     pub fn load(&self) -> Result<Font, FontError> {
+        let px = match &self.source {
+            FontSource::Ttf { px, .. } | FontSource::TtfBytes { px, .. } => Some(*px),
+            _ => None,
+        };
+        if let Some(px) = px
+            && !(px.is_finite() && px > 0.0 && px <= MAX_PX)
+        {
+            return Err(FontError::Spec(format!("font size {px} (it must be above 0 and at most {MAX_PX})")));
+        }
         let kind = match &self.source {
             FontSource::Default => Kind::ttf(DEFAULT_TTF, DEFAULT_PX)?,
             FontSource::TtfBytes { bytes, px } => Kind::ttf(bytes, *px)?,
@@ -165,6 +176,11 @@ impl FontSpec {
         };
         let natural = kind.natural_cell();
         let (cw, ch) = self.cell.unwrap_or(natural);
+        // A cell must fit the glyph atlas (one texture, `MAX_ATLAS_SIDE` a side).
+        let max = crate::atlas::MAX_ATLAS_SIDE;
+        if cw > max || ch > max {
+            return Err(FontError::Spec(format!("cell {cw}×{ch} is larger than the glyph atlas ({max}×{max})")));
+        }
         let mut fallbacks = Vec::new();
         if self.fallback {
             let main_is_mono = matches!(self.source, FontSource::Default)
@@ -461,5 +477,61 @@ mod tests {
         assert_eq!(s.cell, Some((10, 20)));
         assert!(matches!(FontSpec::parse("tiles.png").unwrap().source, FontSource::Sheet { .. }));
         assert!(FontSpec::parse("what").is_err());
+    }
+
+    #[test]
+    fn bad_sizes_are_refused_with_a_reason() {
+        for spec in ["default:0", "default:-5", "default:nan", "default:inf", "default:5000"] {
+            let e = FontSpec::parse(spec).unwrap().load().err().unwrap_or_else(|| panic!("{spec} loaded"));
+            assert!(e.to_string().contains("font size"), "{spec}: {e}");
+        }
+        let e = FontSpec::builtin_8x8().cell(4000, 8).load().err().expect("too big a cell");
+        assert!(e.to_string().contains("atlas"), "{e}");
+        assert!(FontSpec::parse("default:20").unwrap().load().is_ok());
+    }
+
+    /// A 16×16 CP437 sheet: magenta-keyed (no alpha), or with alpha.
+    fn sheet(dir: &Path, name: &str, alpha: bool) -> PathBuf {
+        let (cw, ch) = (6u32, 8u32);
+        let mut img = image::RgbaImage::new(16 * cw, 16 * ch);
+        for p in img.pixels_mut() {
+            *p = if alpha { image::Rgba([0, 0, 0, 0]) } else { image::Rgba([255, 0, 255, 255]) };
+        }
+        // 'A' (65): a white bar on its third row. '█' (219): all white.
+        let fill = |img: &mut image::RgbaImage, code: u32, rows: std::ops::Range<u32>| {
+            let (gx, gy) = ((code % 16) * cw, (code / 16) * ch);
+            for y in rows {
+                for x in 0..cw {
+                    img.put_pixel(gx + x, gy + y, image::Rgba([255, 255, 255, 255]));
+                }
+            }
+        };
+        fill(&mut img, 65, 2..3);
+        fill(&mut img, 219, 0..ch);
+        let path = dir.join(name);
+        img.save(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn cp437_sheets_load_keyed_or_with_alpha() {
+        let dir = std::env::temp_dir().join(format!("ae_font_sheet_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for alpha in [false, true] {
+            let path = sheet(&dir, &format!("s{alpha}.png"), alpha);
+            let f = FontSpec::sheet(&path).procedural(false).fallback(false).load().unwrap();
+            assert_eq!(f.cell_size(), (6, 8));
+            let a = f.rasterize('A').unwrap();
+            assert!((0..6).all(|x| a.get(x, 2) == 255), "alpha {alpha}: the bar");
+            assert!((0..6).all(|x| a.get(x, 0) == 0 && a.get(x, 5) == 0), "alpha {alpha}: the key is empty");
+            assert!(f.rasterize('█').unwrap().data.iter().all(|&v| v == 255));
+            assert!(f.rasterize('\u{4e00}').is_none(), "not in CP437");
+        }
+        // Not a 16×16 grid of cells: refused, saying why.
+        let odd = dir.join("odd.png");
+        image::RgbaImage::new(100, 100).save(&odd).unwrap();
+        let e = FontSpec::sheet(&odd).load().err().unwrap();
+        assert!(e.to_string().contains("16×16"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

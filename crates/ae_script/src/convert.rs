@@ -2,7 +2,9 @@
 //!
 //! Structs become object maps, lists and tuples arrays, a unit enum
 //! variant its name (`"Calm"`), a variant holding something a one-key map
-//! (`#{ Point: #{ range: 6.0, .. } }`). Going back, the component's current
+//! (`#{ Point: #{ range: 6.0, .. } }`; one holding a single struct or
+//! tuple keeps it in a one-value array, as the inspector does: `#{ Ball:
+//! [#{ r: 1.0 }] }`, path `"Ball.0.r"`). Going back, the component's current
 //! value is the template: numbers keep their kind, fields left out keep
 //! their values, a struct written as a map stays a struct.
 

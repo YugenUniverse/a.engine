@@ -20,7 +20,8 @@ pub struct ParticleSpec {
     pub life: (f32, f32),
     /// Downward acceleration, cells/s².
     pub gravity: f32,
-    /// Fraction of velocity lost per second.
+    /// How fast particles slow down: velocity × e^(−drag) each second
+    /// (2.5 keeps under a tenth after a second), whatever the frame rate.
     pub drag: f32,
     /// Optional background glow (alpha-blended).
     pub glow: Option<Rgba>,
@@ -178,7 +179,7 @@ impl Particles {
         for p in &mut self.list {
             let s = &p.spec;
             p.vel.1 += s.gravity * dt;
-            let k = (1.0 - s.drag * dt).max(0.0);
+            let k = (-s.drag.max(0.0) * dt).exp();
             p.vel = (p.vel.0 * k, p.vel.1 * k);
             p.pos.0 += p.vel.0 * dt;
             p.pos.1 += p.vel.1 * dt * aspect;
@@ -227,6 +228,31 @@ mod tests {
             ps.update(0.05);
         }
         assert!(ps.is_empty());
+    }
+
+    /// Drag slows particles by the time passed, not by the number of
+    /// frames: a hitch (one long frame) leaves them as fast as many short
+    /// ones would.
+    #[test]
+    fn drag_does_not_depend_on_the_frame_rate() {
+        let spec = ParticleSpec {
+            speed: (10.0, 10.0),
+            angle: (0.0, 0.0),
+            life: (5.0, 5.0),
+            gravity: 0.0,
+            drag: 2.5,
+            ..ParticleSpec::sparks(Rgba::WHITE)
+        };
+        let speed_after_a_second = |steps: usize| {
+            let mut ps = Particles::new();
+            ps.burst(pt(0, 0), 1, &spec, &mut Rng::new(1));
+            for _ in 0..steps {
+                ps.update(1.0 / steps as f32);
+            }
+            ps.list[0].vel.0
+        };
+        let (smooth, hitchy) = (speed_after_a_second(240), speed_after_a_second(4));
+        assert!((smooth - hitchy).abs() < 0.01 * smooth, "{smooth} at 240 fps, {hitchy} at 4 fps");
     }
 
     #[test]

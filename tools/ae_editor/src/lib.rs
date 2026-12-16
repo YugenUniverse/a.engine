@@ -262,7 +262,10 @@ impl Editor {
     /// Where the 3D view goes on a screen of `size` cells (between the
     /// panels): render the scene there.
     pub fn viewport(&self, size: Point) -> Rect {
-        Layout::new(size).view
+        // (Clipped to the screen: below 40 × 12 the panels run past it.)
+        let v = Layout::new(size).view;
+        let (x, y) = (v.x.min(size.x.max(0)), v.y.min(size.y.max(0)));
+        Rect::new(x, y, v.w.min(size.x - x).max(0), v.h.min(size.y - y).max(0))
     }
 
     /// A line in the status bar for a few seconds.
@@ -272,6 +275,16 @@ impl Editor {
 
     pub fn message(&self) -> Option<&str> {
         self.message.as_ref().map(|m| m.0.as_str())
+    }
+
+    /// The selection, if it's still in the world (the game may have
+    /// despawned it since: a script, a level change). A stale one is let go.
+    fn selection(&mut self, s: &Scene) -> Option<Entity> {
+        let e = self.selected?;
+        if s.world.get_entity(e).is_err() {
+            self.selected = None;
+        }
+        self.selected
     }
 
     /// `e`, or what it became after an undo put it back.
@@ -437,7 +450,7 @@ impl Editor {
     /// A new empty entity in the scene: under the selected one (`child`),
     /// or at the orbit's target.
     pub fn add_entity(&mut self, s: &mut Scene, child: bool) -> Entity {
-        let parent = self.selected.filter(|_| child);
+        let parent = self.selection(s).filter(|_| child);
         let mut ent = match parent {
             Some(p) => s.world.spawn((Transform::default(), ChildOf(p))),
             None => s.world.spawn((Transform::from_translation(self.orbit.target), InScene)),
@@ -451,7 +464,7 @@ impl Editor {
 
     /// A copy of the selected entity (and what's under it) beside it.
     pub fn duplicate(&mut self, s: &mut Scene) {
-        let Some(sel) = self.selected else { return };
+        let Some(sel) = self.selection(s) else { return };
         let prefab = s.registry.capture(s.world, &[sel]);
         let parent = s.world.get::<ChildOf>(sel).map(|c| c.parent());
         let e = match parent {
@@ -470,7 +483,7 @@ impl Editor {
 
     /// Deletes the selected entity and what's under it.
     pub fn delete(&mut self, s: &mut Scene) {
-        let Some(sel) = self.selected else { return };
+        let Some(sel) = self.selection(s) else { return };
         if let Some(d) = self.invert(s, Edit::Spawn { e: sel }) {
             self.push(d);
         }
@@ -478,7 +491,7 @@ impl Editor {
 
     /// Shows or hides the selected entity (`Hidden`).
     pub fn toggle_hidden(&mut self, s: &mut Scene) {
-        let Some(e) = self.selected else { return };
+        let Some(e) = self.selection(s) else { return };
         let before = s.registry.inspect_one(s.world, e, "Hidden");
         if before.is_some() {
             s.world.entity_mut(e).remove::<aengine::world::prelude::Hidden>();
@@ -697,7 +710,7 @@ impl Editor {
 
     /// Opens the box to add a component the selected entity lacks.
     pub fn open_add(&mut self, s: &mut Scene) {
-        let Some(e) = self.selected else { return };
+        let Some(e) = self.selection(s) else { return };
         let has: Vec<String> = s.registry.inspect(s.world, e).into_iter().map(|(n, _)| n).collect();
         let names: Vec<String> = s
             .registry

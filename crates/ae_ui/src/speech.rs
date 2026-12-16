@@ -76,6 +76,8 @@ impl Speech {
         self.who = who.to_string();
         self.text = text.to_string();
         self.choices = choices.to_vec();
+        // (Fewer choices than before: the highlight stays on one there.)
+        self.pick = self.pick.min(self.choices.len().saturating_sub(1));
     }
 
     /// Spells on; returns the letters newly shown (to sound them).

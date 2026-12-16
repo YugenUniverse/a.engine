@@ -61,8 +61,9 @@ impl Grid {
     pub fn cells_mut(&mut self) -> &mut [Cell] {
         &mut self.cells
     }
-    /// One row of cells.
+    /// One row of cells. Panics if `y` is outside the grid.
     pub fn row(&self, y: i32) -> &[Cell] {
+        assert!(y >= 0 && y < self.h, "row {y} outside a grid {} high", self.h);
         let start = (y * self.w) as usize;
         &self.cells[start..start + self.w as usize]
     }
@@ -174,7 +175,8 @@ impl Grid {
         cur
     }
 
-    /// Print text centered horizontally in `r`, on its first row.
+    /// Print text centered horizontally in `r`, on its first row. Text
+    /// wider than `r` runs past its sides (it is clipped by the grid only).
     pub fn print_centered(&mut self, r: Rect, text: &str, fg: Rgba, bg: Rgba) {
         let len = text.chars().count() as i32;
         self.print(pt(r.x + (r.w - len) / 2, r.y), text, fg, bg);

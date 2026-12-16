@@ -215,3 +215,36 @@ fn a_speaker_babbles_every_other_letter() {
     a.play(&sfx, Bus::Voice, 1.0, 0.0);
     assert!(rms(&a.render(0.1).left) > 0.01, "heard");
 }
+
+/// Many sounds at once (a battle: one-shots in flight, torches all over)
+/// never crash the game: past the mixer's room, more emitters are silent.
+#[test]
+fn running_out_of_tracks_goes_quiet_not_down() {
+    let mut a = Audio::offline();
+    let s = hiss();
+    for i in 0..400 {
+        a.play_at(&s, Bus::Effects, Vec3::new(i as f32, 0.0, 0.0), Spatial::default(), 0.0);
+    }
+    let mut emitters: Vec<Emitter> =
+        (0..400).map(|i| a.emitter(Bus::Ambience, Vec3::X * i as f32, Spatial::default())).collect();
+    for e in &mut emitters {
+        e.play(&s);
+        e.set_position(Vec3::ONE);
+        e.set_occlusion(0.5);
+        e.set_gain(0.5, 0.1);
+    }
+    assert!(emitters.iter().any(Emitter::is_silent) && !emitters[0].is_silent());
+    let heard = a.render(0.1);
+    assert!(heard.rms() > 0.0);
+}
+
+/// A settings line with nonsense in it keeps the defaults, and a NaN gain
+/// is silence (not a NaN volume in the mixer).
+#[test]
+fn nan_volumes_are_refused() {
+    let v = Volumes::from_line("master=NaN music=inf effects=0.3");
+    assert_eq!(v.master, Volumes::default().master);
+    assert_eq!(v.music, 1.0, "infinity clamps to full");
+    assert_eq!(v.effects, 0.3);
+    assert_eq!(decibels(f32::NAN), Decibels::SILENCE.0);
+}

@@ -183,6 +183,7 @@ dependencies = [
  "crossterm",
  "image",
  "pollster",
+ "unicode-width",
  "wgpu",
  "winit",
 ]

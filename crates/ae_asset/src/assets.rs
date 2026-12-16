@@ -275,7 +275,17 @@ impl Assets {
                         // The time before reading: a save during the load
                         // shows as a newer one and loads again.
                         let modified = modified(&job.path);
-                        let result = (job.loader)(&job.path);
+                        // A panicking loader fails its asset, not the worker
+                        // (or the asset would be loading for ever).
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.loader)(&job.path)))
+                            .unwrap_or_else(|p| {
+                                let why = p
+                                    .downcast_ref::<&str>()
+                                    .map(|s| s.to_string())
+                                    .or_else(|| p.downcast_ref::<String>().cloned())
+                                    .unwrap_or_default();
+                                Err(format!("{}: the loader panicked: {why}", job.path.display()))
+                            });
                         if tx.send(Done { id: job.id, result, modified }).is_err() {
                             return;
                         }
@@ -465,6 +475,28 @@ mod tests {
         // Unchanged: nothing more.
         assets.update();
         assert!(assets.wait().is_empty());
+    }
+
+    /// A loader that panics (a decoder bug on an odd file) fails that
+    /// asset; the worker lives on and nothing waits for ever.
+    #[test]
+    fn a_panicking_loader_fails_its_asset() {
+        struct Fragile;
+        impl Asset for Fragile {
+            fn load(_: &Path) -> Result<Self, String> {
+                panic!("the decoder fell over");
+            }
+        }
+        let d = dir("panic");
+        write(&d.join("a.txt"), "hi", 0);
+        let mut assets = Assets::new(&d);
+        let bad = assets.load::<Fragile>("a.txt");
+        assets.wait();
+        assert!(matches!(assets.state(bad), LoadState::Failed(e) if e.contains("fell over")));
+        // The workers still load.
+        let good = assets.load::<String>("a.txt");
+        assets.wait();
+        assert_eq!(assets.get(good).map(String::as_str), Some("hi"));
     }
 
     #[test]

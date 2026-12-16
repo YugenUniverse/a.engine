@@ -13,7 +13,7 @@ pub struct Dungeon {
 /// Sizes for [`bsp`].
 #[derive(Clone, Copy, Debug)]
 pub struct BspOptions {
-    /// Smallest partition side.
+    /// Smallest partition side (at least 1).
     pub min_leaf: i32,
     /// Smallest room side.
     pub min_room: i32,
@@ -46,6 +46,8 @@ fn carve_corridor(floor: &mut Array2D<bool>, a: Point, b: Point, rng: &mut Rng) 
 pub fn bsp(w: i32, h: i32, rng: &mut Rng, opts: BspOptions) -> Dungeon {
     let mut floor = Array2D::new(w, h, false);
     let mut rooms = Vec::new();
+    // An empty partition could be cut again forever.
+    let opts = BspOptions { min_leaf: opts.min_leaf.max(1), ..opts };
     split(Rect::new(1, 1, w - 2, h - 2), rng, &opts, &mut floor, &mut rooms);
     Dungeon { floor, rooms }
 }
@@ -214,6 +216,20 @@ mod tests {
             assert!(d.rooms.len() >= 4, "seed {seed}: {} rooms", d.rooms.len());
             assert!(all_connected(&d.floor), "seed {seed}");
             assert!(border_is_wall(&d.floor), "seed {seed}");
+        }
+    }
+
+    /// Odd sizes (zero or crossed) still make a connected dungeon inside
+    /// its border, instead of recursing forever on empty partitions.
+    #[test]
+    fn odd_options_still_make_a_dungeon() {
+        for (min_leaf, min_room, max_room) in [(0, 0, 0), (-3, 4, 2), (1, 9, 3), (2, 2, 2)] {
+            let opts = BspOptions { min_leaf, min_room, max_room };
+            for seed in 0..5 {
+                let d = bsp(30, 16, &mut Rng::new(seed), opts);
+                assert!(!d.rooms.is_empty(), "{opts:?}");
+                assert!(all_connected(&d.floor) && border_is_wall(&d.floor), "{opts:?} seed {seed}");
+            }
         }
     }
 

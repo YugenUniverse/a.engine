@@ -161,7 +161,10 @@ impl<A: Copy + PartialEq> InputMap<A> {
     /// `a` was let go this frame.
     pub fn released(&self, ctx: &Ctx, a: A) -> bool {
         self.live(a).any(|b| match b {
-            Binding::Key(k) => ctx.released(k),
+            // (Letters ignore case, as in `pressed`: Shift may be held as it's let go.)
+            Binding::Key(k) => ctx.events().iter().any(
+                |e| matches!(e, Event::Key(x) if x.state == KeyState::Released && crate::fold(x.key) == crate::fold(k)),
+            ),
             Binding::Mouse(m) => {
                 ctx.events().iter().any(|e| matches!(e, Event::Mouse(x) if x.kind == MouseKind::Up(m)))
             }
@@ -378,8 +381,12 @@ const AXIS_NAMES: [(PadAxis, &str); 6] = [
     (PadAxis::RightTrigger, "right_trigger"),
 ];
 
-const KEY_NAMES: [(Key, &str); 16] = [
+/// Keys with a name in saved bindings. `,` and `#` need one: the saved
+/// text separates bindings with commas and starts comments with `#`.
+const KEY_NAMES: [(Key, &str); 18] = [
     (Key::Char(' '), "space"),
+    (Key::Char(','), "comma"),
+    (Key::Char('#'), "hash"),
     (Key::Enter, "enter"),
     (Key::Escape, "escape"),
     (Key::Backspace, "backspace"),
@@ -556,6 +563,10 @@ mod tests {
         assert!(m.down(&c, Act::Jump));
         frame(&mut c, vec![key(Key::Char(' '), KeyState::Released)]);
         assert!(m.released(&c, Act::Jump) && !m.down(&c, Act::Jump));
+        // A letter let go with Shift held is still the same key.
+        frame(&mut c, vec![key(Key::Char('a'), KeyState::Pressed)]);
+        frame(&mut c, vec![key(Key::Char('A'), KeyState::Released)]);
+        assert!(m.released(&c, Act::Left) && !m.down(&c, Act::Left));
         frame(&mut c, vec![Event::Pad(PadEvent::Down(PadButton::South))]);
         assert!(m.pressed(&c, Act::Jump), "the pad's south button jumps too");
         // Shifted letters are the same key.
@@ -634,9 +645,18 @@ mod tests {
             "scroll:down",
             "pad:dpad_left",
             "axis:right_trigger+",
+            "key:comma",
+            "key:hash",
         ] {
             assert_eq!(b.parse::<Binding>().unwrap().to_string(), b);
         }
+        // Keys that are part of the text's own syntax save and load back.
+        fresh.rebind("play", Act::Back, None, Binding::Key(Key::Char(',')));
+        fresh.rebind("play", Act::Back, None, Binding::Key(Key::Char('#')));
+        let text = fresh.save();
+        let mut again = map();
+        again.load(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        assert_eq!(again.bindings("play", Act::Back), [Binding::Key(Key::Char(',')), Binding::Key(Key::Char('#'))]);
         // A wrong line changes nothing.
         let before = fresh.save();
         let e = fresh.load("play.jump = key:x\nplay.fly = key:f").unwrap_err();

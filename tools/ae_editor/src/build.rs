@@ -247,7 +247,10 @@ pub(crate) fn stroke_step(ed: &mut Editor, s: &mut Scene, st: &mut Stroke, at: V
             }
         }
         Tool::Scatter => {
-            let Some(i) = ed.chosen.filter(|&i| i < ed.palette.len()) else { return };
+            // (An empty prefab scatters nothing.)
+            let Some(i) = ed.chosen.filter(|&i| ed.palette.get(i).is_some_and(|p| !p.prefab.is_empty())) else {
+                return;
+            };
             st.owed += b.strength * 24.0 * dt;
             let name = ed.palette[i].name.clone();
             while st.owed >= 1.0 {

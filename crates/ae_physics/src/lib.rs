@@ -8,7 +8,8 @@
 //! - a [`Collider`] alone is fixed scenery (a wall, a boulder, the ground:
 //!   [`Collider::terrain`]);
 //! - with a [`Body`] it moves: `Dynamic` bodies fall, tumble and are
-//!   pushed (their `Transform` is written back each step), `Kinematic`
+//!   pushed (their `Transform` is written back each step; set it to move
+//!   one somewhere new), `Kinematic`
 //!   ones follow their `Transform` (a lift, a swinging door) and push the
 //!   dynamic ones;
 //! - a sensor collider ([`Collider::sensor`]) is a trigger: it reports
@@ -248,8 +249,30 @@ impl Collider {
         Self { sensor: true, ..self }
     }
 
-    /// The rapier collider, its shape scaled by `scale`.
+    /// Every size and point finite (a NaN reaching rapier breaks the
+    /// whole world, not just this shape).
+    fn finite(&self) -> bool {
+        let all = |v: &[Vec3]| v.iter().all(|p| p.is_finite());
+        self.offset.is_finite()
+            && match &self.shape {
+                Shape::Ball(r) => r.is_finite(),
+                Shape::Cuboid(h) => h.is_finite(),
+                Shape::Capsule { half_height, radius } | Shape::Cylinder { half_height, radius } => {
+                    half_height.is_finite() && radius.is_finite()
+                }
+                Shape::ConvexHull(points) => all(points),
+                Shape::TriMesh { vertices, .. } => all(vertices),
+                Shape::HeightField { heights, size, .. } => size.is_finite() && heights.iter().all(|h| h.is_finite()),
+            }
+    }
+
+    /// The rapier collider, its shape scaled by `scale` (`None` for a
+    /// shape rapier can't take: not finite, a hull of too few points, a
+    /// mesh indexing past its vertices).
     fn build(&self, scale: Vec3, entity: Entity) -> Option<rp::Collider> {
+        if !self.finite() || !scale.is_finite() {
+            return None;
+        }
         let s = scale.abs();
         let m = s.max_element();
         let builder = match &self.shape {
@@ -266,6 +289,10 @@ impl Collider {
                 rp::ColliderBuilder::convex_hull(&pts)?
             }
             Shape::TriMesh { vertices, indices } => {
+                // (parry indexes the vertices without checking.)
+                if indices.is_empty() || indices.iter().flatten().any(|&i| i as usize >= vertices.len()) {
+                    return None;
+                }
                 let pts: Vec<rp::Vector> = vertices.iter().map(|p| to_r(*p * s)).collect();
                 rp::ColliderBuilder::trimesh(pts, indices.clone()).ok()?
             }
@@ -492,6 +519,9 @@ pub struct Physics {
     joints: HashMap<Entity, joints::Made>,
     ground: Option<rp::RigidBodyHandle>,
     events: Events,
+    /// Colliders removed since the last step, by owner and whether a
+    /// sensor: their "stopped" contacts arrive after they're gone.
+    removed: HashMap<rp::ColliderHandle, (Entity, bool)>,
 }
 
 impl Default for Physics {
@@ -505,6 +535,7 @@ impl Default for Physics {
             joints: HashMap::new(),
             ground: None,
             events: Events::default(),
+            removed: HashMap::new(),
         }
     }
 }
@@ -678,10 +709,19 @@ impl Physics {
     }
 
     fn remove(&mut self, e: Entity) {
-        if let Some(h) = self.bodies.remove(&e) {
-            self.world.remove_body(h);
+        let mut gone: Vec<rp::ColliderHandle> = self.colliders.remove(&e).into_iter().collect();
+        let body = self.bodies.remove(&e);
+        if let Some(b) = body.and_then(|h| self.world.bodies.get(h)) {
+            gone.extend(b.colliders().iter().copied());
         }
-        if let Some(h) = self.colliders.remove(&e) {
+        for &h in &gone {
+            if let Some(c) = self.world.colliders.get(h) {
+                self.removed.insert(h, (owner(c), c.is_sensor()));
+            }
+        }
+        if let Some(h) = body {
+            self.world.remove_body(h);
+        } else if let Some(&h) = gone.first() {
             self.world.remove_collider(h);
         }
     }
@@ -739,6 +779,11 @@ fn sync_bodies(world: &mut World) {
         let added = !fresh.is_empty();
         for (e, body, col, ch, (report, planar)) in fresh {
             let (at, rot, scale) = placement(world, e);
+            // Not placed anywhere real (a NaN from bad maths): tried again
+            // next step.
+            if !at.is_finite() || !rot.is_finite() {
+                continue;
+            }
             let phys = &mut *phys;
             if let Some(ch) = ch {
                 // A kinematic capsule the controller moves (dynamic bodies
@@ -787,19 +832,30 @@ fn sync_bodies(world: &mut World) {
             }
         }
         // Queries (characters' moves, rays) see new colliders before the
-        // next step.
+        // next step. Contacts it finds (something spawned inside a
+        // trigger) are sent with the step's.
         if added {
-            phys.world.detect_collisions(&(), &());
+            let phys = &mut *phys;
+            phys.world.detect_collisions(&(), &phys.events);
         }
         // Kinematic bodies follow their transforms.
         let mut q = world.query_filtered::<(Entity, &Body, &Transform), Changed<Transform>>();
         let moved: Vec<(Entity, Body, Transform)> = q.iter(world).map(|(e, b, t)| (e, *b, *t)).collect();
         for (e, kind, t) in moved {
+            if !t.translation.is_finite() || !t.rotation.is_finite() {
+                continue; // (kept where it was)
+            }
             let Some(b) = phys.bodies.get(&e).copied().and_then(|h| phys.world.bodies.get_mut(h)) else { continue };
             match kind {
                 Body::Kinematic => b.set_next_kinematic_position(pose(t.translation, t.rotation)),
                 Body::Fixed => b.set_position(pose(t.translation, t.rotation), true),
-                Body::Dynamic => {}
+                // Moved by the game (a respawn, a teleport), not by the
+                // write-back, which leaves the two the same.
+                Body::Dynamic => {
+                    if from_r(b.translation()) != t.translation || from_rq(*b.rotation()) != t.rotation {
+                        b.set_position(pose(t.translation, t.rotation), true);
+                    }
+                }
             }
         }
         phys.sync_joints(world);
@@ -907,9 +963,15 @@ fn step(time: Res<Time>, mut phys: ResMut<Physics>, mut contacts: MessageWriter<
             rp::CollisionEvent::Started(a, b, _) => (a, b, true),
             rp::CollisionEvent::Stopped(a, b, _) => (a, b, false),
         };
-        let (Some(ca), Some(cb)) = (phys.world.colliders.get(a), phys.world.colliders.get(b)) else { continue };
-        contacts.write(Contact { a: owner(ca), b: owner(cb), started, sensor: ca.is_sensor() || cb.is_sensor() });
+        // (A collider removed since keeps its owner for its last contacts.)
+        let who = |h| match phys.world.colliders.get(h) {
+            Some(c) => Some((owner(c), c.is_sensor())),
+            None => phys.removed.get(&h).copied(),
+        };
+        let (Some((a, sa)), Some((b, sb))) = (who(a), who(b)) else { continue };
+        contacts.write(Contact { a, b, started, sensor: sa || sb });
     }
+    phys.removed.clear();
 }
 
 /// Dynamic bodies' places back into their transforms.

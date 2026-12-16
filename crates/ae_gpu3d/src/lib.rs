@@ -325,6 +325,8 @@ struct DrawCmd {
     first_instance: u32,
     count: u32,
     double_sided: bool,
+    /// The instances mirror (negative determinant): front faces wind clockwise.
+    mirrored: bool,
     texture: Option<TextureId>,
     painted: bool,
 }
@@ -383,6 +385,10 @@ pub struct Gpu3D {
     /// Depth only: painted surfaces in a hybrid frame's letters pass.
     pipe_depth_cull: wgpu::RenderPipeline,
     pipe_depth_double: wgpu::RenderPipeline,
+    /// The four above with clockwise front faces, for mirrored instances
+    /// (a model with a negative determinant turns the winding over): cull,
+    /// double, depth cull, depth double.
+    pipes_mirrored: [wgpu::RenderPipeline; 4],
     bind_layout: wgpu::BindGroupLayout,
     globals: wgpu::Buffer,
     lights_buf: wgpu::Buffer,
@@ -666,7 +672,7 @@ impl Gpu3D {
         // surfaces with their own letters, in the letters pass of a hybrid
         // frame): it writes only its depth, marked negative, so the letters
         // behind it are hidden and the converter outlines it.
-        let make_with = |cull: Option<wgpu::Face>, color: bool| {
+        let make_with = |cull: Option<wgpu::Face>, color: bool, front_face: wgpu::FrontFace| {
             let writes = wgpu::ColorWrites::ALL;
             let target =
                 |format: wgpu::TextureFormat| Some(wgpu::ColorTargetState { format, blend: None, write_mask: writes });
@@ -697,7 +703,7 @@ impl Gpu3D {
                     targets: &[target(gbuffer::COLOR_FORMAT), target(gbuffer::NORMAL_FORMAT)],
                 }),
                 primitive: wgpu::PrimitiveState {
-                    front_face: wgpu::FrontFace::Ccw,
+                    front_face,
                     cull_mode: cull,
                     ..Default::default()
                 },
@@ -715,11 +721,17 @@ impl Gpu3D {
                 cache: None,
             })
         };
-        let make = |cull| make_with(cull, true);
-        let pipe_cull = make(Some(wgpu::Face::Back));
-        let pipe_double = make(None);
-        let pipe_depth_cull = make_with(Some(wgpu::Face::Back), false);
-        let pipe_depth_double = make_with(None, false);
+        let (ccw, cw) = (wgpu::FrontFace::Ccw, wgpu::FrontFace::Cw);
+        let pipe_cull = make_with(Some(wgpu::Face::Back), true, ccw);
+        let pipe_double = make_with(None, true, ccw);
+        let pipe_depth_cull = make_with(Some(wgpu::Face::Back), false, ccw);
+        let pipe_depth_double = make_with(None, false, ccw);
+        let pipes_mirrored = [
+            make_with(Some(wgpu::Face::Back), true, cw),
+            make_with(None, true, cw),
+            make_with(Some(wgpu::Face::Back), false, cw),
+            make_with(None, false, cw),
+        ];
         let (pipe_sprite, sprite_layout) = sprite_pipeline(&device, &bind_layout, &shadow_layout, &glyph_atlas.layout);
         let sprite_style_align = (device.limits().min_uniform_buffer_offset_alignment as u64)
             .max(std::mem::size_of::<SpriteStyleRaw>() as u64);
@@ -836,6 +848,7 @@ impl Gpu3D {
             pipe_double,
             pipe_depth_cull,
             pipe_depth_double,
+            pipes_mirrored,
             bind_layout,
             globals,
             lights_buf,
@@ -1053,6 +1066,7 @@ impl Gpu3D {
         self.pipe_double = fresh.pipe_double;
         self.pipe_depth_cull = fresh.pipe_depth_cull;
         self.pipe_depth_double = fresh.pipe_depth_double;
+        self.pipes_mirrored = fresh.pipes_mirrored;
         self.pipe_shadow = fresh.pipe_shadow;
         self.pipe_sprite = fresh.pipe_sprite;
         self.pipe_sprite_light = fresh.pipe_sprite_light;
@@ -1110,16 +1124,16 @@ impl Gpu3D {
         }
     }
 
-    /// Size for [`Gpu3D::render_hybrid`]: grid rectangle `view` shown over
-    /// `size` screen pixels. The render is a whole number of pixels per
-    /// cell (so the cells' letters and the strokes line up exactly), about
-    /// `render_scale` of the screen's; the layer stretches it back.
     /// The finer letter grid of the last hybrid fit (columns, rows), when
     /// `fine_letters` > 1 (otherwise the letters are the view's cells).
     pub fn letter_grid(&self) -> Option<(u32, u32)> {
         self.fine_grid
     }
 
+    /// Size for [`Gpu3D::render_hybrid`]: grid rectangle `view` shown over
+    /// `size` screen pixels. The render is a whole number of pixels per
+    /// cell (so the cells' letters and the strokes line up exactly), about
+    /// `render_scale` of the screen's; the layer stretches it back.
     pub fn fit_hybrid(&mut self, view: Rect, size: (u32, u32)) {
         self.place = None;
         self.fit_hybrid_area(view, size);
@@ -1295,6 +1309,16 @@ impl Gpu3D {
         if models.is_empty() {
             return;
         }
+        // Mirrored copies (negative determinant) wind the other way: they
+        // go in a draw of their own, with clockwise front faces.
+        let mirrors = |m: &Mat4| Mat3::from_mat4(*m).determinant() < 0.0;
+        let mirrored = mirrors(&models[0]);
+        if models.iter().any(|m| mirrors(m) != mirrored) {
+            let (flipped, plain): (Vec<Mat4>, Vec<Mat4>) = models.iter().partition(|m| mirrors(m));
+            self.draw_instanced(mesh, &plain, material);
+            self.draw_instanced(mesh, &flipped, material);
+            return;
+        }
         let (uv_scale, uv_axes, tris) = (gm.uv_scale, gm.uv_axes, gm.index_count as usize / 3);
         let mat = self.materials.len() as u32;
         let fit = material.glyphs.and_then(|g| self.glyph_atlas.range(g.set)).map(|(first, count, aspect)| {
@@ -1371,6 +1395,7 @@ impl Gpu3D {
             first_instance: first,
             count: models.len() as u32,
             double_sided: material.double_sided,
+            mirrored,
             texture: material.texture,
             // Behind the cells in a hybrid frame: painted, or letters of
             // their own size.
@@ -1443,7 +1468,7 @@ impl Gpu3D {
                 }
                 self.field_pass.prepare(&self.queue, &f, self.time);
                 let o = f.origin();
-                let cells = f.resolution.clamp(8, 2048) as f32;
+                let cells = f.cells() as f32;
                 ([o.x, o.y, f.size.max(1e-3), 1.0], [f.height, cells, f.water.swell, 0.0])
             }
             None => {
@@ -1607,6 +1632,13 @@ impl Gpu3D {
 
     /// Record the shadow pass (when shadows are on) and the scene pass.
     fn encode_scene(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        self.encode_prep(encoder);
+        self.encode_main(encoder, Main::All);
+    }
+
+    /// Everything before the main pass: skinning, the field, particles,
+    /// shadows, sprite light.
+    fn encode_prep(&mut self, encoder: &mut wgpu::CommandEncoder) {
         // Skinned meshes bend first: every pass after draws them.
         if let Some(pass) = &self.skin_pass {
             pass.encode(encoder);
@@ -1623,35 +1655,8 @@ impl Gpu3D {
             self.encode_shadow(encoder);
         }
         self.encode_sprite_light(encoder);
-        self.encode_main(encoder, Main::All);
     }
 
-    /// Everything before the main pass: skinning, the field, particles,
-    /// shadows, sprite light.
-    fn encode_prep(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        if let Some(pass) = &self.skin_pass {
-            pass.encode(encoder);
-        }
-        if self.field.is_some() {
-            self.field_pass.encode(encoder, &self.light_globals_bind);
-        }
-        if let Some(p) = &self.particle_pass {
-            p.encode(encoder);
-        }
-        if self.shadow.is_some() && self.shadow_target.0 > 1 {
-            self.encode_shadow(encoder);
-        }
-        self.encode_sprite_light(encoder);
-    }
-
-    /// Render the queued scene in two parts: the solids (meshes and models)
-    /// become glyphs in `grid`'s fitted view, one per cell, picked by shape
-    /// and light (`style`, as [`Gpu3D::render_ascii`]); the sprites (grass
-    /// fields, particles, glyph sprites) stay free strokes in the returned
-    /// layer, drawn behind the grid, hidden where a solid stands in front
-    /// of them. Fit with [`Gpu3D::fit_hybrid`]. Leave the view's cells
-    /// transparent (`Background::Keep`) so the strokes show between
-    /// letters; where a solid is, the layer is dark under its letters.
     /// The automatic exposure now and the log-average brightness it was
     /// metered from (`None` before a frame with `Style::auto_exposure`).
     /// Waits for the GPU: for tests and tools.
@@ -1668,6 +1673,14 @@ impl Gpu3D {
         self.metered_at = Some(self.time);
     }
 
+    /// Render the queued scene in two parts: the solids (meshes and models)
+    /// become glyphs in `grid`'s fitted view, one per cell, picked by shape
+    /// and light (`style`, as [`Gpu3D::render_ascii`]); the sprites (grass
+    /// fields, particles, glyph sprites) stay free strokes in the returned
+    /// layer, drawn behind the grid, hidden where a solid stands in front
+    /// of them. Fit with [`Gpu3D::fit_hybrid`]. Leave the view's cells
+    /// transparent (`Background::Keep`) so the strokes show between
+    /// letters; where a solid is, the layer is dark under its letters.
     pub fn render_hybrid(&mut self, grid: &mut Grid, style: &Style) -> Result<Layer, String> {
         self.hybrid_pass = true;
         self.upload_frame();
@@ -1861,11 +1874,15 @@ impl Gpu3D {
                 if what == Main::Sprites && !d.painted {
                     continue;
                 }
-                pass.set_pipeline(match (depth_only, d.double_sided) {
-                    (false, false) => &self.pipe_cull,
-                    (false, true) => &self.pipe_double,
-                    (true, false) => &self.pipe_depth_cull,
-                    (true, true) => &self.pipe_depth_double,
+                pass.set_pipeline(match (depth_only, d.double_sided, d.mirrored) {
+                    (false, false, false) => &self.pipe_cull,
+                    (false, true, false) => &self.pipe_double,
+                    (true, false, false) => &self.pipe_depth_cull,
+                    (true, true, false) => &self.pipe_depth_double,
+                    (false, false, true) => &self.pipes_mirrored[0],
+                    (false, true, true) => &self.pipes_mirrored[1],
+                    (true, false, true) => &self.pipes_mirrored[2],
+                    (true, true, true) => &self.pipes_mirrored[3],
                 });
             }
             let tex = d.texture.and_then(|t| self.textures.get(t.0 as usize)?.as_ref()).unwrap_or(&self.white);

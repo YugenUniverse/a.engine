@@ -144,6 +144,10 @@ fn unruns(s: &str, n: usize) -> Result<Vec<usize>, IoError> {
             None => (w, 1),
         };
         let v: usize = v.parse().map_err(|_| IoError::Format(format!("bad run `{w}`")))?;
+        // (Checked before growing: a corrupt count must not take the memory.)
+        if k > n - out.len().min(n) {
+            return bad(format!("more values than the {n} cells"));
+        }
         out.extend(std::iter::repeat_n(v, k));
     }
     if out.len() != n && !(s.is_empty() && n == 0) {

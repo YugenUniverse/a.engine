@@ -161,6 +161,11 @@ fn children(ed: &Editor, comp: &str, path: &str, v: &Val, depth: i32, out: &mut 
             }
         }
         Val::Variant(_, inner) => match &**inner {
+            // (A variant holding one struct or tuple keeps it in a
+            // one-value tuple: its rows show without that step.)
+            Val::Tuple(one) if matches!(one.as_slice(), [Val::Struct(_) | Val::Tuple(_)]) => {
+                children(ed, comp, &join(path, "0"), &one[0], depth, out)
+            }
             Val::Struct(_) | Val::Tuple(_) => children(ed, comp, path, inner, depth, out),
             Val::Unit => {}
             other => walk(ed, comp, path, "value", other, depth, out),
@@ -507,7 +512,8 @@ pub fn commit(ed: &mut Editor, s: &mut Scene) {
     let Some(e) = ed.selected else { return };
     let new = match t.kind {
         Kind::Number => {
-            let Ok(x) = t.text.trim().parse::<f64>() else {
+            // (Rust reads `inf` and `NaN` as floats: not numbers here.)
+            let Some(x) = t.text.trim().parse::<f64>().ok().filter(|x| x.is_finite()) else {
                 ed.say(format!("not a number: {}", t.text));
                 return;
             };

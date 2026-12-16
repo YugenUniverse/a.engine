@@ -45,9 +45,9 @@ use kira::{AudioManager, AudioManagerSettings, Decibels, Easing, Frame, Mix, Pan
 
 pub use synth::Samples;
 
-/// Linear gain (1 = as is, 0 = silent) as decibels.
+/// Linear gain (1 = as is, 0 = silent) as decibels (NaN: silent).
 pub fn decibels(gain: f32) -> f32 {
-    if gain <= 0.001 { Decibels::SILENCE.0 } else { 20.0 * gain.log10() }
+    if gain > 0.001 { 20.0 * gain.log10() } else { Decibels::SILENCE.0 }
 }
 
 fn tween(secs: f32) -> Tween {
@@ -391,7 +391,7 @@ impl Volumes {
         let mut v = Self::default();
         for pair in line.split_whitespace() {
             let Some((k, x)) = pair.split_once('=') else { continue };
-            let n = x.parse::<f32>().ok().map(|n| n.clamp(0.0, 1.0));
+            let n = x.parse::<f32>().ok().filter(|n| !n.is_nan()).map(|n| n.clamp(0.0, 1.0));
             match (k, n) {
                 ("master", Some(n)) => v.master = n,
                 ("music", Some(n)) => v.music = n,
@@ -442,10 +442,12 @@ pub fn occlusion_cutoff(o: f32) -> f32 {
 
 /// A place sounds come from: they fade with distance from the listener,
 /// pan to its side, and can be muffled ([`Emitter::set_occlusion`]).
-/// Dropped, its sounds stop.
+/// Dropped, its sounds stop. Made when the mixer has no room left (more
+/// sounds at once than it holds), it is silent: everything it does is
+/// nothing ([`Emitter::is_silent`]).
 pub struct Emitter {
-    track: SpatialTrackHandle,
-    filter: FilterHandle,
+    track: Option<SpatialTrackHandle>,
+    filter: Option<FilterHandle>,
     at: Vec3,
     occlusion: f32,
     gain: f32,
@@ -457,10 +459,17 @@ impl Emitter {
         self.at
     }
 
+    /// Made without room in the mixer: plays nothing.
+    pub fn is_silent(&self) -> bool {
+        self.track.is_none()
+    }
+
     /// Moves it (eased over a frame or so, so a moving sound doesn't zip).
     pub fn set_position(&mut self, at: Vec3) {
         self.at = at;
-        self.track.set_position(at, tween(0.03));
+        if let Some(t) = &mut self.track {
+            t.set_position(at, tween(0.03));
+        }
     }
 
     pub fn occlusion(&self) -> f32 {
@@ -475,20 +484,27 @@ impl Emitter {
             return;
         }
         self.occlusion = o;
-        self.filter.set_cutoff(occlusion_cutoff(o) as f64, tween(0.15));
-        self.track.set_volume(decibels(self.gain) + OCCLUDED_DB * o, tween(0.15));
+        if let Some(f) = &mut self.filter {
+            f.set_cutoff(occlusion_cutoff(o) as f64, tween(0.15));
+        }
+        if let Some(t) = &mut self.track {
+            t.set_volume(decibels(self.gain) + OCCLUDED_DB * o, tween(0.15));
+        }
     }
 
     /// Loudness of everything it plays.
     pub fn set_gain(&mut self, gain: f32, fade: f32) {
         self.gain = gain;
-        self.track.set_volume(decibels(gain) + OCCLUDED_DB * self.occlusion, tween(fade));
+        if let Some(t) = &mut self.track {
+            t.set_volume(decibels(gain) + OCCLUDED_DB * self.occlusion, tween(fade));
+        }
     }
 
     /// Plays a take from `sfx` here. A looping sound is kept (and stopped
     /// with [`Emitter::stop`]); a one-shot is let go.
     pub fn play(&mut self, sfx: &Sfx) {
-        if let Ok(h) = self.track.play(sfx.data(1.0, 0.0)) {
+        let Some(track) = &mut self.track else { return };
+        if let Ok(h) = track.play(sfx.data(1.0, 0.0)) {
             self.voices.retain(|v| !v.finished());
             self.voices.push(Voice(h));
         }
@@ -718,14 +734,16 @@ impl<B: Backend> Audio<B> {
         self.hearing
     }
 
-    /// A place in the world sounds come from (on `bus`).
+    /// A place in the world sounds come from (on `bus`); a silent one if
+    /// the mixer has no room left.
     pub fn emitter(&mut self, bus: Bus, at: Vec3, how: Spatial) -> Emitter {
         let mut b = SpatialTrackBuilder::new()
             .distances((how.near, how.far))
             .spatialization_strength(how.pan)
             .with_send(&self.reverb, decibels(how.reverb));
         let filter = b.add_effect(FilterBuilder::new().cutoff(OPEN_HZ as f64));
-        let track = self.buses[bus.index()].add_spatial_sub_track(&self.listener, at, b).expect("room for an emitter");
+        let track = self.buses[bus.index()].add_spatial_sub_track(&self.listener, at, b).ok();
+        let filter = track.as_ref().map(|_| filter);
         Emitter { track, filter, at, occlusion: 0.0, gain: 1.0, voices: Vec::new() }
     }
 

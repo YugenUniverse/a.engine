@@ -64,9 +64,20 @@ pub fn rgb_to_ansi256(c: Rgba) -> u8 {
     if dist((gray_v, gray_v, gray_v)) < dist(cube) { 232 + gray_i } else { cube_idx as u8 }
 }
 
-/// Glyphs a terminal cell can safely show (no control characters).
+/// What a terminal can show in one cell for `ch`. Control characters
+/// become spaces. Characters a terminal draws two columns wide (漢, most
+/// emoji) or zero wide (combining marks) would push the rest of the row out
+/// of place, since the grid gives every character one cell: they show as
+/// `?`. (The GPU window draws them scaled into one cell.)
 fn printable(ch: char) -> char {
-    if ch.is_control() { ' ' } else { ch }
+    use unicode_width::UnicodeWidthChar;
+    if ch.is_control() {
+        ' '
+    } else if ch.width() == Some(1) {
+        ch
+    } else {
+        '?'
+    }
 }
 
 /// Turns grids into ANSI output, writing only what changed. Pure: writes to
@@ -129,7 +140,9 @@ impl TermRenderer {
         let mut cursor: Option<Point> = None;
         let mut cur_fg: Option<Rgba> = None;
         let mut cur_bg: Option<Rgba> = None;
-        let mut cur_flags = CellFlags::empty();
+        // Unknown at the start of a frame: the last frame may have left
+        // bold or underline on.
+        let mut cur_flags: Option<CellFlags> = None;
 
         for y in 0..vis_h {
             let row = grid.row(y);
@@ -145,7 +158,7 @@ impl TermRenderer {
                 }
                 // REVERSE and DIM are already applied to the colors.
                 let flags = cell.flags - CellFlags::REVERSE - CellFlags::DIM;
-                if flags != cur_flags {
+                if cur_flags != Some(flags) {
                     // Resetting attributes also resets colors.
                     queue!(out, style::SetAttribute(style::Attribute::Reset))?;
                     for (f, a) in [
@@ -158,7 +171,7 @@ impl TermRenderer {
                             queue!(out, style::SetAttribute(a))?;
                         }
                     }
-                    cur_flags = flags;
+                    cur_flags = Some(flags);
                     cur_fg = None;
                     cur_bg = None;
                 }
@@ -405,6 +418,31 @@ mod tests {
         g.print(pt(0, 0), "abcdef", Rgba::WHITE, Rgba::TRANSPARENT);
         let out = String::from_utf8(render(&mut r, &g)).unwrap();
         assert!(out.contains("abc") && !out.contains('d'));
+    }
+
+    #[test]
+    fn attributes_dont_leak_into_the_next_frame() {
+        let mut r = TermRenderer::new(ColorMode::TrueColor, pt(4, 1));
+        let mut g = Grid::new(4, 1);
+        g.put(pt(3, 0), 'B', Rgba::WHITE, Rgba::BLACK);
+        g.get_mut(pt(3, 0)).unwrap().flags = CellFlags::BOLD;
+        render(&mut r, &g);
+        // Next frame: only a plain cell changes. Bold is still on in the
+        // terminal, so it must be reset before that cell is printed.
+        g.put(pt(0, 0), 'p', Rgba::WHITE, Rgba::BLACK);
+        let out = String::from_utf8(render(&mut r, &g)).unwrap();
+        let reset = out.find("\x1b[0m").unwrap_or(usize::MAX);
+        assert!(reset < out.find('p').unwrap(), "attributes reset before 'p': {out:?}");
+    }
+
+    #[test]
+    fn wide_and_zero_width_characters_keep_the_row_in_place() {
+        let mut r = TermRenderer::new(ColorMode::TrueColor, pt(6, 1));
+        let mut g = Grid::new(6, 1);
+        g.print(pt(0, 0), "a漢\u{301}é─b", Rgba::WHITE, Rgba::BLACK);
+        let out = String::from_utf8(render(&mut r, &g)).unwrap();
+        let shown: String = out.chars().filter(|c| "a漢?é─b".contains(*c)).collect();
+        assert_eq!(shown, "a??é─b", "{out:?}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! A humanoid made in code: a rigged figure (hips, spine, chest, neck,
-//! head, arms, legs, feet) in a long striped robe, with idle, walk, run and
-//! attack clips written as functions. Proportions (head, ears, build) and
+//! head, arms, legs, feet) in a long striped robe, with idle, walk, run, attack,
+//! hit, fall, talk, turn and look clips written as functions. Proportions (head, ears, build) and
 //! a held weapon make other folk from the same rig: a goblin is a short,
 //! stocky one with a big head, long pointed ears and a club. A ready character for prototypes and
 //! examples, and a test of the rig pipeline on our own data.
@@ -224,7 +224,7 @@ const RUN: Gait = Gait {
 
 impl Humanoid {
     /// The rigged figure with its clips: "Idle", "Walk", "Run", "Attack",
-    /// "Hit", "Fall" (see [`clips`]).
+    /// "Hit", "Fall", "Talk", "Turn", "Look" (see [`clips`]).
     pub fn build(&self) -> Model {
         let g = self.build.max(0.3);
         let h = self.height.max(1e-3);
