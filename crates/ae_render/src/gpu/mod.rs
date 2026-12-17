@@ -670,7 +670,8 @@ pub fn read_texture(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::
         wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
     queue.submit([enc.finish()]);
-    buf.map_async(wgpu::MapMode::Read, .., |r| r.expect("map readback buffer"));
+    // (A failed map shows as an error from `get_mapped_range` below.)
+    buf.map_async(wgpu::MapMode::Read, .., |_| {});
     device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
     let data = buf.get_mapped_range(..).map_err(|e| e.to_string())?;
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);

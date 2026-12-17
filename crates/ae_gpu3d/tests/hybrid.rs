@@ -470,3 +470,40 @@ fn pipelined_letters_skip_a_frame_made_for_another_view() {
     let grid = frame(&mut g, Rect::new(0, 0, 30, 20));
     assert!(!grid.to_text().trim().is_empty());
 }
+
+/// Pipelining switched off and on again (expanse has a key for it): the
+/// frame it comes back on shows nothing old, not the cells of the last
+/// pipelined frame before it went off.
+#[test]
+fn pipelined_letters_switched_back_on_show_nothing_stale() {
+    let Ok(ctx) = headless_context() else { return };
+    let view = Rect::new(0, 0, 40, 20);
+    let make = || {
+        let mut g = Gpu3D::with_context(&ctx).unwrap();
+        g.camera = Camera3D::looking_at(Vec3::new(2.0, 1.5, 3.0), Vec3::ZERO, 50.0);
+        g.fit_hybrid(view, (400, 300));
+        let cube = g.upload(&Mesh::cube(1.5));
+        (g, cube)
+    };
+    // Frame k: the cube k steps to the right; the letters as text.
+    let frame = |g: &mut Gpu3D, cube, k: i32, pipelined: bool| {
+        g.pipelined_letters = pipelined;
+        g.begin(Vec3::ZERO);
+        g.draw(cube, Mat4::from_translation(Vec3::X * 0.4 * k as f32), &Material::color(Vec3::splat(0.6)));
+        let mut grid = Grid::new(40, 20);
+        grid.fill(view, Cell::TRANSPARENT);
+        g.render_hybrid(&mut grid, &Style::letters()).unwrap();
+        grid.to_text()
+    };
+    // What frame 0 looks like.
+    let (mut plain, cube) = make();
+    let frame0 = frame(&mut plain, cube, 0, false);
+    assert!(!frame0.trim().is_empty());
+    let (mut g, cube) = make();
+    assert!(frame(&mut g, cube, 0, true).trim().is_empty(), "pipelined: nothing on the first frame");
+    let off = frame(&mut g, cube, 2, false);
+    frame(&mut g, cube, 3, false);
+    let back = frame(&mut g, cube, 4, true);
+    assert_ne!(off, frame0, "the cube moved");
+    assert_ne!(back, frame0, "frame 0's cells shown four frames late");
+}

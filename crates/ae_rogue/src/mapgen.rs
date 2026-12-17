@@ -129,7 +129,8 @@ pub fn cave(w: i32, h: i32, rng: &mut Rng, fill: f32, steps: u32) -> Array2D<boo
 pub fn drunkard(w: i32, h: i32, rng: &mut Rng, coverage: f32) -> Array2D<bool> {
     let mut floor = Array2D::new(w, h, false);
     let inner = Rect::new(1, 1, w - 2, h - 2);
-    let target = ((inner.w * inner.h) as f32 * coverage.clamp(0.0, 0.9)) as usize;
+    // (A map under 3 wide or high has no inside: nothing to carve.)
+    let target = ((inner.w.max(0) * inner.h.max(0)) as f32 * coverage.clamp(0.0, 0.9)) as usize;
     let mut p = inner.center();
     let mut count = 0;
     let dirs = [Point::UP, Point::DOWN, Point::LEFT, Point::RIGHT];

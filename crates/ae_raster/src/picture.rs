@@ -12,7 +12,8 @@ pub use image::RgbaImage;
 /// Reads an image file (PNG, JPEG, ...).
 pub fn load(path: impl AsRef<Path>) -> Result<RgbaImage, String> {
     let path = path.as_ref();
-    image::open(path).map(|i| i.to_rgba8()).map_err(|e| format!("{}: {e}", path.display()))
+    let bytes = ae_core::files::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    image::load_from_memory(&bytes).map(|i| i.to_rgba8()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The largest `cols × rows` that fits `max_cols × max_rows` and keeps the

@@ -100,6 +100,12 @@ impl DynamicScale {
     /// Feed the last frame's duration (seconds); returns the scale to use.
     pub fn update(&mut self, dt: f32) -> f32 {
         let dt = dt.clamp(0.0, 0.5);
+        // Limits changed since the last frame hold at once.
+        let (min, max) = (self.min.min(self.max), self.max);
+        if !(min..=max).contains(&self.scale) {
+            self.scale = self.scale.clamp(min, max);
+            self.since = 0.0;
+        }
         self.avg += (dt - self.avg) * 0.15;
         self.since += dt;
         let snap = |s: f32| (s / Self::STEP).round() * Self::STEP;
@@ -233,5 +239,18 @@ mod tests {
         let mut auto = DynamicScale { max: 0.9, ..DynamicScale::new(30.0) };
         run(&mut auto, 30.0, 0.001, 1.0 / 30.0);
         assert!((auto.scale() - 0.9).abs() < 1e-4);
+    }
+
+    #[test]
+    fn limits_set_after_it_starts_hold_at_once() {
+        // It starts at 0.75: a cap below that, or a floor above, holds from
+        // the next frame, whatever the frame times.
+        let mut capped = DynamicScale { max: 0.6, ..DynamicScale::new(60.0) };
+        assert_eq!(capped.update(1.0 / 60.0), 0.6);
+        let mut floored = DynamicScale { min: 0.9, ..DynamicScale::new(60.0) };
+        assert_eq!(floored.update(1.0 / 60.0), 0.9);
+        floored.max = 0.95;
+        run(&mut floored, 10.0, 1.0, 1.0 / 60.0);
+        assert_eq!(floored.scale(), 0.9);
     }
 }

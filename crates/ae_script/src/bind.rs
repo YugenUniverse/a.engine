@@ -56,8 +56,17 @@ pub(crate) fn lend<R>(
     rng: Rng,
     f: impl FnOnce() -> R,
 ) -> (R, Lent) {
+    /// Ends the lend however the call ends: a panic caught further up
+    /// must not leave the world's pointer behind for a later call.
+    struct End;
+    impl Drop for End {
+        fn drop(&mut self) {
+            LENT.with(|l| l.borrow_mut().take());
+        }
+    }
     let lent = Lent { world: world as *mut World, me, registry, prefabs, sent: Vec::new(), rng };
     LENT.with(|l| *l.borrow_mut() = Some(lent));
+    let _end = End;
     let r = f();
     let lent = LENT.with(|l| l.borrow_mut().take()).expect("lent for the call");
     (r, lent)
@@ -403,4 +412,29 @@ fn emit(name: &str, value: &Dynamic) {
 /// `me` for a hook.
 pub(crate) fn me(e: Entity) -> Dynamic {
     Dynamic::from(Ent(e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A call that panics, caught further up, leaves nothing lent: a later
+    /// binding outside a lend finds no world (instead of a pointer to one
+    /// that may be gone).
+    #[test]
+    fn a_panicking_call_leaves_nothing_lent() {
+        let mut world = World::new();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lend(&mut world, None, Arc::new(SceneRegistry::new()), Arc::default(), Rng::new(1), || {
+                panic!("a script binding failed")
+            })
+        }));
+        assert!(caught.is_err());
+        assert!(with(|_, _| ()).is_none(), "the world is still lent after the panic");
+        // And a normal call lends and gives back as before.
+        let (inside, _) =
+            lend(&mut world, None, Arc::new(SceneRegistry::new()), Arc::default(), Rng::new(1), || with(|_, _| 7));
+        assert_eq!(inside, Some(7));
+        assert!(with(|_, _| ()).is_none());
+    }
 }

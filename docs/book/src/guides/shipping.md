@@ -55,4 +55,7 @@ WebGPU support. A 3D game says so on the page instead of failing quietly.
 
 Code that differs in the browser: threads run inline (the same results,
 one core), files come from the pack, and sound starts after the first
-click.
+click. Not there yet: saves and settings (a `Store` in the browser has no
+folder, like `Store::nowhere`: loads find nothing, saves report an
+error) and mods (`load_mods` finds no folders). Errors show at the
+bottom of the page as well as in the browser's console.

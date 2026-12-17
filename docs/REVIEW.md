@@ -27,30 +27,30 @@ severity and a concrete case.
 
 | crate | first pass | findings | fixed | second pass |
 |---|---|---|---|---|
-| ae_core | ✅ 2026-12-14 | 4 bugs, 3 risks, 3 cleanups | 4 bugs, 1 cleanup | |
-| ae_font | ✅ 2026-12-14 | 1 risk fixed, 2 risks open, 2 test gaps | 1 risk, 2 test gaps | |
-| ae_render | ✅ 2026-12-14 | 2 bugs, 3 risks, 1 cleanup, 1 perf | 2 bugs, 1 cleanup | |
-| ae_app | ✅ 2026-12-14 | 3 bugs, 4 risks | 3 bugs | |
-| ae_raster | ✅ 2026-12-14 | 3 bugs, 2 risks, 3 cleanups | 3 bugs, 3 cleanups | |
-| ae_gpu3d (+ shaders) | ✅ 2026-12-14 | 4 bugs, 5 risks, 3 cleanups, 1 perf | 4 bugs, 3 cleanups | |
-| ae_fx | ✅ 2026-12-14 | 1 bug, 2 risks | 1 bug | |
-| ae_rogue | ✅ 2026-12-14 | 1 bug, 2 risks, 1 perf | 1 bug | |
-| ae_io | ✅ 2026-12-16 | 2 bugs, 3 risks | 2 bugs | |
-| ae_asset | ✅ 2026-12-16 | 4 bugs, 4 risks, 2 cleanups, 1 perf | 4 bugs, 2 cleanups | |
-| ae_world | ✅ 2026-12-16 | 6 bugs, 5 risks, 2 perf | 6 bugs | |
-| ae_physics | ✅ 2026-12-16 | 5 bugs, 4 risks, 1 perf | 5 bugs | |
-| ae_nav | ✅ 2026-12-16 | 1 bug, 3 risks, 1 perf | 1 bug | |
-| ae_ai | ✅ 2026-12-16 | 0 bugs, 3 risks, 2 perf | — | |
-| ae_audio | ✅ 2026-12-16 | 2 bugs, 3 risks | 2 bugs | |
-| ae_ui | ✅ 2026-12-16 | 2 bugs, 3 risks | 2 bugs | |
-| ae_story | ✅ 2026-12-16 | 1 bug, 3 risks | 1 bug | |
-| ae_game | ✅ 2026-12-16 | 1 bug, 3 risks | 1 bug | |
-| ae_script | ✅ 2026-12-16 | 1 bug, 4 risks, 2 perf | 1 bug | |
-| ae_editor | ✅ 2026-12-16 | 4 bugs, 4 risks, 1 cleanup, 2 perf | 4 bugs, 1 cleanup | |
-| ae_paint | ✅ 2026-12-16 | 1 bug, 3 risks | 1 bug | |
-| ae_cli | ✅ 2026-12-16 | 1 bug, 2 risks | 1 bug | |
-| examples | ✅ 2026-12-16 | 0 bugs (all 15 run) | — | |
-| facade, docs, build | ✅ 2026-12-16 | 4 broken doc links, README missing 6 examples | all | |
+| ae_core | ✅ 2026-12-14 | 4 bugs, 3 risks, 3 cleanups | 4 bugs, 1 cleanup | ✅ 2026-12-17: 1 bug fixed (NaN zoom), 1 cleanup |
+| ae_font | ✅ 2026-12-14 | 1 risk fixed, 2 risks open, 2 test gaps | 1 risk, 2 test gaps | ✅ 2026-12-17: 1 bug fixed (sheet fonts on the web) |
+| ae_render | ✅ 2026-12-14 | 2 bugs, 3 risks, 1 cleanup, 1 perf | 2 bugs, 1 cleanup | ✅ 2026-12-17: 2 cleanups (readback error, web errors on the page) |
+| ae_app | ✅ 2026-12-14 | 3 bugs, 4 risks | 3 bugs | ✅ 2026-12-17 |
+| ae_raster | ✅ 2026-12-14 | 3 bugs, 2 risks, 3 cleanups | 3 bugs, 3 cleanups | ✅ 2026-12-17: 1 bug fixed (image loaders on the web) |
+| ae_gpu3d (+ shaders) | ✅ 2026-12-14 | 4 bugs, 5 risks, 3 cleanups, 1 perf | 4 bugs, 3 cleanups | ✅ 2026-12-17: 2 bugs fixed |
+| ae_fx | ✅ 2026-12-14 | 1 bug, 2 risks | 1 bug | ✅ 2026-12-17 |
+| ae_rogue | ✅ 2026-12-14 | 1 bug, 2 risks, 1 perf | 1 bug | ✅ 2026-12-17: 1 bug fixed (tiny drunkard maps) |
+| ae_io | ✅ 2026-12-16 | 2 bugs, 3 risks | 2 bugs | ✅ 2026-12-17 |
+| ae_asset | ✅ 2026-12-16 | 4 bugs, 4 risks, 2 cleanups, 1 perf | 4 bugs, 2 cleanups | ✅ 2026-12-17 |
+| ae_world | ✅ 2026-12-16 | 6 bugs, 5 risks, 2 perf | 6 bugs | ✅ 2026-12-17 |
+| ae_physics | ✅ 2026-12-16 | 5 bugs, 4 risks, 1 perf | 5 bugs | ✅ 2026-12-17 |
+| ae_nav | ✅ 2026-12-16 | 1 bug, 3 risks, 1 perf | 1 bug | ✅ 2026-12-17 |
+| ae_ai | ✅ 2026-12-16 | 0 bugs, 3 risks, 2 perf | — | ✅ 2026-12-17 |
+| ae_audio | ✅ 2026-12-16 | 2 bugs, 3 risks | 2 bugs | ✅ 2026-12-17 |
+| ae_ui | ✅ 2026-12-16 | 2 bugs, 3 risks | 2 bugs | ✅ 2026-12-17 |
+| ae_story | ✅ 2026-12-16 | 1 bug, 3 risks | 1 bug | ✅ 2026-12-17 |
+| ae_game | ✅ 2026-12-16 | 1 bug, 3 risks | 1 bug | ✅ 2026-12-17: saves not in the browser (docs) |
+| ae_script | ✅ 2026-12-16 | 1 bug, 4 risks, 2 perf | 1 bug | ✅ 2026-12-17: 1 risk fixed, 1 risk open (mods on the web) |
+| ae_editor | ✅ 2026-12-16 | 4 bugs, 4 risks, 1 cleanup, 2 perf | 4 bugs, 1 cleanup | ✅ 2026-12-17: 66 items documented |
+| ae_paint | ✅ 2026-12-16 | 1 bug, 3 risks | 1 bug | ✅ 2026-12-17 |
+| ae_cli | ✅ 2026-12-16 | 1 bug, 2 risks | 1 bug | ✅ 2026-12-17 |
+| examples | ✅ 2026-12-16 | 0 bugs (all 15 run) | — | ✅ 2026-12-17: all 21 run on Linux, 20 on Windows (Wine), 6 in the browser |
+| facade, docs, build | ✅ 2026-12-16 | 4 broken doc links, README missing 6 examples | all | ✅ 2026-12-17: `tests/edges.rs`, `tests/web_files.rs` |
 
 ## Notes for crates not reached yet
 
@@ -1048,3 +1048,91 @@ The whole project has been read, from `ae_core` to the tools.
 
 The second pass, at M12's end, reads it all again against this record.
 
+
+## The second pass (2026-12-17)
+
+**How it was read.** Code M12 added or changed was read whole: the job system and its users, `ae_core::files`, ae_profile and the profiler overlay, the loop split into `Runner`, the web paths (ae_render's window, ae_app's `run`, ae_asset, ae_world's stream), the band renderer and band converter, the GPU timer, the shader variants, `DynamicScale`, the pipelined letters, the draw groups kept between frames, the parallel transforms and culling, `ae pack`, `ae web` and `ae new`. Code unchanged since the first pass was re-checked against this record and the checklist rather than line by line again:
+- every panicking call outside tests (`unwrap`, `expect`, `panic!`), each still an invariant;
+- every `unsafe` block, lock, atomic and thread;
+- every disk read (`tests/web_files.rs`, below);
+- degenerate input across the crates: a new test file, `tests/edges.rs` (9 tests).
+
+The first pass's 44 named tests all still exist and pass.
+
+### Bugs (fixed, each with a test that fails without its fix)
+
+1. **Three image loaders couldn't load in the browser** (ae_font, ae_raster). Sheet fonts (`FontSpec::Sheet`), `picture::load` and `Texture::load` opened the disk themselves (`image::open`), so in the browser they never found their file. They now read through `ae_core::files` and decode from memory.
+   - Test: `tests/web_files.rs` fails on any engine loader that reads the disk itself. It finds these three in the old code.
+2. **`DynamicScale` ignored `min` and `max` set after it started** (ae_gpu3d). It starts at 0.75 and only steps down when frames run long, so `max: 0.6` left it at 0.75 for good. Now the scale is clamped on the next `update`.
+   - Test: `limits_set_after_it_starts_hold_at_once` (0.75 for 0.6 before).
+3. **Pipelined letters switched off and on again drew stale cells** (ae_gpu3d; expanse has a key for it). The last pipelined frame's read stayed pending in the other slot through the plain frames, and was shown when pipelining came back. The plain path now drops pending reads.
+   - Test: `pipelined_letters_switched_back_on_show_nothing_stale` (frame 0's cells were shown at frame 4).
+4. **A NaN zoom panicked** (ae_core). With bounds set, `Camera2D::set_zoom(NaN)` or `zoom_by(NaN, ..)` panicked in the clamp ("min > max, or either was NaN"), so a zoom computed from a zero distance crashed the game. NaN is now ignored.
+   - Test: `cameras_with_no_view_and_odd_zooms`.
+5. **`mapgen::drunkard` indexed outside maps under 3 cells wide or high** (ae_rogue). The inside's negative width and height multiplied to a positive area.
+   - Test: `roguelike_tools_on_empty_maps` (0×0 panicked).
+
+### Risks and cleanups (fixed)
+
+- **ae_script:** `lend` left the world's pointer behind if a call panicked and something up the stack caught it (an editor, a test harness). A later binding outside a lend would then have used a world that might be gone. Nothing catches script panics today, so this couldn't happen yet; a guard now ends the lend however the call ends.
+  - Test: `a_panicking_call_leaves_nothing_lent`.
+- **The web:**
+  - Errors after the page loaded (no GPU, a panic, device lost) went only to the console, so a player saw a black page. `log_error` now also shows them at the bottom of the page. Checked in headless Chrome with WebGL off: the page says it couldn't make a WebGL2 context.
+  - The shipping guide now says what isn't in the browser yet: saves and settings, and mods.
+- **ae_render:** `read_texture` panicked inside the map callback if the map failed. The error now comes back as the function's `Err`, as in every other readback.
+- **ae_core:** `files::exists` in the browser copied the whole file to answer yes or no; it now uses `Map::has`.
+- **ae_editor:** its 66 undocumented public items now have docs, and it has `#![warn(missing_docs)]` like the engine crates.
+
+### Risks (open)
+
+- **Mods aren't in the browser.** `Scripts::load_mods` lists folders, and a page has none. Mods there need a file list in the page.
+- **Saves aren't in the browser.** A `Store` there has no folder, the same as `Store::nowhere`. Saves report an error; the guide says so. Browser storage would be the way.
+- **Windows packages open a console window** beside the game, since the executable is a console program. The fix is the `windows` subsystem plus attaching to the parent console for `--term`, but that can't be tried here.
+- **`ae pack --archive` for Windows runs `zip`,** which Windows itself doesn't have. It works from Linux and macOS, or from Windows with `zip` installed; `tar -a` is built in on Windows 10 and later.
+- **First pass risk 8 (ae_world) is still open:** a panicking `HeightField` loses a stream worker.
+- **A hidden window under X11 runs the loop at about 1 frame a second** (found running the Windows builds; native Linux does the same through Xwayland). Xwayland throttles a hidden window's buffer swaps, and with vsync the present waits for them, so the game slows instead of skipping frames as it does on Wayland. A game minimized under X11 nearly pauses (`dt` is capped at 0.25 s). Not seen on Wayland, and not tried on Windows itself.
+
+### Checked and fine
+
+- **The job system:** serial and pool give the same results, in order; zero sizes are fine.
+  - Users: band rendering and band converting (both compared with one pass bit for bit by their tests), culling big groups (order kept), transform propagation (each entity is in one tree and written once; a cycle can't be reached from a root).
+- **Shader variants:** each of the 4 `RICH` branches in `scene.wgsl` tests exactly what `MaterialRaw::rich` tests, so a plain material takes the same path in both variants.
+- **GPU letters vs CPU:** `matches_cpu` covers glow and separation together.
+- **The GPU timer:**
+  - a ring of 8 readbacks; slot states move one way;
+  - `finish` and `submit` are paired;
+  - Mesa's mixed clocks are dropped, not reported.
+- **ae_profile:**
+  - span depth stays balanced when profiling turns on or off mid-span;
+  - the lock is never taken twice: the overlay's `with_frames` calls only lock-free functions;
+  - the counting allocator only touches atomics, and can't underflow (one atomic's changes are ordered).
+- **The loop:** native and web share `Runner::step`; on the web a panic hook and errors end the loop visibly.
+- **Draw groups kept between frames:** index lists are cleared each frame; the cached query lives in the world it queries.
+- **Desktop packaging paths:**
+  - `asset_path!` finds `AE_ASSETS`, then beside the executable, then a `.app`'s `Resources`;
+  - save folders use `APPDATA` on Windows and `Library/Application Support` on macOS;
+  - Windows' rename replaces an existing save.
+- **File readers:** `.aeg`, `.xp`, ANSI, OBJ and glTF take noise, and real files cut at every length, without a panic.
+- **The UI:** `state::<T>` with one id used for two kinds of state resets the slot instead of panicking.
+
+### Runs
+
+- **Linux, in a window** (workspace 99, release, 90 frames, snapshots): all 21 examples exit cleanly with no panic, including the five tutorial steps and `tutorial3d`. The 3D examples' snapshots look as before. `bench3d` also runs (headless).
+- **The browser** (headless Chrome, WebGL2 through SwiftShader): `hello`, `colors`, `rogue_demo`, `ui_gallery`, the crypt in 2D and `tutorial5` all draw. These are the six that ship for the web; 3D there waits for WebGPU (the ROADMAP).
+- **Windows, under Wine 11** (built with MinGW for `x86_64-pc-windows-gnu`, its own Wine prefix, windows on workspace 99):
+  - all 20 windowed examples run (10 frames each, snapshots) and exit cleanly with no panic. They draw as on Linux, 3D included: wgpu's GL backend, compute shaders through Wine's OpenGL;
+  - `hello`, `rogue_demo` and `tutorial5` also run headless;
+  - `ae pack crypt --target x86_64-pc-windows-gnu --archive` makes the folder and the `.zip`, and the packaged `crypt.exe`, started from another folder, runs from its own `assets`.
+- **macOS:** type-checks for `aarch64-apple-darwin` and `x86_64-apple-darwin`; not linked or run (that needs a Mac or its SDK).
+- **Build:**
+  - `cargo test --workspace`: 514 passed, 0 failed (8 ignored: benchmarks and the slow template build);
+  - `cargo clippy --workspace --all-targets` and the wasm build's clippy: clean;
+  - `cargo doc --workspace --no-deps`: no warnings;
+  - `mdbook build docs/book`: builds.
+
+### In sum
+
+The second pass is complete for every crate, the tools, the examples and the build, with no open bug.
+- **New:** 5 bugs found and fixed, plus 6 risks and cleanups.
+- **Open:** 6 risks remain. 4 of them are about the browser or Windows, 1 about X11.
+- **Platforms:** the examples run on Linux, on Windows (under Wine) and the 2D ones in the browser. The one condition not met here is macOS, which is only type-checked.

@@ -470,6 +470,13 @@ impl AsciiPass {
             }
             (last, m)
         } else {
+            // Reads left from pipelined frames are for frames gone by: drop
+            // them, or pipelining switched back on would show one.
+            for k in 0..2 {
+                if self.pending[k].take().is_some() {
+                    self.readback[k].unmap();
+                }
+            }
             if n == 0 {
                 return Ok(());
             }

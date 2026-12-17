@@ -64,7 +64,8 @@ impl Texture {
 
     /// Load a PNG, JPEG, GIF or BMP.
     pub fn load(path: &str) -> Result<Self, String> {
-        let img = image::open(path).map_err(|e| format!("{path}: {e}"))?.to_rgba8();
+        let bytes = ae_core::files::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let img = image::load_from_memory(&bytes).map_err(|e| format!("{path}: {e}"))?.to_rgba8();
         let (w, h) = img.dimensions();
         Ok(Self::new(w as usize, h as usize, img.into_raw()))
     }

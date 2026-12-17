@@ -254,7 +254,9 @@ impl Kind {
     }
 
     fn sheet(path: &Path) -> Result<Kind, FontError> {
-        let img = image::open(path).map_err(|e| FontError::Image(format!("{}: {e}", path.display())))?;
+        // Through `ae_core::files`, so a sheet loads in the browser too.
+        let bytes = ae_core::files::read(path).map_err(|e| FontError::Io(path.to_path_buf(), e))?;
+        let img = image::load_from_memory(&bytes).map_err(|e| FontError::Image(format!("{}: {e}", path.display())))?;
         let img = img.to_rgba8();
         let (w, h) = img.dimensions();
         if w % 16 != 0 || h % 16 != 0 || w == 0 || h == 0 {

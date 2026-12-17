@@ -27,6 +27,7 @@ use crate::PaletteItem;
 #[derive(Component, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Spin {
+    /// Degrees a second.
     pub speed: f32,
 }
 
@@ -41,7 +42,9 @@ impl Default for Spin {
 #[derive(Component, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bob {
+    /// How far up and down (metres).
     pub height: f32,
+    /// Times up and down a second.
     pub speed: f32,
     #[serde(skip)]
     base: Option<f32>,
@@ -53,12 +56,14 @@ impl Default for Bob {
     }
 }
 
+/// Turns every `Spin` (a system; runs while playing).
 pub fn spin(time: Res<Time>, mut q: Query<(&Spin, &mut Transform)>) {
     for (s, mut t) in &mut q {
         t.rotate_local_y(s.speed.to_radians() * time.delta());
     }
 }
 
+/// Moves every `Bob` (a system; runs while playing).
 pub fn bob(time: Res<Time>, mut q: Query<(&mut Bob, &mut Transform)>) {
     for (mut b, mut t) in &mut q {
         let base = *b.base.get_or_insert(t.translation.y);
@@ -69,16 +74,27 @@ pub fn bob(time: Res<Time>, mut q: Query<(&mut Bob, &mut Transform)>) {
 /// What the starter scene and the palette are made of.
 #[derive(Clone, Copy, Debug)]
 pub struct Parts {
+    /// A unit cube.
     pub cube: MeshId,
+    /// A ball 1 m across.
     pub ball: MeshId,
+    /// A pillar 2 m high.
     pub pillar: MeshId,
+    /// A post 1.8 m high.
     pub post: MeshId,
+    /// A ring (a torus 1.2 m across).
     pub ring: MeshId,
+    /// A rock about 1.2 m across.
     pub rock: MeshId,
+    /// A plain ramp of marks, dark to bright (` .:-=+*#%@`).
     pub grain: GlyphSetId,
+    /// Glyphs for soil.
     pub soil: GlyphSetId,
+    /// Glyphs for stone.
     pub stones: GlyphSetId,
+    /// Glyphs for leaves.
     pub leaves: GlyphSetId,
+    /// Letters and marks, dark to bright (the most varied set).
     pub letters: GlyphSetId,
 }
 
@@ -284,6 +300,7 @@ impl Parts {
 #[derive(Component, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Solid {
+    /// Half its size along x and z (metres, before the entity's scale).
     pub half: [f32; 2],
 }
 

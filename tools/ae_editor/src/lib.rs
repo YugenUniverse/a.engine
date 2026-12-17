@@ -16,6 +16,8 @@
 //! The entities it saves are those marked [`InScene`] (what it loaded or
 //! made), so a running game's own entities can stand around them.
 
+#![warn(missing_docs)]
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -47,8 +49,11 @@ pub struct InScene;
 /// What the editor edits this frame: the game's world, the components it
 /// can save, and the camera looking at it.
 pub struct Scene<'a> {
+    /// The game's world.
     pub world: &'a mut World,
+    /// The components the editor can show, edit and save.
     pub registry: &'a SceneRegistry,
+    /// The camera of the 3D view.
     pub camera: &'a mut Camera3D,
     /// The 3D view's width over its height, in pixels.
     pub aspect: f32,
@@ -57,13 +62,16 @@ pub struct Scene<'a> {
 /// A frame's input: its events, where the mouse is, the buttons held.
 #[derive(Clone, Debug, Default)]
 pub struct EditInput {
+    /// This frame's events.
     pub events: Vec<Event>,
+    /// The cell under the mouse, if it is over the screen.
     pub mouse: Option<Point>,
     /// Left, right, middle.
     pub buttons: [bool; 3],
 }
 
 impl EditInput {
+    /// This frame's input from the app's `Ctx`.
     pub fn from_ctx(ctx: &Ctx) -> Self {
         Self {
             events: ctx.events().to_vec(),
@@ -72,6 +80,7 @@ impl EditInput {
         }
     }
 
+    /// The keys pressed (or repeating) this frame, with their modifiers.
     pub fn keys(&self) -> impl Iterator<Item = (Key, Mods)> + '_ {
         self.events.iter().filter_map(|e| match e {
             Event::Key(k) if k.state != KeyState::Released => Some((k.key, k.mods)),
@@ -97,7 +106,9 @@ impl EditInput {
 pub enum Tool {
     /// The gizmo moves the selection.
     Move,
+    /// The gizmo turns the selection.
     Turn,
+    /// The gizmo scales the selection.
     Scale,
     /// A click puts the palette's chosen thing on the ground.
     Place,
@@ -149,18 +160,26 @@ enum Edit {
 /// A question in a box.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Dialog {
+    /// Open a scene file.
     Open {
+        /// The path typed so far.
         path: String,
     },
+    /// Save the scene under a new path.
     SaveAs {
+        /// The path typed so far.
         path: String,
     },
+    /// Rename the selection.
     Rename {
+        /// The name typed so far.
         name: String,
     },
     /// Add a component: the names offered and the one chosen.
     Add {
+        /// The component names offered.
         names: Vec<String>,
+        /// The one highlighted.
         chosen: usize,
     },
 }
@@ -176,11 +195,14 @@ enum Drag {
 
 /// The editor: what's selected, how it's being edited, what's been done.
 pub struct Editor {
+    /// The entity being edited.
     pub selected: Option<Entity>,
+    /// What a click or drag in the view does.
     pub tool: Tool,
     /// The camera's orbit; the editor places the camera by it when
     /// `drive_camera` is on.
     pub orbit: Orbit,
+    /// The editor moves the camera (orbit, pan, zoom); off while a game drives it.
     pub drive_camera: bool,
     /// The scene file.
     pub path: Option<PathBuf>,
@@ -188,11 +210,15 @@ pub struct Editor {
     pub dirty: bool,
     /// The hierarchy lists every entity, not only the scene's.
     pub show_all: bool,
+    /// The question asked in a box, if one is open.
     pub dialog: Option<Dialog>,
+    /// The panels' widgets (focus, their state).
     pub ui: Ui,
     /// What can be placed and scattered, and which is chosen.
     pub palette: Vec<PaletteItem>,
+    /// The palette item placed or scattered.
     pub chosen: Option<usize>,
+    /// The terrain and scatter brushes' settings.
     pub brush: Brush,
     rng: Rng,
     dt: f32,
@@ -224,6 +250,7 @@ impl Default for Editor {
 }
 
 impl Editor {
+    /// An editor with nothing selected and nothing to undo.
     pub fn new() -> Self {
         Self {
             selected: None,
@@ -273,6 +300,7 @@ impl Editor {
         self.message = Some((text.into(), 4.0));
     }
 
+    /// The status bar's message, while it shows.
     pub fn message(&self) -> Option<&str> {
         self.message.as_ref().map(|m| m.0.as_str())
     }
@@ -376,6 +404,7 @@ impl Editor {
         }
     }
 
+    /// Undo the last edit (says so if there is none).
     pub fn undo(&mut self, s: &mut Scene) {
         match self.undo.pop() {
             Some(edit) => {
@@ -388,6 +417,7 @@ impl Editor {
         }
     }
 
+    /// Redo the last undone edit.
     pub fn redo(&mut self, s: &mut Scene) {
         match self.redo.pop() {
             Some(edit) => {
@@ -417,6 +447,7 @@ impl Editor {
         }
     }
 
+    /// Remove the component `name` from `e`, undoably.
     pub fn remove_component(&mut self, s: &mut Scene, e: Entity, name: &str) {
         let before = s.registry.inspect_one(s.world, e, name);
         if before.is_some() {
@@ -432,6 +463,7 @@ impl Editor {
         }
     }
 
+    /// Set `e`'s transform, undoably.
     pub fn set_transform(&mut self, s: &mut Scene, e: Entity, t: Transform) {
         if let Some(mut now) = s.world.get_mut::<Transform>(e) {
             let before = *now;
@@ -440,6 +472,7 @@ impl Editor {
         }
     }
 
+    /// Rename `e` (trimmed; empty removes the name), undoably.
     pub fn rename(&mut self, s: &mut Scene, e: Entity, name: &str) {
         let before = s.world.get::<Name>(e).map(|n| n.as_str().to_string());
         let name = name.trim();
@@ -530,6 +563,7 @@ impl Editor {
         }
     }
 
+    /// Save to the scene's file, or ask for a path if it has none.
     pub fn save(&mut self, s: &mut Scene) {
         match self.path.clone() {
             Some(p) => {

@@ -80,15 +80,22 @@ impl Camera2D {
     }
 
     /// Set the zoom target (cells per world unit), keeping the view center.
+    /// (Clamped to [`MIN_ZOOM`]..=[`MAX_ZOOM`]; NaN is ignored.)
     pub fn set_zoom(&mut self, zoom: f32) {
+        if zoom.is_nan() {
+            return;
+        }
         self.target_zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         self.target = self.clamped(self.target, self.target_zoom);
         self.settle();
     }
 
     /// Multiply the zoom by `factor`, keeping the world point under
-    /// `anchor` (a screen cell, e.g. the mouse) in place.
+    /// `anchor` (a screen cell, e.g. the mouse) in place. (NaN is ignored.)
     pub fn zoom_by(&mut self, factor: f32, anchor: Option<Point>) {
+        if factor.is_nan() {
+            return;
+        }
         let new_zoom = (self.target_zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
         if let Some(a) = anchor {
             let world = self.screen_to_world_at(a, self.target, self.target_zoom);

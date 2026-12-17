@@ -800,11 +800,23 @@ Plan:
   - **The book's code is the examples' code.** Each tutorial step is an example (`tutorial1`…`tutorial5`, `tutorial3d`, in `examples/tutorial`). A snippet marked `<!-- from: path -->` must appear in that file, spacing aside (crate doc examples count, without their `//!`). `tests/book.rs` checks every marked snippet, that every chapter in `SUMMARY.md` exists, and that each tutorial step runs headless with keys pressed and draws its `@`.
   - **`ae new <name> [--template grid|3d|walk]`:** a game of your own in a new folder, with a `Cargo.toml` pointing at this engine (optimized in debug builds, plus the `dist` profile `ae pack` uses), the engine's `Cargo.lock`, `src/main.rs` and `assets/`. The templates are the tutorial's own sources (`grid`: Delve finished; `3d`: the lit scene; `walk`: step 2), so they are built and tested with the engine. An ignored test (`cargo test -p ae_cli -- --ignored new_builds`) builds each template as its own project: all three build.
   - **API reference:** every public item of every engine crate has a doc comment (about 1,050 were missing), and each crate has `#![warn(missing_docs)]`, so a new one without docs warns. `cargo doc --workspace --no-deps` is clean.
-  - Not done: doc examples on more items (the crate overviews have them; most items have prose only); `ae_editor`, a library the hollow embeds, still has 66 undocumented public items (`ae_paint` and `ae_cli` are programs).
+  - Not done: doc examples on more items (the crate overviews have them; most items have prose only); `ae_editor`'s 66 undocumented public items were documented in the closing review (`ae_paint` and `ae_cli` are programs).
 - **Closing phase: the full code review again, from start to end.** After the optimizing, multithreading and packaging, before calling the engine shipped, the whole project is read once more, the same way and with the same checklist as the opening review.
   - This time with special care for what M12 itself changed: fast paths that must give the same result as the slow ones (tested side by side), threads and shared data, budgets and fallbacks, and platform code paths (Windows, macOS, the web build) that the dev machine doesn't run.
   - The opening review's findings are re-checked as fixed.
   - **Done when:** `REVIEW.md` has a second pass marked complete for every crate, with no open bug; and every example runs on each platform it ships for.
+  - [x] **Second pass done (2026-12-17)**, recorded in `REVIEW.md`.
+    - **Found and fixed:** 5 bugs, each with a test:
+      - three image loaders that couldn't load in the browser;
+      - `DynamicScale` ignoring limits set after it started;
+      - stale letters when pipelining was switched back on;
+      - a NaN zoom panicking;
+      - tiny drunkard maps.
+    - **Also fixed:** web errors show on the page, not only in the console; a script call that panics can't leave the world lent; `ae_editor` is fully documented.
+    - **New tests:** `tests/edges.rs` (degenerate input across the crates) and `tests/web_files.rs` (every loader reads through `ae_core::files`).
+    - **Runs:** all 21 examples on Linux, all 20 windowed ones as Windows builds under Wine (3D included) plus a packaged `.zip`, and the six 2D ones in the browser.
+    - **Not met:** macOS is only type-checked, not run (no Mac here). That waits for CI or a Mac.
+    - **Open risks found for platforms:** the Windows console window; `zip` for `--archive` on Windows; a hidden window under X11 slows the loop to about 1 frame a second.
 
 **M13: Beyond** (pick by need after the slice ships)
 - Rendering: screen-space ambient occlusion, volumetric light and god rays expressed in glyphs, water with reflections, GPU particles (fireflies, rain, embers by the thousand), glyph transitions (dissolve, scramble, typewriter).

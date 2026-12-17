@@ -38,6 +38,7 @@ fn tree(world: &World, roots: &[Entity]) -> Vec<Entity> {
 }
 
 impl Editor {
+    /// The game is playing in the editor (the scene is restored at stop).
     pub fn playing(&self) -> bool {
         self.play.is_some()
     }
@@ -186,6 +187,7 @@ impl Editor {
         true
     }
 
+    /// How far into the previewed camera track the view is (seconds), while one plays.
     pub fn preview_time(&self) -> Option<f32> {
         self.preview.map(|p| p.1)
     }

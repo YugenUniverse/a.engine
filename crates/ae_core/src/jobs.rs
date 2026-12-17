@@ -3,8 +3,9 @@
 //!
 //! With the `parallel` feature (which `aengine` turns on by default) these
 //! run on a shared thread pool; without it, or in the browser, they run
-//! one after another on the calling thread, with the same results. Each function keeps the order of its items wherever order
-//! shows in the result.
+//! one after another on the calling thread, with the same results. Each
+//! function keeps the order of its items wherever order shows in the
+//! result.
 //!
 //! ```
 //! use ae_core::jobs;

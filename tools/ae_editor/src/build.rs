@@ -15,11 +15,14 @@ use crate::{Edit, Editor, InScene, Layout, Scene, Tool, children, gizmo, parent_
 
 /// Something the palette offers: placed with a click, or scattered.
 pub struct PaletteItem {
+    /// The name shown in the palette.
     pub name: String,
+    /// What gets placed.
     pub prefab: Prefab,
 }
 
 impl PaletteItem {
+    /// A palette item: `prefab`, shown as `name`.
     pub fn new(name: impl Into<String>, prefab: Prefab) -> Self {
         Self { name: name.into(), prefab }
     }
@@ -28,15 +31,21 @@ impl PaletteItem {
 /// What the sculpt brush does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sculpt {
+    /// Raise the ground.
     Raise,
+    /// Lower the ground.
     Lower,
+    /// Even out bumps.
     Smooth,
+    /// Bring the ground to the height where the stroke began.
     Flatten,
 }
 
 impl Sculpt {
+    /// Every sculpt, in the order the editor cycles them.
     pub const ALL: [Sculpt; 4] = [Sculpt::Raise, Sculpt::Lower, Sculpt::Smooth, Sculpt::Flatten];
 
+    /// Its name in the editor.
     pub fn name(self) -> &'static str {
         match self {
             Sculpt::Raise => "raise",
@@ -54,6 +63,7 @@ pub struct Brush {
     pub radius: f32,
     /// 0–1: how fast it works.
     pub strength: f32,
+    /// What the sculpt brush does.
     pub sculpt: Sculpt,
     /// The ground layer painted (0–3).
     pub layer: usize,

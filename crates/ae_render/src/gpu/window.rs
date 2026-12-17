@@ -751,8 +751,29 @@ pub fn run_web(opts: WindowOptions, frame: impl FnMut(&mut dyn Backend) -> bool 
     Ok(())
 }
 
-/// Report an error where the user can see it: the browser's console.
+/// Report an error where the user can see it: the browser's console, and
+/// on the page (or a player sees only a black page: a GPU that can't
+/// start, a panic).
 #[cfg(target_arch = "wasm32")]
 pub fn log_error(e: &str) {
     web_sys::console::error_1(&format!("a.engine: {e}").into());
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
+    let note = match doc.get_element_by_id("ae-error") {
+        Some(n) => n,
+        None => {
+            let Ok(n) = doc.create_element("pre") else { return };
+            n.set_id("ae-error");
+            let _ = n.set_attribute(
+                "style",
+                "position:fixed;left:0;right:0;bottom:0;margin:0;padding:8px 12px;max-height:40vh;\
+                 overflow:auto;background:#200;color:#f99;font:13px monospace;white-space:pre-wrap;z-index:9",
+            );
+            if let Some(body) = doc.body() {
+                let _ = body.append_child(&n);
+            }
+            n
+        }
+    };
+    let old = note.text_content().unwrap_or_default();
+    note.set_text_content(Some(&format!("{old}{}error: {e}", if old.is_empty() { "" } else { "\n" })));
 }

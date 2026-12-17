@@ -8,17 +8,22 @@ use crate::{Dialog, EditInput, Editor, Scene, Tool, gizmo, hierarchy, inspector}
 /// Where everything goes on a screen of a given size.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
+    /// The toolbar along the top.
     pub top: Rect,
+    /// The list of entities, on the left.
     pub hierarchy: Rect,
     /// Under the hierarchy: what can be placed.
     pub palette: Rect,
+    /// The selection's components, on the right.
     pub inspector: Rect,
     /// The 3D view between the panels.
     pub view: Rect,
+    /// The status line along the bottom.
     pub status: Rect,
 }
 
 impl Layout {
+    /// The layout of a screen `size` cells big (at least 40×12).
     pub fn new(size: Point) -> Self {
         let (w, h) = (size.x.max(40), size.y.max(12));
         let mut left = (w / 5).clamp(18, 30);

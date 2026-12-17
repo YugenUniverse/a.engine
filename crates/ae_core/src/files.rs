@@ -31,7 +31,7 @@ pub fn exists(path: impl AsRef<Path>) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     return path.as_ref().is_file();
     #[cfg(target_arch = "wasm32")]
-    return web::read(path.as_ref()).is_ok();
+    return web::has(path.as_ref());
 }
 
 /// The key a path has in the page's table: `/` separators, no `./`,
@@ -61,16 +61,24 @@ mod web {
 
     /// `globalThis.__ae_files`: a `Map` from path to `Uint8Array`, which
     /// the page fills before the game starts.
+    fn files() -> Option<Map> {
+        Reflect::get(&js_sys::global(), &"__ae_files".into()).ok()?.dyn_into().ok()
+    }
+
     pub(super) fn read(path: &Path) -> io::Result<Vec<u8>> {
         let key = super::normalize(path);
         let missing = || io::Error::new(io::ErrorKind::NotFound, format!("{key}: not among the page's files"));
-        let files = Reflect::get(&js_sys::global(), &"__ae_files".into()).map_err(|_| missing())?;
-        let files: Map = files.dyn_into().map_err(|_| missing())?;
+        let files = files().ok_or_else(missing)?;
         let bytes = files.get(&key.as_str().into());
         if bytes.is_undefined() {
             return Err(missing());
         }
         Ok(Uint8Array::new(&bytes).to_vec())
+    }
+
+    /// Whether the page has the file (without copying it out).
+    pub(super) fn has(path: &Path) -> bool {
+        files().is_some_and(|f| f.has(&super::normalize(path).as_str().into()))
     }
 }
 
