@@ -7,7 +7,9 @@ use crate::fov;
 /// A point light.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Light {
+    /// Where the light is.
     pub pos: Point,
+    /// Its colour at the centre (alpha is ignored).
     pub color: Rgba,
     /// Reach in cells.
     pub radius: f32,
@@ -16,6 +18,7 @@ pub struct Light {
 }
 
 impl Light {
+    /// A light at full intensity.
     pub fn new(pos: Point, color: Rgba, radius: f32) -> Self {
         Self { pos, color, radius, intensity: 1.0 }
     }
@@ -29,6 +32,7 @@ pub struct LightMap {
 }
 
 impl LightMap {
+    /// A dark map of `w`×`h` cells.
     pub fn new(w: i32, h: i32) -> Self {
         Self { light: Array2D::new(w, h, [0.0; 3]), ambient: [0.0; 3] }
     }
@@ -70,6 +74,7 @@ impl LightMap {
         );
     }
 
+    /// The light at `p` as linear RGB (0 off the map); can exceed 1 where lights overlap.
     pub fn get(&self, p: Point) -> [f32; 3] {
         self.light.get(p).copied().unwrap_or(self.ambient)
     }

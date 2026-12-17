@@ -28,14 +28,19 @@ fn ease(dt: f32, lag: f32) -> f32 {
 pub struct Isometric {
     /// The looked-at point now, and where it glides to (see `track`).
     pub target: Vec3,
+    /// See `target`.
     pub goal: Vec3,
     /// Seconds to close most (63%) of the gap to the goal.
     pub lag: f32,
     /// World units shown top to bottom, now and the goal (see `zoom_by`).
     pub height: f32,
+    /// See `height`.
     pub goal_height: f32,
+    /// Seconds to close most of the gap to `goal_height`.
     pub zoom_lag: f32,
+    /// The least `height` zooms to.
     pub min_height: f32,
+    /// The most `height` zooms to.
     pub max_height: f32,
     /// Looking down (negative radians): true isometric is -35.26°, the
     /// 2:1 pixel-art look -26.57°, a steeper 3/4 view about -50°.
@@ -44,6 +49,7 @@ pub struct Isometric {
     pub quarter: i32,
     /// The turn now (radians), gliding to the quarter's.
     pub yaw: f32,
+    /// Seconds to close most of a turn.
     pub turn_lag: f32,
     /// How far back from the target the camera sits, beyond its height
     /// (see [`back`](Isometric::back)). Orthographic: the picture is the
@@ -94,6 +100,7 @@ impl Isometric {
         self.quarter.rem_euclid(4) as usize
     }
 
+    /// Glides toward looking at `at`.
     pub fn track(&mut self, at: Vec3) {
         self.goal = at;
     }
@@ -110,6 +117,7 @@ impl Isometric {
         self.yaw = Self::quarter_yaw(self.quarter);
     }
 
+    /// Moves the glides on by `dt` seconds.
     pub fn update(&mut self, dt: f32) {
         self.target += (self.goal - self.target) * ease(dt, self.lag);
         let (h, g) = (self.height.max(1e-4).ln(), self.goal_height.max(1e-4).ln());
@@ -141,6 +149,7 @@ impl Isometric {
         cam.far = self.back() * 2.0 + self.height * 4.0;
     }
 
+    /// Places `cam` (orthographic, from above at `pitch`).
     pub fn apply(&self, cam: &mut Camera3D) {
         self.place(cam, self.target);
     }
@@ -171,19 +180,25 @@ const DIP_SPRING: f32 = 12.0;
 /// [`ground_axes`](FirstPerson::ground_axes).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FirstPerson {
+    /// Where the feet are.
     pub feet: Vec3,
+    /// Turned around +Y (radians).
     pub yaw: f32,
+    /// Looking up (+) or down (radians).
     pub pitch: f32,
     /// Looking up and down at most (radians).
     pub max_pitch: f32,
     /// Eye height standing and crouching (metres above the feet).
     pub eye: f32,
+    /// See `eye`.
     pub crouch_eye: f32,
+    /// Crouching now (the eye glides down).
     pub crouching: bool,
     /// Seconds to most of the way between standing and crouching.
     pub crouch_lag: f32,
     /// Head bob: up and down (metres) and side to side.
     pub bob: f32,
+    /// See `bob`.
     pub sway: f32,
     /// Metres walked per step.
     pub step: f32,
@@ -191,6 +206,7 @@ pub struct FirstPerson {
     pub full_bob_speed: f32,
     /// Landing: metres of dip per metre per second of fall, and the most.
     pub landing: f32,
+    /// See `landing`.
     pub max_dip: f32,
     eye_now: f32,
     /// Steps walked (whole steps are feet coming down).
@@ -227,6 +243,7 @@ impl Default for FirstPerson {
 }
 
 impl FirstPerson {
+    /// Standing at `feet`, facing `yaw`.
     pub fn new(feet: Vec3, yaw: f32) -> Self {
         Self { feet, yaw, ..Self::default() }
     }
@@ -282,6 +299,7 @@ impl FirstPerson {
         self.feet + Vec3::Y * (self.eye_now + down + self.dip) + self.ground_axes().0 * side
     }
 
+    /// Places `cam` at the eye.
     pub fn apply(&self, cam: &mut Camera3D) {
         cam.position = self.eye_position();
         cam.yaw = self.yaw;
@@ -296,11 +314,13 @@ impl FirstPerson {
 pub struct ShotKey {
     /// Seconds from the path's start.
     pub time: f32,
+    /// Where the camera is.
     pub position: Vec3,
     /// The point looked at.
     pub target: Vec3,
     /// Vertical field of view (radians).
     pub fov_y: f32,
+    /// Tilt (radians).
     pub roll: f32,
 }
 
@@ -315,6 +335,7 @@ pub struct CameraPath {
 }
 
 impl CameraPath {
+    /// No keys.
     pub fn new() -> Self {
         Self::default()
     }
@@ -372,6 +393,7 @@ impl CameraPath {
         self
     }
 
+    /// The keys, in time order.
     pub fn keys(&self) -> &[ShotKey] {
         &self.keys
     }
@@ -688,6 +710,7 @@ mod tests {
 /// picture flattens into the isometric view, with no visible step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraBlend {
+    /// Seconds from one camera to the other.
     pub duration: f32,
     from: Option<Camera3D>,
     t: f32,

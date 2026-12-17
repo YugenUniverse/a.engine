@@ -6,6 +6,8 @@
 //! - [`Rig`]: rigged models made in code, with clips written as functions.
 //! - [`Humanoid`]: a ready robed figure made with it (idle, walk, run).
 
+#![warn(missing_docs)]
+
 pub mod anim;
 pub mod assets;
 pub mod humanoid;

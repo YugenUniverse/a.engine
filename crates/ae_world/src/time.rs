@@ -13,6 +13,7 @@ use bevy_ecs::prelude::*;
 pub struct Time {
     /// Game seconds per real second (0.5 = slow motion).
     pub scale: f32,
+    /// Stopped: no fixed steps, zero deltas.
     pub paused: bool,
     /// Seconds per fixed step (default 1/60).
     pub fixed_step: f32,
@@ -37,6 +38,7 @@ impl Default for Time {
 }
 
 impl Time {
+    /// A clock with fixed steps of `fixed_step` seconds.
     pub fn new(fixed_step: f32) -> Self {
         Self {
             scale: 1.0,
@@ -118,6 +120,7 @@ impl Time {
         self.alpha
     }
 
+    /// Frames since the start.
     pub fn frame(&self) -> u64 {
         self.frame
     }
@@ -127,6 +130,7 @@ impl Time {
         self.ticks
     }
 
+    /// Whether a fixed step is running now.
     pub fn in_fixed(&self) -> bool {
         self.in_fixed
     }

@@ -30,7 +30,9 @@ pub use window::{log_error, run_web};
 /// output can be drawn into the window without leaving the GPU.
 #[derive(Clone, Debug)]
 pub struct GpuContext {
+    /// The device, for making buffers, textures and pipelines.
     pub device: wgpu::Device,
+    /// The queue, for submitting work and writing buffers.
     pub queue: wgpu::Queue,
     /// Adapter name and graphics API, for logs.
     pub adapter: String,
@@ -44,7 +46,9 @@ pub struct GpuContext {
 /// `Backend::layer_px` reports for pixel-exact output.
 #[derive(Clone, Debug)]
 pub struct Layer {
+    /// The texture to draw.
     pub view: wgpu::TextureView,
+    /// Its size in pixels.
     pub size: (u32, u32),
     /// Unique per texture: lets the window notice a new texture cheaply.
     pub id: u64,
@@ -92,10 +96,12 @@ pub struct PostFx {
 }
 
 impl PostFx {
+    /// No effect at all.
     pub const NONE: PostFx = PostFx { scanlines: 0.0, curvature: 0.0, vignette: 0.0 };
     /// A tasteful CRT look.
     pub const CRT: PostFx = PostFx { scanlines: 0.5, curvature: 0.35, vignette: 0.6 };
 
+    /// Whether every effect is off (the pass is skipped).
     pub fn is_none(&self) -> bool {
         *self == PostFx::NONE
     }
@@ -104,9 +110,13 @@ impl PostFx {
 /// Where the grid lands in the target, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewport {
+    /// Left edge.
     pub x: f32,
+    /// Top edge.
     pub y: f32,
+    /// Width.
     pub w: f32,
+    /// Height.
     pub h: f32,
 }
 

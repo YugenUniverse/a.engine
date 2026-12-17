@@ -38,7 +38,9 @@ use crate::render::MeshDraw;
 /// `within` of the focus get `div` quads a side.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChunkLod {
+    /// Up to this far from the focus.
     pub within: f32,
+    /// Quads a side.
     pub div: u32,
 }
 
@@ -46,6 +48,7 @@ pub struct ChunkLod {
 /// `key * size` to `(key + 1) * size` in x and z).
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerrainChunk {
+    /// Which chunk.
     pub key: IVec2,
     /// Index into the stream's `lods`.
     pub lod: usize,
@@ -100,22 +103,27 @@ struct Chunk {
 /// What the stream did this frame and holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StreamStats {
+    /// Chunks loaded.
     pub loaded: usize,
     /// Being built on the workers.
     pub building: usize,
     /// Uploaded this frame.
     pub uploaded: usize,
+    /// Unloaded this frame.
     pub unloaded: usize,
+    /// Chunks with their things (trees, rocks) placed.
     pub populated: usize,
 }
 
 /// See the module.
 pub struct TerrainStream {
+    /// World units a chunk side.
     pub chunk_size: f32,
     /// Fine to coarse; past the last `within`, chunks are unloaded.
     pub lods: Vec<ChunkLod>,
     /// How far skirts hang below chunk edges.
     pub skirt: f32,
+    /// How the ground is drawn.
     pub material: Material,
     /// Chunks uploaded per frame at most (each costs a buffer upload).
     pub uploads_per_frame: usize,
@@ -209,6 +217,7 @@ impl TerrainStream {
         self
     }
 
+    /// The heights it builds from.
     pub fn field(&self) -> &Arc<dyn HeightField> {
         &self.field
     }

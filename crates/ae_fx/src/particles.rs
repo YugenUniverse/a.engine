@@ -144,16 +144,20 @@ impl Default for Particles {
 }
 
 impl Particles {
+    /// No particles.
     pub fn new() -> Self {
         Self { list: Vec::new(), aspect: 1.0 }
     }
 
+    /// Particles alive.
     pub fn len(&self) -> usize {
         self.list.len()
     }
+    /// No particles alive.
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
     }
+    /// Removes every particle.
     pub fn clear(&mut self) {
         self.list.clear();
     }
@@ -174,6 +178,7 @@ impl Particles {
         }
     }
 
+    /// Moves, ages and fades the particles by `dt` seconds; the dead ones go.
     pub fn update(&mut self, dt: f32) {
         let aspect = self.aspect;
         for p in &mut self.list {

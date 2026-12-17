@@ -18,7 +18,9 @@ pub struct Senses {
     /// Within this it notices things all round, unseen or not (m): what
     /// brushes past it.
     pub near: f32,
+    /// Eye height above its `Transform` (m): where sight starts.
     pub eye: f32,
+    /// Where it looks, in the world (zero: where its `Transform` faces).
     pub look: Vec3,
     /// How long it remembers what it no longer sees or hears (s).
     pub memory: f32,
@@ -44,6 +46,7 @@ impl Default for Senses {
 /// `Transform` (what sight aims at).
 #[derive(Component, Clone, Copy, Debug)]
 pub struct Noticeable {
+    /// Its middle above its `Transform` (m).
     pub height: f32,
 }
 
@@ -57,7 +60,9 @@ impl Default for Noticeable {
 /// hearing). Send it as a message (`Messages<Noise>`).
 #[derive(Message, Clone, Copy, Debug)]
 pub struct Noise {
+    /// Where it was made.
     pub at: Vec3,
+    /// How far it carries (m) to a creature of hearing 1.
     pub loudness: f32,
     /// Who made it (heard as them; `None`: a sound with no one behind it).
     pub source: Option<Entity>,
@@ -81,6 +86,7 @@ pub struct Sighting {
 /// What a creature knows (kept up by [`add_perception`]).
 #[derive(Component, Clone, Debug, Default)]
 pub struct Perception {
+    /// What it has seen or heard and still remembers.
     pub known: Vec<Sighting>,
 }
 

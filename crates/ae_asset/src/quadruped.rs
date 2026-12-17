@@ -37,16 +37,22 @@ pub struct Quadruped {
     pub girth: f32,
     /// Snout length, in lengths.
     pub snout: f32,
+    /// Ear shape.
     pub ears: Ears,
     /// Tail length, in lengths, and its thickness at the root.
     pub tail: f32,
+    /// See `tail`.
     pub tail_girth: f32,
     /// Back and sides; the underside; bare skin (nose, ears, paws, and the
     /// tail when `bare_tail`); eyes.
     pub fur: Vec3,
+    /// See `fur`.
     pub belly: Vec3,
+    /// See `fur`.
     pub skin: Vec3,
+    /// See `fur`.
     pub eyes: Vec3,
+    /// A tail of bare skin (a rat's).
     pub bare_tail: bool,
 }
 

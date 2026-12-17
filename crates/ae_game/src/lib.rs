@@ -13,6 +13,8 @@
 //! A world's entities go into a save through `ae_world`'s scene registry
 //! (`SceneRegistry::save` gives RON text: keep it in the save's data).
 
+#![warn(missing_docs)]
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -29,6 +31,7 @@ pub struct Stack<S> {
 }
 
 impl<S: PartialEq> Stack<S> {
+    /// A stack holding only `first`.
     pub fn new(first: S) -> Self {
         Self { states: vec![first] }
     }
@@ -38,6 +41,7 @@ impl<S: PartialEq> Stack<S> {
         self.states.last().unwrap()
     }
 
+    /// The state on top, to change.
     pub fn top_mut(&mut self) -> &mut S {
         self.states.last_mut().unwrap()
     }
@@ -47,6 +51,7 @@ impl<S: PartialEq> Stack<S> {
         self.states.len().checked_sub(2).map(|i| &self.states[i])
     }
 
+    /// Whether `s` is on top.
     pub fn is(&self, s: &S) -> bool {
         self.top() == s
     }
@@ -56,6 +61,7 @@ impl<S: PartialEq> Stack<S> {
         self.states.contains(s)
     }
 
+    /// Puts `s` on top (a menu over the play).
     pub fn push(&mut self, s: S) {
         self.states.push(s);
     }
@@ -76,14 +82,17 @@ impl<S: PartialEq> Stack<S> {
         self.states.push(s);
     }
 
+    /// How many states are stacked.
     pub fn len(&self) -> usize {
         self.states.len()
     }
 
+    /// Always false: the last state is never popped.
     pub fn is_empty(&self) -> bool {
         false
     }
 
+    /// The states, bottom first.
     pub fn iter(&self) -> impl Iterator<Item = &S> {
         self.states.iter()
     }
@@ -94,12 +103,15 @@ impl<S: PartialEq> Stack<S> {
 /// Something kept on disk that didn't read or write.
 #[derive(Debug)]
 pub enum StoreError {
+    /// The disk said no.
     Io(std::io::Error),
     /// Not what was expected inside.
     Format(String),
     /// From a newer version of the game than this one.
     TooNew {
+        /// The version in the file.
         found: u32,
+        /// The newest this game reads.
         max: u32,
     },
     /// No folder to keep things in (no home), or a store made not to keep.
@@ -141,10 +153,13 @@ struct SaveFile<T> {
 /// What a save slot holds, without reading its data.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveInfo {
+    /// The slot it was saved in.
     pub slot: String,
+    /// The save version it was written with.
     pub version: u32,
     /// Seconds since 1970.
     pub saved: u64,
+    /// The text given when saving ("Depth 3, 12 turns").
     pub summary: String,
 }
 
@@ -222,10 +237,12 @@ impl Store {
         Self { config: None, saves: None, version }
     }
 
+    /// The settings folder, if there is one.
     pub fn config_dir(&self) -> Option<&Path> {
         self.config.as_deref()
     }
 
+    /// The saves folder, if there is one.
     pub fn saves_dir(&self) -> Option<&Path> {
         self.saves.as_deref()
     }
@@ -242,12 +259,14 @@ impl Store {
         self.try_load_settings(name).unwrap_or_default()
     }
 
+    /// Like `load_settings`, but says why it failed instead of giving the default.
     pub fn try_load_settings<T: DeserializeOwned>(&self, name: &str) -> Result<T, StoreError> {
         let path = self.config_file(&format!("{name}.ron")).ok_or(StoreError::Nowhere)?;
         let text = ae_core::files::read_to_string(path)?;
         ron::from_str(&text).map_err(|e| StoreError::Format(e.to_string()))
     }
 
+    /// Writes settings as `<name>.ron` in the config folder.
     pub fn save_settings<T: Serialize>(&self, name: &str, settings: &T) -> Result<(), StoreError> {
         let path = self.config_file(&format!("{name}.ron")).ok_or(StoreError::Nowhere)?;
         let text = ron::ser::to_string_pretty(settings, pretty()).map_err(|e| StoreError::Format(e.to_string()))?;
@@ -327,6 +346,7 @@ impl Store {
         out
     }
 
+    /// Removes a save (an error if there is none).
     pub fn delete(&self, slot: &str) -> Result<(), StoreError> {
         std::fs::remove_file(self.slot_file(slot)?)?;
         Ok(())
@@ -340,6 +360,7 @@ pub struct SaveData {
 }
 
 impl SaveData {
+    /// The save's data, as the type that version wrote.
     pub fn read<T: DeserializeOwned>(&self) -> Result<T, StoreError> {
         let f: SaveFile<T> = ron::from_str(&self.text).map_err(|e| StoreError::Format(e.to_string()))?;
         Ok(f.data)
@@ -358,6 +379,7 @@ pub struct Strings {
 }
 
 impl Strings {
+    /// No languages yet: `get` gives keys back.
     pub fn new() -> Self {
         Self::default()
     }

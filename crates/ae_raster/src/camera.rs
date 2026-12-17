@@ -11,19 +11,28 @@ use glam::{Mat4, Vec2, Vec3, Vec4Swizzles};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Projection {
     /// Vertical field of view in radians.
-    Perspective { fov_y: f32 },
+    Perspective {
+        /// Edge to edge, top to bottom (radians).
+        fov_y: f32,
+    },
     /// Visible height in world units.
-    Orthographic { height: f32 },
+    Orthographic {
+        /// World units, top to bottom.
+        height: f32,
+    },
 }
 
 /// A ray in world space (`dir` is normalized).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ray {
+    /// Where it starts.
     pub origin: Vec3,
+    /// Where it goes (unit length).
     pub dir: Vec3,
 }
 
 impl Ray {
+    /// The point `t` along it.
     pub fn at(&self, t: f32) -> Vec3 {
         self.origin + self.dir * t
     }
@@ -55,7 +64,9 @@ impl Ray {
 const MAX_PITCH: f32 = 89.0 * std::f32::consts::PI / 180.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+/// A 3D camera: where it is, how it is turned, and its lens. Rigs (`Orbit`, `Follow`, `FlyCam`, `FirstPerson`, `Isometric`, `CameraPath`) set one each frame.
 pub struct Camera3D {
+    /// Where it is.
     pub position: Vec3,
     /// Turn around +Y in radians; positive turns right.
     pub yaw: f32,
@@ -66,8 +77,11 @@ pub struct Camera3D {
     /// banking flight, a dutch angle). Camera-facing glyph sprites stay
     /// upright in the world (they lean with the picture).
     pub roll: f32,
+    /// Its lens.
     pub projection: Projection,
+    /// Nothing nearer than this is drawn.
     pub near: f32,
+    /// Nothing farther than this is drawn.
     pub far: f32,
 }
 
@@ -97,6 +111,7 @@ impl Camera3D {
         c
     }
 
+    /// Where it looks (unit length).
     pub fn forward(&self) -> Vec3 {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.clamp(-MAX_PITCH, MAX_PITCH).sin_cos();
@@ -188,6 +203,7 @@ impl Camera3D {
         };
     }
 
+    /// The world-to-camera matrix.
     pub fn view(&self) -> Mat4 {
         glam::camera::rh::view::look_to_mat4(self.position, self.forward(), self.up())
     }
@@ -221,6 +237,7 @@ impl Camera3D {
         }
     }
 
+    /// Projection times view, for a picture `aspect` wide per unit high.
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
         self.projection(aspect) * self.view()
     }
@@ -245,11 +262,17 @@ impl Camera3D {
 /// [`Orbit::apply`] to place a camera.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Orbit {
+    /// The point it circles.
     pub target: Vec3,
+    /// How far from it.
     pub distance: f32,
+    /// Turned around it (radians).
     pub yaw: f32,
+    /// The camera's pitch (radians; below 0 looks down from above).
     pub pitch: f32,
+    /// The nearest `zoom` brings it.
     pub min_distance: f32,
+    /// The farthest `zoom` takes it.
     pub max_distance: f32,
 }
 
@@ -260,6 +283,7 @@ impl Default for Orbit {
 }
 
 impl Orbit {
+    /// Turns it (radians), the pitch kept short of straight up or down.
     pub fn rotate(&mut self, dyaw: f32, dpitch: f32) {
         self.yaw += dyaw;
         self.pitch = (self.pitch + dpitch).clamp(-MAX_PITCH, MAX_PITCH);
@@ -275,6 +299,7 @@ impl Orbit {
         self.target += cam.right() * dx + cam.up() * dy;
     }
 
+    /// Places `cam` on the orbit, looking at the target.
     pub fn apply(&self, cam: &mut Camera3D) {
         cam.yaw = self.yaw;
         cam.pitch = self.pitch;
@@ -288,12 +313,17 @@ impl Orbit {
 /// mouse motion, then [`FlyCam::apply`] to place a camera.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FlyCam {
+    /// Where it is.
     pub position: Vec3,
+    /// Turned around +Y (radians).
     pub yaw: f32,
+    /// Looking up (+) or down (radians).
     pub pitch: f32,
     /// Metres per second.
     pub speed: f32,
+    /// The slowest `speed` goes.
     pub min_speed: f32,
+    /// The fastest `speed` goes.
     pub max_speed: f32,
     /// Current velocity (eases toward the input, so starts and stops glide).
     pub velocity: Vec3,
@@ -322,6 +352,7 @@ impl FlyCam {
         Self { position: cam.position, yaw: cam.yaw, pitch: cam.pitch, ..Self::default() }
     }
 
+    /// Turns it (radians).
     pub fn rotate(&mut self, dyaw: f32, dpitch: f32) {
         self.yaw += dyaw;
         self.pitch = (self.pitch + dpitch).clamp(-MAX_PITCH, MAX_PITCH);
@@ -345,6 +376,7 @@ impl FlyCam {
         self.position += self.velocity * dt.max(0.0);
     }
 
+    /// Places `cam` where it is, looking where it looks.
     pub fn apply(&self, cam: &mut Camera3D) {
         cam.position = self.position;
         cam.yaw = self.yaw;
@@ -364,6 +396,7 @@ impl FlyCam {
 /// subject's heading while it moves.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Follow {
+    /// The orbit around the subject (turn it by hand freely).
     pub orbit: Orbit,
     /// Where the subject is (set by `track`): the orbit's target eases here.
     pub goal: Vec3,
@@ -403,6 +436,7 @@ pub struct Follow {
 }
 
 impl Follow {
+    /// Following from `orbit`.
     pub fn new(orbit: Orbit) -> Self {
         Self {
             goal: orbit.target,
@@ -525,6 +559,7 @@ impl Follow {
         self.orbit.distance.min(self.clear)
     }
 
+    /// Places `cam` (see `Orbit::apply`).
     pub fn apply(&self, cam: &mut Camera3D) {
         Orbit { distance: self.distance(), ..self.orbit }.apply(cam);
     }

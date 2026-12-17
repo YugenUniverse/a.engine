@@ -58,22 +58,27 @@ pub trait Tile: Copy + Send + Sync + 'static {
 /// `ResMut` and vision and light follow.
 #[derive(Resource, Clone, Debug)]
 pub struct GridMap<T: Tile> {
+    /// The tiles, row by row.
     pub tiles: Array2D<T>,
 }
 
 impl<T: Tile> GridMap<T> {
+    /// A map of these tiles.
     pub fn new(tiles: Array2D<T>) -> Self {
         Self { tiles }
     }
 
+    /// Width and height in tiles.
     pub fn size(&self) -> Point {
         self.tiles.size()
     }
 
+    /// The tile at `p` (`None` outside).
     pub fn get(&self, p: Point) -> Option<T> {
         self.tiles.get(p).copied()
     }
 
+    /// Changes the tile at `p` (nothing outside).
     pub fn set(&mut self, p: Point, t: T) {
         self.tiles.set(p, t);
     }
@@ -83,6 +88,7 @@ impl<T: Tile> GridMap<T> {
         self.tiles.get(p).is_none_or(|t| t.opaque())
     }
 
+    /// Whether one can stand at `p` (outside: no).
     pub fn walkable(&self, p: Point) -> bool {
         self.tiles.get(p).is_some_and(|t| t.walkable())
     }
@@ -110,22 +116,29 @@ impl From<GridPos> for (i32, i32) {
 #[derive(Component, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "GlyphFile", into = "GlyphFile")]
 pub struct GridGlyph {
+    /// The character.
     pub glyph: char,
+    /// Its colour.
     pub fg: Rgba,
+    /// Its background (`None`: the tile's).
     pub bg: Option<Rgba>,
+    /// Drawn over lower `z` in the same cell.
     pub z: i32,
 }
 
 impl GridGlyph {
+    /// A glyph over the tile's background, at z 0.
     pub fn new(glyph: char, fg: Rgba) -> Self {
         Self { glyph, fg, bg: None, z: 0 }
     }
 
+    /// The same, with its own background.
     pub fn bg(mut self, bg: Rgba) -> Self {
         self.bg = Some(bg);
         self
     }
 
+    /// The same, at this `z`.
     pub fn z(mut self, z: i32) -> Self {
         self.z = z;
         self
@@ -188,6 +201,7 @@ pub struct BlocksSight;
 /// seen (fog of war). Recomputed when it moves or the map changes.
 #[derive(Component, Clone, Debug, Serialize, Deserialize)]
 pub struct Viewer {
+    /// How far it sees (cells).
     pub radius: i32,
     #[serde(skip)]
     fov: Option<Fov>,
@@ -196,6 +210,7 @@ pub struct Viewer {
 }
 
 impl Viewer {
+    /// Sees `radius` cells, nothing yet.
     pub fn new(radius: i32) -> Self {
         Self { radius, fov: None, stale: true }
     }
@@ -227,22 +242,29 @@ impl Viewer {
 #[derive(Component, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "LightFile", into = "LightFile")]
 pub struct GridLight {
+    /// Its colour at the centre.
     pub color: Rgba,
+    /// Its reach (cells).
     pub radius: f32,
+    /// Brightness (1 = its colour at the centre).
     pub intensity: f32,
+    /// How much the radius wobbles (0 = steady).
     pub flicker: f32,
 }
 
 impl GridLight {
+    /// A steady light at full intensity.
     pub fn new(color: Rgba, radius: f32) -> Self {
         Self { color, radius, intensity: 1.0, flicker: 0.0 }
     }
 
+    /// The same, this bright.
     pub fn intensity(mut self, i: f32) -> Self {
         self.intensity = i;
         self
     }
 
+    /// The same, flickering this much.
     pub fn flicker(mut self, f: f32) -> Self {
         self.flicker = f;
         self
@@ -290,6 +312,7 @@ pub struct GridLighting {
 }
 
 impl GridLighting {
+    /// Lighting with `ambient` everywhere, over the whole map.
     pub fn new(ambient: Rgba) -> Self {
         Self { ambient, area: None, map: LightMap::new(0, 0), size: Point::default() }
     }
@@ -336,10 +359,12 @@ impl GridIndex {
         self.at(p).iter().any(|e| self.at[e].2)
     }
 
+    /// Entities indexed.
     pub fn len(&self) -> usize {
         self.at.len()
     }
 
+    /// No entities indexed.
     pub fn is_empty(&self) -> bool {
         self.at.is_empty()
     }
@@ -384,15 +409,19 @@ pub fn passable<T: Tile>(map: &GridMap<T>, index: &GridIndex, p: Point) -> bool 
 /// [`draw_grid`] and advanced by `Sim`.
 #[derive(Resource)]
 pub struct GridParticles {
+    /// The particles.
     pub particles: Particles,
+    /// Where their randomness comes from.
     pub rng: Rng,
 }
 
 impl GridParticles {
+    /// No particles; randomness from `seed`.
     pub fn new(seed: u64) -> Self {
         Self { particles: Particles::new(), rng: Rng::new(seed) }
     }
 
+    /// `count` particles of `spec` at tile `at`.
     pub fn burst(&mut self, at: Point, count: usize, spec: &ae_fx::ParticleSpec) {
         self.particles.burst(at, count, spec, &mut self.rng);
     }
@@ -405,13 +434,16 @@ impl GridParticles {
 /// game seen in 3D moves smoothly while its rules stay on cells).
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct GridSpace {
+    /// World units a cell.
     pub cell: f32,
+    /// The world position of cell (0, 0)'s corner.
     pub origin: Vec3,
     /// How fast a step glides to the new cell (per second; 0 = jump).
     pub glide: f32,
 }
 
 impl GridSpace {
+    /// Cells of `cell` units from the origin, steps gliding.
     pub fn new(cell: f32) -> Self {
         Self { cell, origin: Vec3::ZERO, glide: 14.0 }
     }
@@ -545,6 +577,7 @@ pub struct GridStyle {
     pub memory: Rgba,
     /// ...keeping this much of their own color, and this bright.
     pub memory_keep: f32,
+    /// See `memory_keep`.
     pub memory_brightness: f32,
     /// Entities in dim light keep at least this much of their color, so
     /// they stay readable.

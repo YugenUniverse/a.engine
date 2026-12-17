@@ -4,6 +4,11 @@ An engine for ASCII games and art, written in Rust. Everything is a grid of
 cells (glyph + foreground + background). You draw into the grid; a backend
 shows it in a GPU window or a real terminal, unchanged.
 
+**New here? Read [the book](docs/book/src/SUMMARY.md)**: getting started, a
+tutorial that builds a small roguelike in five steps, and guides to 3D,
+worlds, UI, sound, art, scripting, performance and shipping. It reads on
+GitHub as it is; `mdbook serve docs/book` shows it as a site.
+
 See [docs/ROADMAP.md](docs/ROADMAP.md) for the deep dive, the milestone plan and
 how cameras and zoom work (2D now, 3D in M3).
 
@@ -11,6 +16,7 @@ how cameras and zoom work (2D now, 3D in M3).
 
 ```sh
 cargo run --example hello                 # GPU window (terminal if there is no display)
+cargo run --example tutorial5             # Delve: the small roguelike the book builds
 cargo run --example colors                # colors, box styles, blocks, braille
 cargo run --example rogue_demo            # playable roguelike (M2 showcase)
 cargo run --release --example ascii_shader [model.obj]   # 3D scene in every ASCII mode, GPU by default (g: CPU)
@@ -26,6 +32,7 @@ cargo run --release --example rope_bridge                # 2D physics and joints
 cargo run --release --example ui_gallery                 # ae_ui's widgets: an item grid, a list, settings, themes (also --term)
 cargo run --release --example hollow                     # M11: an area built in ae_editor with scripted lanterns, sentry and gate (GPU window)
 cargo run --release -p ae_cli -- convert photo.jpg --mode edges   # image → ASCII art
+cargo run --release -p ae_cli -- new my_game --template 3d        # a game of your own to start from
 cargo run --release -p ae_cli -- pack night_garden --example      # a game to ship (dist/)
 cargo run --release -p ae_cli -- web rogue_demo --example --serve # a game in the browser (2D for now)
 cargo run --example hello -- --term       # force the terminal
@@ -84,7 +91,7 @@ In any game, Ctrl + wheel or Ctrl + `=` / `-` / `0` changes the font zoom in the
 | `crates/ae_rogue` | symmetric shadowcasting FOV, colored lights, A*, Dijkstra maps (chase/flee), BSP / cave / drunkard map generators |
 | `crates/ae_gpu3d` | wgpu 3D renderer (`Gpu3D`): meshes on the GPU, instanced draws, G-buffer, the ASCII pass as a compute shader (all modes, tested against `ae_raster`) |
 | `crates/ae_raster` | software 3D rasterizer (`Renderer3D`, depth/normal buffers, lights), `Camera3D` + `Orbit` + picking, meshes (primitives, OBJ), raster → glyph converters (ramp, edges, half/quadrant blocks, braille, shape matching), image conversion |
-| `tools/ae_cli` | `ae convert`: images → ASCII art (terminal, .txt, .ans, .png); `ae export`/`show`/`info` for art files; `ae pack`: a game + assets for Linux, Windows, macOS; `ae web`: a game as a web page |
+| `tools/ae_cli` | `ae convert`: images → ASCII art (terminal, .txt, .ans, .png); `ae export`/`show`/`info` for art files; `ae new`: a game from a template; `ae pack`: a game + assets for Linux, Windows, macOS; `ae web`: a game as a web page |
 | `crates/ae_fx` | particles (sparks, blood, smoke, embers, magic), easing + `Tween`, trauma screen shake, smooth noise + flicker |
 
 ## Status

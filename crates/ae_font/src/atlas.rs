@@ -16,6 +16,7 @@ pub const SLOT_BLANK: u32 = 0;
 /// Slot 1 holds the "missing glyph" box.
 pub const SLOT_TOFU: u32 = 1;
 
+/// The glyphs drawn so far, packed in one coverage texture: each char gets a slot the first time it is asked for, and changed slots are listed for upload.
 pub struct Atlas {
     font: Font,
     cell: (u32, u32),
@@ -28,6 +29,7 @@ pub struct Atlas {
 }
 
 impl Atlas {
+    /// An atlas for `font`, holding only the blank and missing-glyph slots.
     pub fn new(font: Font) -> Self {
         let cell = font.cell_size();
         let cols = (MAX_ATLAS_SIDE / cell.0).max(1);
@@ -49,6 +51,7 @@ impl Atlas {
         atlas
     }
 
+    /// The font the glyphs are drawn from.
     pub fn font(&self) -> &Font {
         &self.font
     }
@@ -68,6 +71,7 @@ impl Atlas {
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
     }
+    /// How many slots fit.
     pub fn capacity(&self) -> u32 {
         self.cols * self.rows
     }

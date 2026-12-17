@@ -1,0 +1,12 @@
+[book]
+title = "a.engine: the book"
+authors = ["a.engine"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "../../target/book"
+
+[output.html]
+default-theme = "navy"
+preferred-dark-theme = "navy"

@@ -5,6 +5,8 @@
 //! - [`gpu::GpuBackend`]: a native window drawn with wgpu (glyph atlas + post FX);
 //!   in the browser, a canvas (`gpu::run_web`, in builds for the browser).
 
+#![warn(missing_docs)]
+
 use std::io;
 use std::time::Duration;
 
@@ -48,6 +50,7 @@ pub trait Backend {
         1
     }
 
+    /// Set the pixel zoom (ignored where there is none).
     fn set_zoom(&mut self, _zoom: u32) {}
 
     /// Simulated time: the loop advances exactly one frame per step instead

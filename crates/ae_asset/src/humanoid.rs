@@ -23,6 +23,7 @@ use crate::rig::{Bone, Rig};
 pub struct Humanoid {
     /// Height in world units (metres).
     pub height: f32,
+    /// Face and hands.
     pub skin: Vec3,
     /// Hair (`None`: bald): a cap over the crown and a fall down the back
     /// of the head.
@@ -31,11 +32,15 @@ pub struct Humanoid {
     /// shoulders (`None`: bare-headed). It changes the silhouette, which
     /// is what tells characters apart at a distance and in letters.
     pub hood: Option<Vec3>,
+    /// The eyes.
     pub eyes: Vec3,
+    /// Body and arms.
     pub shirt: Vec3,
     /// The robe's two stripe colors (`None`: no robe).
     pub robe: Option<(Vec3, Vec3)>,
+    /// Legs.
     pub trousers: Vec3,
+    /// Feet.
     pub shoes: Vec3,
     /// Head size (1 = human).
     pub head: f32,
@@ -50,10 +55,14 @@ pub struct Humanoid {
 /// Something a [`Humanoid`] holds in its right hand, pointing forward.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Held {
+    /// A sword.
     Sword {
+        /// The blade's colour.
         blade: Vec3,
+        /// The hilt's colour.
         hilt: Vec3,
     },
+    /// A club of this colour.
     Club(Vec3),
     /// A walking staff, held upright, taller than its bearer's head.
     Staff(Vec3),
@@ -61,8 +70,11 @@ pub enum Held {
 
 /// Clip indices of a built [`Humanoid`].
 pub mod clips {
+    /// Standing, breathing.
     pub const IDLE: usize = 0;
+    /// Walking (a loop).
     pub const WALK: usize = 1;
+    /// Running (a loop).
     pub const RUN: usize = 2;
     /// A swing of the right arm (and what it holds), played once.
     pub const ATTACK: usize = 3;

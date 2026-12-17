@@ -29,7 +29,9 @@ use crate::{GlobalTransform, Time, Transform};
 #[derive(Component, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[require(Transform)]
 pub struct MeshDraw {
+    /// The mesh.
     pub mesh: MeshId,
+    /// How it looks.
     pub material: Material,
 }
 
@@ -41,6 +43,7 @@ impl Default for MeshDraw {
 }
 
 impl MeshDraw {
+    /// `mesh` in `material`.
     pub fn new(mesh: MeshId, material: Material) -> Self {
         Self { mesh, material }
     }
@@ -67,8 +70,11 @@ impl Default for LightSource {
 #[derive(Component, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Environment {
+    /// Light that reaches everywhere.
     pub ambient: Vec3,
+    /// The colour behind everything.
     pub background: Vec3,
+    /// Distance fog (`None` = clear air).
     pub fog: Option<ae_raster::Fog>,
 }
 
@@ -99,8 +105,11 @@ impl Environment {
 #[derive(Component, Clone, Debug)]
 #[require(Transform)]
 pub struct ModelDraw {
+    /// The model's meshes on the GPU.
     pub gpu: GpuModel,
+    /// The model (nodes, skins, clips).
     pub model: Arc<Model>,
+    /// Surface glyphs over every material (`None`: the materials' own).
     pub glyphs: Option<SurfaceGlyphs>,
     /// A character: drawn with `Material::figure` (a silhouette with pale
     /// letters and a ring in letters).
@@ -108,10 +117,12 @@ pub struct ModelDraw {
 }
 
 impl ModelDraw {
+    /// The model at rest, its own materials.
     pub fn new(gpu: GpuModel, model: Arc<Model>) -> Self {
         Self { gpu, model, glyphs: None, figure: false }
     }
 
+    /// The same, these glyphs over every material.
     pub fn with_glyphs(self, glyphs: SurfaceGlyphs) -> Self {
         Self { glyphs: Some(glyphs), ..self }
     }
@@ -127,11 +138,14 @@ impl ModelDraw {
 /// entity's `Transform` moves by the clip's steps.
 #[derive(Component, Clone, Debug)]
 pub struct Animator {
+    /// What plays: clips, layers, fades.
     pub player: Player,
+    /// Game time multiplier (1 = as is).
     pub speed: f32,
 }
 
 impl Animator {
+    /// Plays `player` at speed 1.
     pub fn new(player: Player) -> Self {
         Self { player, speed: 1.0 }
     }
@@ -141,7 +155,9 @@ impl Animator {
 /// swing), with where its node was in the world.
 #[derive(Message, Clone, Debug, PartialEq)]
 pub struct AnimationEvent {
+    /// Whose animation.
     pub entity: Entity,
+    /// The event.
     pub event: FiredEvent,
     /// The event node's world position (the foot that landed), if it has
     /// a node.
@@ -184,13 +200,19 @@ pub fn animate(
 #[derive(Component, Clone, Debug)]
 #[require(Transform)]
 pub struct AsciiSpriteDraw {
+    /// The art on the GPU.
     pub sprite: Arc<AsciiSprite>,
+    /// Its height in world units (the width follows).
     pub height: f32,
+    /// How it turns to the camera (`None`: placed).
     pub facing: Option<Facing>,
+    /// Frames a second.
     pub fps: f32,
+    /// The frames in play order (empty: each in turn).
     pub sequence: Vec<usize>,
     /// Each step of `sequence`'s time (s), when they differ (empty: `1 / fps`).
     pub times: Vec<f32>,
+    /// How it is lit.
     pub material: Material,
 }
 
@@ -224,14 +246,17 @@ impl AsciiSpriteDraw {
         Self { fps: 10.0, sequence, times, ..self }
     }
 
+    /// The same, playing `sequence` at `fps`.
     pub fn animated(self, fps: f32, sequence: &[usize]) -> Self {
         Self { fps, sequence: sequence.to_vec(), ..self }
     }
 
+    /// The same, placed by the entity instead of facing the camera.
     pub fn placed(self) -> Self {
         Self { facing: None, ..self }
     }
 
+    /// The same, in `material`.
     pub fn material(self, material: Material) -> Self {
         Self { material, ..self }
     }
@@ -263,8 +288,11 @@ impl AsciiSpriteDraw {
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 #[require(Transform)]
 pub struct ParticleSource {
+    /// The system on the GPU.
     pub system: Particles,
+    /// How it emits (`pos` relative to the entity).
     pub emitter: ParticleEmitter,
+    /// How particles look.
     pub style: SpriteStyle,
     burst: bool,
 }
@@ -275,6 +303,7 @@ impl ParticleSource {
         Self { system: g.add_particles(&emitter), emitter, style, burst: false }
     }
 
+    /// Fires every particle at the next draw.
     pub fn burst(&mut self) {
         self.burst = true;
     }
@@ -286,7 +315,9 @@ impl ParticleSource {
 #[derive(Component, Clone, Debug)]
 #[require(Transform)]
 pub struct SpriteFieldDraw {
+    /// The sprites on the GPU.
     pub field: Arc<SpriteField>,
+    /// How they look and move.
     pub style: SpriteStyle,
 }
 
@@ -305,12 +336,19 @@ pub struct Hidden;
 /// What [`draw_world`] queued.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorldDraws {
+    /// Mesh draws.
     pub meshes: usize,
+    /// Model draws.
     pub models: usize,
+    /// ASCII sprite draws.
     pub ascii: usize,
+    /// Particle systems.
     pub particles: usize,
+    /// Sprite fields.
     pub fields: usize,
+    /// Lights.
     pub lights: usize,
+    /// Field pushes.
     pub pushes: usize,
 }
 

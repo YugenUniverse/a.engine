@@ -3,16 +3,21 @@
 /// A `w × h` coverage bitmap (0 = background, 255 = foreground).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mask {
+    /// Width in pixels.
     pub w: u32,
+    /// Height in pixels.
     pub h: u32,
+    /// Coverage, row-major.
     pub data: Vec<u8>,
 }
 
 impl Mask {
+    /// An empty mask.
     pub fn new(w: u32, h: u32) -> Self {
         Self { w, h, data: vec![0; (w * h) as usize] }
     }
 
+    /// Coverage at a pixel (0 outside).
     pub fn get(&self, x: u32, y: u32) -> u8 {
         if x < self.w && y < self.h { self.data[(y * self.w + x) as usize] } else { 0 }
     }
@@ -45,6 +50,7 @@ impl Mask {
         }
     }
 
+    /// No pixel covered.
     pub fn is_empty(&self) -> bool {
         self.data.iter().all(|&v| v == 0)
     }

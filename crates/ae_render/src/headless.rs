@@ -33,6 +33,7 @@ impl Headless {
         self.last.as_ref()
     }
 
+    /// The last frame presented, if any.
     pub fn into_last_frame(self) -> Option<Grid> {
         self.last
     }

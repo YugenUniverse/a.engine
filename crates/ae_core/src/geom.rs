@@ -5,7 +5,9 @@ use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 /// A position (or offset) on the cell grid.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Point {
+    /// Column (right is +).
     pub x: i32,
+    /// Row (down is +).
     pub y: i32,
 }
 
@@ -15,12 +17,18 @@ pub const fn pt(x: i32, y: i32) -> Point {
 }
 
 impl Point {
+    /// (0, 0).
     pub const ZERO: Point = Point::new(0, 0);
+    /// One row up.
     pub const UP: Point = Point::new(0, -1);
+    /// One row down.
     pub const DOWN: Point = Point::new(0, 1);
+    /// One column left.
     pub const LEFT: Point = Point::new(-1, 0);
+    /// One column right.
     pub const RIGHT: Point = Point::new(1, 0);
 
+    /// The point (x, y); `pt(x, y)` is shorter.
     pub const fn new(x: i32, y: i32) -> Self {
         Self { x, y }
     }
@@ -85,13 +93,18 @@ impl From<(i32, i32)> for Point {
 /// An axis-aligned rectangle of cells. `right()`/`bottom()` are inclusive.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rect {
+    /// Left column.
     pub x: i32,
+    /// Top row.
     pub y: i32,
+    /// Width in cells.
     pub w: i32,
+    /// Height in cells.
     pub h: i32,
 }
 
 impl Rect {
+    /// The rectangle at (x, y), `w × h`.
     pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
         Self { x, y, w, h }
     }
@@ -103,28 +116,36 @@ impl Rect {
         Self::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
     }
 
+    /// The leftmost column.
     pub fn left(&self) -> i32 {
         self.x
     }
+    /// The top row.
     pub fn top(&self) -> i32 {
         self.y
     }
+    /// The rightmost column inside it.
     pub fn right(&self) -> i32 {
         self.x + self.w - 1
     }
+    /// The bottom row inside it.
     pub fn bottom(&self) -> i32 {
         self.y + self.h - 1
     }
+    /// Its top-left corner.
     pub fn pos(&self) -> Point {
         pt(self.x, self.y)
     }
+    /// Its middle cell (rounded toward the top left).
     pub fn center(&self) -> Point {
         pt(self.x + self.w / 2, self.y + self.h / 2)
     }
+    /// No cells in it.
     pub fn is_empty(&self) -> bool {
         self.w <= 0 || self.h <= 0
     }
 
+    /// Whether `p` is inside.
     pub fn contains(&self, p: Point) -> bool {
         p.x >= self.x && p.y >= self.y && p.x < self.x + self.w && p.y < self.y + self.h
     }

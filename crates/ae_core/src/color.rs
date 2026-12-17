@@ -3,9 +3,13 @@
 /// 8-bit RGBA color. Alpha is used when layers and draw calls composite.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rgba {
+    /// Red.
     pub r: u8,
+    /// Green.
     pub g: u8,
+    /// Blue.
     pub b: u8,
+    /// Alpha: 0 transparent, 255 opaque.
     pub a: u8,
 }
 
@@ -15,26 +19,42 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
 }
 
 impl Rgba {
+    /// Nothing: what is under it shows.
     pub const TRANSPARENT: Rgba = Rgba::new(0, 0, 0, 0);
+    /// Black.
     pub const BLACK: Rgba = Rgba::rgb(0, 0, 0);
+    /// White.
     pub const WHITE: Rgba = Rgba::rgb(255, 255, 255);
+    /// Gray.
     pub const GRAY: Rgba = Rgba::rgb(128, 128, 128);
+    /// Dark gray.
     pub const DARK_GRAY: Rgba = Rgba::rgb(64, 64, 64);
+    /// Light gray.
     pub const LIGHT_GRAY: Rgba = Rgba::rgb(192, 192, 192);
+    /// Red.
     pub const RED: Rgba = Rgba::rgb(220, 50, 47);
+    /// Green.
     pub const GREEN: Rgba = Rgba::rgb(80, 200, 80);
+    /// Blue.
     pub const BLUE: Rgba = Rgba::rgb(60, 120, 230);
+    /// Yellow.
     pub const YELLOW: Rgba = Rgba::rgb(240, 210, 60);
+    /// Orange.
     pub const ORANGE: Rgba = Rgba::rgb(240, 140, 40);
+    /// Cyan.
     pub const CYAN: Rgba = Rgba::rgb(60, 200, 210);
+    /// Magenta.
     pub const MAGENTA: Rgba = Rgba::rgb(200, 70, 200);
 
+    /// An opaque colour.
     pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b, a: 255 }
     }
+    /// A colour with alpha.
     pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self { r, g, b, a }
     }
+    /// The same colour with alpha `a`.
     pub const fn with_alpha(self, a: u8) -> Self {
         Self { a, ..self }
     }

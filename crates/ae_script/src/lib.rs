@@ -33,6 +33,8 @@
 //! error is kept for the game to show ([`Scripts::errors`]), and a file
 //! that fails to reload keeps its last good version.
 
+#![warn(missing_docs)]
+
 mod bind;
 pub mod convert;
 
@@ -60,10 +62,12 @@ pub struct Script {
 }
 
 impl Script {
+    /// Runs `path` (relative to the scripts folder), with no params.
     pub fn new(path: impl Into<String>) -> Self {
         Self { path: path.into(), params: BTreeMap::new() }
     }
 
+    /// Adds a param, read in the script with `me.param(name)`.
     pub fn with(mut self, name: &str, value: impl Into<Param>) -> Self {
         self.params.insert(name.into(), value.into());
         self
@@ -74,12 +78,16 @@ impl Script {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub enum Param {
+    /// `true` or `false`.
     Bool(bool),
+    /// A number.
     Num(f64),
+    /// Text.
     Text(String),
 }
 
 impl Param {
+    /// The same value as a script sees it.
     pub fn to_val(&self) -> Val {
         match self {
             Param::Bool(b) => Val::Bool(*b),
@@ -112,7 +120,9 @@ impl From<&str> for Param {
 pub struct ScriptEvent {
     /// Whose script (None: a world script).
     pub entity: Option<Entity>,
+    /// The first argument of `emit`.
     pub name: String,
+    /// The second argument of `emit`.
     pub value: Val,
 }
 
@@ -120,7 +130,9 @@ pub struct ScriptEvent {
 /// The game feeds it each frame ([`ScriptInput::feed`]).
 #[derive(Resource, Clone, Debug, Default)]
 pub struct ScriptInput {
+    /// Keys down now, by name (`"w"`, `"space"`).
     pub held: HashSet<String>,
+    /// Keys that went down this frame, by name.
     pub pressed: HashSet<String>,
 }
 
@@ -305,6 +317,7 @@ impl Scripts {
         std::mem::take(&mut self.errors)
     }
 
+    /// The errors kept so far (compile and run), oldest first.
     pub fn errors(&self) -> &[String] {
         &self.errors
     }

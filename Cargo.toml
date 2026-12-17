@@ -64,6 +64,31 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# The book's tutorial (docs/book), one complete game per step.
+[[example]]
+name = "tutorial1"
+path = "examples/tutorial/step1.rs"
+
+[[example]]
+name = "tutorial2"
+path = "examples/tutorial/step2.rs"
+
+[[example]]
+name = "tutorial3"
+path = "examples/tutorial/step3.rs"
+
+[[example]]
+name = "tutorial4"
+path = "examples/tutorial/step4.rs"
+
+[[example]]
+name = "tutorial5"
+path = "examples/tutorial/step5.rs"
+
+[[example]]
+name = "tutorial3d"
+path = "examples/tutorial/scene3d.rs"
+
 [dev-dependencies]
 # The hollow example embeds the editor (which builds on this crate).
 ae_editor = { path = "tools/ae_editor" }

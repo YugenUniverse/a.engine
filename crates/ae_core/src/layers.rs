@@ -7,8 +7,11 @@ use crate::grid::{Blend, Grid};
 /// One layer of a [`Layers`] stack.
 #[derive(Clone, Debug)]
 pub struct Layer {
+    /// Its cells.
     pub grid: Grid,
+    /// How it combines with the layers below.
     pub blend: Blend,
+    /// Hidden layers are skipped.
     pub visible: bool,
     /// Shift the whole layer when compositing (scrolling, screen shake).
     pub offset: Point,
@@ -29,9 +32,11 @@ impl Layers {
         Self { layers }
     }
 
+    /// How many layers.
     pub fn len(&self) -> usize {
         self.layers.len()
     }
+    /// No layers.
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
     }
@@ -40,6 +45,7 @@ impl Layers {
     pub fn grid(&mut self, i: usize) -> &mut Grid {
         &mut self.layers[i].grid
     }
+    /// Layer `i`. Panics if out of range.
     pub fn layer(&mut self, i: usize) -> &mut Layer {
         &mut self.layers[i]
     }

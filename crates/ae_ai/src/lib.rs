@@ -21,6 +21,8 @@
 //! Each works on its own: a game picks what fits a creature (a rat needs a
 //! state machine, a guard a tree, a villager's day a utility list).
 
+#![warn(missing_docs)]
+
 mod bt;
 mod fsm;
 mod perception;

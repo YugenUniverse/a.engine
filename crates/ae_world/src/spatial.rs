@@ -32,10 +32,12 @@ impl SpatialIndex {
         Self { cell: cell.max(1e-3), cells: HashMap::new(), at: HashMap::new() }
     }
 
+    /// Entities in it.
     pub fn len(&self) -> usize {
         self.at.len()
     }
 
+    /// No entities.
     pub fn is_empty(&self) -> bool {
         self.at.is_empty()
     }
@@ -58,6 +60,7 @@ impl SpatialIndex {
         self.at.insert(e, (key, p));
     }
 
+    /// Takes `e` out (nothing if absent).
     pub fn remove(&mut self, e: Entity) {
         if let Some((key, _)) = self.at.remove(&e) {
             self.unlist(e, key);

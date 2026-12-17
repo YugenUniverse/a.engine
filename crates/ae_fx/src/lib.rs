@@ -5,6 +5,8 @@
 //! - [`shake`]: trauma-based screen shake (pair with `Layer::offset`).
 //! - [`noise`]: smooth noise and a torch `flicker`.
 
+#![warn(missing_docs)]
+
 pub mod ease;
 pub mod noise;
 pub mod particles;

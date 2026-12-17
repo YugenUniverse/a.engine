@@ -7,8 +7,11 @@ use crate::{Host, Vars};
 /// A variable's value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Value {
+    /// `true` or `false`.
     Bool(bool),
+    /// A number.
     Num(f64),
+    /// Text.
     Str(String),
 }
 
@@ -92,10 +95,15 @@ pub enum Op {
 /// A parsed expression.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
+    /// A value written out.
     Value(Value),
+    /// A `$variable`.
     Var(String),
+    /// `not` / `!`.
     Not(Box<Expr>),
+    /// Minus.
     Neg(Box<Expr>),
+    /// Two sides and an operator.
     Bin(Op, Box<Expr>, Box<Expr>),
     /// A function: the game's ([`Host::call`]) or built in
     /// (`visited("Node")`, `visited_count`, `min`, `max`, `floor`, `ceil`,
@@ -270,6 +278,7 @@ impl Parser {
 }
 
 impl Expr {
+    /// Parses an expression (`$hp < 3 and has_item("key")`).
     pub fn parse(s: &str) -> Result<Self, String> {
         let mut p = Parser { t: tokens(s)?, i: 0 };
         let e = p.expr(0)?;

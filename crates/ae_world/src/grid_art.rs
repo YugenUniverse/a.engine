@@ -26,7 +26,9 @@ use crate::render::Hidden;
 
 /// A tile about to be painted.
 pub struct TileSpot<'a, T: Tile> {
+    /// Its tile position.
     pub pos: Point,
+    /// The tile.
     pub tile: T,
     /// A stable number for this position (pick variants by it, so the
     /// floor doesn't repeat and doesn't change from frame to frame).
@@ -55,11 +57,14 @@ pub type TilePainter<T> = dyn Fn(&mut Grid, &TileSpot<T>) + Send + Sync;
 /// that size for a tile (transparent cells stay black).
 #[derive(Clone)]
 pub struct GridArt<T: Tile> {
+    /// Cells per tile (across, down).
     pub tile: Point,
+    /// The painter.
     pub paint: Arc<TilePainter<T>>,
 }
 
 impl<T: Tile> GridArt<T> {
+    /// Tiles of `tile` cells, painted by `paint`.
     pub fn new(tile: Point, paint: impl Fn(&mut Grid, &TileSpot<T>) + Send + Sync + 'static) -> Self {
         Self { tile, paint: Arc::new(paint) }
     }
@@ -152,8 +157,11 @@ pub fn mirrored(g: &Grid) -> Grid {
 /// tile's bottom middle (the feet).
 #[derive(Clone, Debug)]
 pub struct Clip {
+    /// The frames.
     pub frames: Vec<Grid>,
+    /// Frames a second.
     pub fps: f32,
+    /// The cell standing on the tile's bottom middle.
     pub anchor: Point,
     /// Each frame's own time (s), when they differ (empty: `1 / fps` each).
     pub times: Vec<f32>,
@@ -236,14 +244,17 @@ impl Clip {
 /// while sliding to a new tile, and others on demand (`play_once`).
 #[derive(Clone, Debug, Default)]
 pub struct SpriteSheet {
+    /// The clips by name.
     pub clips: HashMap<String, Clip>,
 }
 
 impl SpriteSheet {
+    /// No clips.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Adds clip `name`.
     pub fn with(mut self, name: &str, clip: Clip) -> Self {
         self.clips.insert(name.into(), clip);
         self
@@ -266,6 +277,7 @@ impl SpriteSheet {
 /// [`draw_grid_art`].
 #[derive(Component, Clone)]
 pub struct GridSprite {
+    /// Its clips.
     pub sheet: Arc<SpriteSheet>,
     /// Facing left (the frames are mirrored). Set as it moves sideways;
     /// set it yourself to turn it.
@@ -278,6 +290,7 @@ pub struct GridSprite {
 }
 
 impl GridSprite {
+    /// Plays `sheet`, facing right, idle.
     pub fn new(sheet: Arc<SpriteSheet>) -> Self {
         Self { sheet, left: false, time: 0.0, once: None, aim: None, walking: false }
     }
@@ -320,6 +333,7 @@ impl GridSprite {
 /// `speed` tiles a second (a 2D game's smooth steps; rules stay on cells).
 #[derive(Component, Clone, Copy, Debug)]
 pub struct GridSlide {
+    /// Tiles a second.
     pub speed: f32,
     pos: Option<Vec2>,
 }
@@ -341,10 +355,13 @@ impl GridSlide {
 /// where the entity stands. `Sim::add_grid` makes it a message.
 #[derive(Message, Clone, Debug, PartialEq)]
 pub struct SpriteEvent {
+    /// Whose sprite.
     pub entity: Entity,
     /// The clip ("walk", "attack") and the event's name.
     pub clip: String,
+    /// See `clip`.
     pub name: String,
+    /// The tile it stands on.
     pub at: Point,
 }
 

@@ -5,20 +5,37 @@
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Curve {
     /// 0 at `from`, 1 at `to` (either way round), straight between.
-    Linear { from: f32, to: f32 },
+    Linear {
+        /// Where it is 0.
+        from: f32,
+        /// Where it is 1.
+        to: f32,
+    },
     /// The same, eased at both ends (smoothstep).
-    Smooth { from: f32, to: f32 },
+    Smooth {
+        /// Where it is 0.
+        from: f32,
+        /// Where it is 1.
+        to: f32,
+    },
     /// 1 from `at` on (or below it, if `below`).
-    Step { at: f32, below: bool },
+    Step {
+        /// Where it steps.
+        at: f32,
+        /// 1 below `at` instead of from it on.
+        below: bool,
+    },
     /// Always this.
     Constant(f32),
 }
 
 impl Curve {
+    /// A [`Curve::Linear`].
     pub fn linear(from: f32, to: f32) -> Self {
         Curve::Linear { from, to }
     }
 
+    /// A [`Curve::Smooth`].
     pub fn smooth(from: f32, to: f32) -> Self {
         Curve::Smooth { from, to }
     }
@@ -33,6 +50,7 @@ impl Curve {
         Curve::Step { at, below: true }
     }
 
+    /// The curve's value at `x` (0..=1).
     pub fn eval(self, x: f32) -> f32 {
         let ramp = |from: f32, to: f32| {
             if (to - from).abs() < 1e-9 {
@@ -105,6 +123,7 @@ impl<C, A> Default for Utility<C, A> {
 }
 
 impl<C, A> Utility<C, A> {
+    /// No choices yet.
     pub fn new() -> Self {
         Self::default()
     }

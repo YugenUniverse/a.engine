@@ -29,9 +29,13 @@ use crate::Backend;
 /// Options for the GPU window.
 #[derive(Clone, Debug)]
 pub struct WindowOptions {
+    /// The window's title.
     pub title: String,
+    /// Grid size in cells.
     pub cols: i32,
+    /// Grid size in cells.
     pub rows: i32,
+    /// The font the cells are drawn in.
     pub font: FontSpec,
     /// Prefer a vsynced present mode. The loop itself always runs at the
     /// configured fps; presents are paced by the compositor either way.

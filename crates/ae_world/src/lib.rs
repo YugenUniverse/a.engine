@@ -26,6 +26,8 @@
 //! assert!((at - Vec3::new(0.5, 1.0, 0.0)).length() < 0.02);
 //! ```
 
+#![warn(missing_docs)]
+
 pub mod camera_track;
 pub mod grid;
 pub mod grid_art;
@@ -59,6 +61,7 @@ pub use stream::{ChunkLod, StreamStats, TerrainChunk, TerrainStream};
 pub use time::Time;
 pub use transform::{GlobalTransform, Interpolated, Transform, propagate, remember_previous, world_transform};
 
+/// What most games use: `use ae_world::prelude::*;`.
 pub mod prelude {
     // The derive macros (`Component`, `Resource`, `Message`) name the
     // `bevy_ecs` crate: in scope through the prelude, games need no

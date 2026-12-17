@@ -18,8 +18,11 @@ pub const RATE: u32 = 44_100;
 /// A stereo buffer of samples (-1..1).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Samples {
+    /// Samples a second.
     pub rate: u32,
+    /// The left side.
     pub left: Vec<f32>,
+    /// The right side (as long as the left).
     pub right: Vec<f32>,
 }
 
@@ -35,15 +38,18 @@ impl Samples {
         Self { rate: RATE, right: v.clone(), left: v }
     }
 
+    /// Two sides of the same length (panics otherwise).
     pub fn stereo(left: Vec<f32>, right: Vec<f32>) -> Self {
         assert_eq!(left.len(), right.len(), "both sides the same length");
         Self { rate: RATE, left, right }
     }
 
+    /// Samples on each side.
     pub fn len(&self) -> usize {
         self.left.len()
     }
 
+    /// No samples.
     pub fn is_empty(&self) -> bool {
         self.left.is_empty()
     }
@@ -62,6 +68,7 @@ impl Samples {
         (s / (2 * self.len()) as f32).sqrt()
     }
 
+    /// The loudest sample, either side.
     pub fn peak(&self) -> f32 {
         self.left.iter().chain(&self.right).fold(0.0, |m, x| m.max(x.abs()))
     }
@@ -75,6 +82,7 @@ impl Samples {
         self
     }
 
+    /// Multiplies every sample by `k`.
     pub fn scale(&mut self, k: f32) {
         self.left.iter_mut().chain(self.right.iter_mut()).for_each(|x| *x *= k);
     }
@@ -147,10 +155,12 @@ fn frames(secs: f32) -> usize {
 pub struct Rng(u64);
 
 impl Rng {
+    /// From a seed (the same seed, the same numbers).
     pub fn new(seed: u64) -> Self {
         Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
     }
 
+    /// The next number.
     pub fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
@@ -170,6 +180,7 @@ impl Rng {
         self.unit() * 2.0 - 1.0
     }
 
+    /// `lo..hi`.
     pub fn range(&mut self, lo: f32, hi: f32) -> f32 {
         lo + (hi - lo) * self.unit()
     }
@@ -272,8 +283,11 @@ pub fn strike(attack: f32, decay: f32) -> impl Fn(f32) -> f32 {
 /// The kind of [`Filter`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pass {
+    /// Lets through what is below the cutoff.
     Low,
+    /// Lets through what is around the cutoff.
     Band,
+    /// Lets through what is above the cutoff.
     High,
 }
 
@@ -282,7 +296,9 @@ pub enum Pass {
 /// (0.5 smooth, 5 ringing).
 #[derive(Clone, Debug)]
 pub struct Filter {
+    /// Which kind.
     pub pass: Pass,
+    /// Resonance (0.5 smooth, 5 ringing).
     pub q: f32,
     s1: f32,
     s2: f32,
@@ -294,6 +310,7 @@ pub struct Filter {
 }
 
 impl Filter {
+    /// A filter of this kind and resonance, silent so far.
     pub fn new(pass: Pass, q: f32) -> Self {
         Self { pass, q, s1: 0.0, s2: 0.0, hz: -1.0, g: 0.0 }
     }
@@ -578,8 +595,11 @@ pub fn drip(seed: u64) -> Samples {
 /// rings, how much rattle of noise.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Material {
+    /// The pitch it rings at (Hz).
     pub hz: f32,
+    /// How long it rings (s).
     pub ring: f32,
+    /// How much rattle (0..=1).
     pub noise: f32,
 }
 

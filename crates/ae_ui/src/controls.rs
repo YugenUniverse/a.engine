@@ -10,6 +10,7 @@ use crate::{Typing, UiFrame, id};
 /// What the controls screen did this frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlsDid {
+    /// Nothing.
     Nothing,
     /// A binding changed (keep the map: `InputMap::save`).
     Changed,
@@ -24,14 +25,23 @@ pub enum ControlsDid {
 /// default).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ControlsText {
+    /// The panel's title.
     pub title: String,
+    /// Shown while waiting for the input to bind.
     pub waiting: String,
+    /// The reset button.
     pub defaults: String,
+    /// The close button.
     pub done: String,
+    /// The keys, at the foot.
     pub help: String,
+    /// After a rebind was cancelled.
     pub not_changed: String,
+    /// After a rebind.
     pub bound: String,
+    /// After a rebind that took the input from another action.
     pub taken: String,
+    /// After a reset.
     pub reset: String,
 }
 
@@ -57,7 +67,9 @@ impl Default for ControlsText {
 pub struct Controls<A> {
     context: String,
     acts: Vec<A>,
+    /// The action picked (its row).
     pub selected: usize,
+    /// Waiting for the input to bind to it.
     pub listening: bool,
     /// What happened last (shown at the foot).
     pub note: Option<String>,

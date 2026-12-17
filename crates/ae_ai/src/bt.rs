@@ -4,7 +4,9 @@
 /// How a node did this tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
+    /// Done, and it worked.
     Success,
+    /// Done, and it didn't.
     Failure,
     /// Not done yet: ticked again next time.
     Running,
@@ -38,18 +40,22 @@ pub enum Bt<C> {
 }
 
 impl<C> Bt<C> {
+    /// A [`Bt::Select`] of `children`.
     pub fn select(children: impl IntoIterator<Item = Bt<C>>) -> Self {
         Bt::Select(children.into_iter().collect())
     }
 
+    /// A [`Bt::Sequence`] of `children`.
     pub fn sequence(children: impl IntoIterator<Item = Bt<C>>) -> Self {
         Bt::Sequence(children.into_iter().collect())
     }
 
+    /// A [`Bt::Check`]: success while `f` holds.
     pub fn check(f: impl Fn(&C) -> bool + Send + Sync + 'static) -> Self {
         Bt::Check(Box::new(f))
     }
 
+    /// A [`Bt::Act`]: `f` gets the context and the time step, and says how it went.
     pub fn act(f: impl FnMut(&mut C, f32) -> Status + Send + Sync + 'static) -> Self {
         Bt::Act(Box::new(f))
     }
@@ -62,14 +68,17 @@ impl<C> Bt<C> {
         })
     }
 
+    /// A [`Bt::Wait`] of `seconds`.
     pub fn wait(seconds: f32) -> Self {
         Bt::Wait(seconds)
     }
 
+    /// This node, never failing ([`Bt::Try`]).
     pub fn try_it(self) -> Self {
         Bt::Try(Box::new(self))
     }
 
+    /// This node, repeated until it fails ([`Bt::UntilFail`]).
     pub fn until_fail(self) -> Self {
         Bt::UntilFail(Box::new(self))
     }
@@ -115,11 +124,13 @@ pub struct BehaviorTree<C> {
 }
 
 impl<C> BehaviorTree<C> {
+    /// A tree from its root node.
     pub fn new(root: Bt<C>) -> Self {
         let n = count(&root);
         Self { root, memo: vec![Memo::default(); n] }
     }
 
+    /// Runs the tree once with the time step `dt`, saying how the root went.
     pub fn tick(&mut self, ctx: &mut C, dt: f32) -> Status {
         tick(&mut self.root, &mut self.memo, 0, ctx, dt)
     }

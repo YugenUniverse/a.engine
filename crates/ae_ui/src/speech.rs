@@ -9,13 +9,17 @@ use crate::{Id, Nav, Typing, UiFrame};
 /// A line being said: the speaker, the text spelling out, the choices.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Speech {
+    /// The speaker (empty: none shown).
     pub who: String,
+    /// What is said.
     pub text: String,
+    /// The answers to pick from (empty: none).
     pub choices: Vec<String>,
     /// Letters a second (0: all at once).
     pub speed: f32,
     /// The widest the box gets, and rows of air below it.
     pub max_width: i32,
+    /// See `max_width`.
     pub margin: i32,
     /// At the top of the area instead of the foot.
     pub top: bool,
@@ -32,6 +36,7 @@ pub struct Speech {
 /// What the box did this frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpeechDid {
+    /// Nothing.
     Nothing,
     /// The line was read (on to the next).
     Next,
@@ -61,6 +66,7 @@ impl Default for Speech {
 }
 
 impl Speech {
+    /// An empty box with the default look.
     pub fn new() -> Self {
         Self::default()
     }
@@ -102,6 +108,7 @@ impl Speech {
         self.pick
     }
 
+    /// Highlights choice `i` (kept within the choices).
     pub fn set_pick(&mut self, i: usize) {
         self.pick = i.min(self.choices.len().saturating_sub(1));
     }

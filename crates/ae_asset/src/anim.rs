@@ -15,6 +15,7 @@ use crate::model::{Animation, Channel, ChannelValues, Interpolation, Model, Prim
 /// Local transforms for every node of a model.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pose {
+    /// One transform per node, relative to its parent (as `Model::nodes`).
     pub locals: Vec<Transform>,
 }
 

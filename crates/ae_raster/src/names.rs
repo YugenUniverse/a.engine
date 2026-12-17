@@ -18,6 +18,7 @@ pub struct NameTable {
 }
 
 impl NameTable {
+    /// Names `id` of `kind` (replacing its old name).
     pub fn insert(&mut self, kind: &'static str, id: u32, name: impl Into<String>) {
         let name = name.into();
         if let Some(old) = self.to_name.insert((kind, id), name.clone()) {
@@ -26,10 +27,12 @@ impl NameTable {
         self.to_id.insert((kind, name), id);
     }
 
+    /// The name of `id` of `kind`.
     pub fn name(&self, kind: &'static str, id: u32) -> Option<&str> {
         self.to_name.get(&(kind, id)).map(String::as_str)
     }
 
+    /// The id named `name` of `kind`.
     pub fn id(&self, kind: &'static str, name: &str) -> Option<u32> {
         self.to_id.get(&(kind, name.to_string())).copied()
     }

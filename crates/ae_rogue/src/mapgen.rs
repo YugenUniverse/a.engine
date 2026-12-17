@@ -6,7 +6,9 @@ use ae_core::{Array2D, Point, Rect, Rng, pt};
 /// A generated dungeon: floor cells plus the rooms (for placing things).
 #[derive(Clone, Debug)]
 pub struct Dungeon {
+    /// `true` where one can walk.
     pub floor: Array2D<bool>,
+    /// The rooms carved (empty for caves).
     pub rooms: Vec<Rect>,
 }
 

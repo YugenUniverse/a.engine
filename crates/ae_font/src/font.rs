@@ -25,10 +25,15 @@ pub const FALLBACK_TTF: [&[u8]; 3] = [
 ];
 
 #[derive(Debug)]
+/// A font that didn't load.
 pub enum FontError {
+    /// The file couldn't be read.
     Io(PathBuf, std::io::Error),
+    /// Not a font file the rasterizer reads.
     Ttf(String),
+    /// A glyph sheet that isn't a readable image of 16×16 glyphs.
     Image(String),
+    /// A font spec (`AE_FONT`) that doesn't parse.
     Spec(String),
 }
 
@@ -56,16 +61,30 @@ pub enum FontSource {
     /// braille glyphs drawn procedurally): 4×6 or 6×8 cells.
     Tiny(crate::tiny::Tiny),
     /// A TrueType/OpenType file rasterized at `px` pixels.
-    Ttf { path: PathBuf, px: f32 },
+    Ttf {
+        /// The file.
+        path: PathBuf,
+        /// The size it is drawn at, in pixels.
+        px: f32,
+    },
     /// TTF data compiled into the program.
-    TtfBytes { bytes: &'static [u8], px: f32 },
+    TtfBytes {
+        /// The font file's bytes.
+        bytes: &'static [u8],
+        /// The size it is drawn at, in pixels.
+        px: f32,
+    },
     /// A 16×16 CP437 glyph sheet image (PNG), the classic roguelike format.
-    Sheet { path: PathBuf },
+    Sheet {
+        /// The image file.
+        path: PathBuf,
+    },
 }
 
 /// A font choice that can be loaded later; cheap to clone and store in configs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontSpec {
+    /// Where the glyphs come from.
     pub source: FontSource,
     /// Force a cell size; glyphs are centered in it. `None` = the font's own.
     pub cell: Option<(u32, u32)>,
@@ -84,6 +103,7 @@ impl Default for FontSpec {
 }
 
 impl FontSpec {
+    /// The built-in 8×8 font (classic square cells).
     pub fn builtin_8x8() -> Self {
         Self { source: FontSource::Builtin8x8, ..Default::default() }
     }
@@ -96,12 +116,15 @@ impl FontSpec {
     pub fn tiny_6x8() -> Self {
         Self { source: FontSource::Tiny(crate::tiny::Tiny::T6x8), ..Default::default() }
     }
+    /// A TTF/OTF file at `px` pixels.
     pub fn ttf(path: impl Into<PathBuf>, px: f32) -> Self {
         Self { source: FontSource::Ttf { path: path.into(), px }, ..Default::default() }
     }
+    /// TTF data compiled into the program, at `px` pixels.
     pub fn ttf_bytes(bytes: &'static [u8], px: f32) -> Self {
         Self { source: FontSource::TtfBytes { bytes, px }, ..Default::default() }
     }
+    /// A 16×16 CP437 glyph sheet image.
     pub fn sheet(path: impl Into<PathBuf>) -> Self {
         Self { source: FontSource::Sheet { path: path.into() }, ..Default::default() }
     }
@@ -114,6 +137,7 @@ impl FontSpec {
         self.cell = Some((w, h));
         self
     }
+    /// Draw box, block and braille glyphs procedurally (on), or from the font (off).
     pub fn procedural(mut self, on: bool) -> Self {
         self.procedural = on;
         self
@@ -153,6 +177,7 @@ impl FontSpec {
         Ok(spec)
     }
 
+    /// Loads the font: reads the file and sizes the cells.
     pub fn load(&self) -> Result<Font, FontError> {
         let px = match &self.source {
             FontSource::Ttf { px, .. } | FontSource::TtfBytes { px, .. } => Some(*px),

@@ -53,6 +53,8 @@
 //! assert!((y - 0.25).abs() < 0.02, "resting on the floor: {y}");
 //! ```
 
+#![warn(missing_docs)]
+
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -114,16 +116,22 @@ pub const PLANAR_DEPTH: f32 = 0.5;
 /// A collision shape, in the entity's own space (before its scale).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
+    /// A ball of this radius.
     Ball(f32),
     /// Half extents.
     Cuboid(Vec3),
     /// Upright: `half_height` of the straight part, then the round ends.
     Capsule {
+        /// Half the straight part's height.
         half_height: f32,
+        /// The radius.
         radius: f32,
     },
+    /// Upright.
     Cylinder {
+        /// Half its height.
         half_height: f32,
+        /// The radius.
         radius: f32,
     },
     /// The smallest convex shape around the points (rocks, barrels).
@@ -131,15 +139,20 @@ pub enum Shape {
     /// Triangles as they are (buildings, static props; best not on
     /// dynamic bodies).
     TriMesh {
+        /// The corners.
         vertices: Vec<Vec3>,
+        /// Three corners a triangle.
         indices: Vec<[u32; 3]>,
     },
     /// Ground heights on a square grid: `heights` row-major, z rows of x
     /// samples (as [`Heightmap`]), `resolution` samples a side spanning
     /// `size`, centred on the shape's origin.
     HeightField {
+        /// The heights, row-major.
         heights: Vec<f32>,
+        /// Samples a side.
         resolution: u32,
+        /// The width it spans.
         size: f32,
     },
 }
@@ -148,9 +161,11 @@ pub enum Shape {
 /// with a [`Body`] it is that body's shape.
 #[derive(Component, Clone, Debug, PartialEq)]
 pub struct Collider {
+    /// Its shape.
     pub shape: Shape,
     /// Where the shape sits in the entity's space.
     pub offset: Vec3,
+    /// How much it grips (0 = ice).
     pub friction: f32,
     /// Bounciness (0 = dead, 1 = bounces back as high).
     pub restitution: f32,
@@ -161,22 +176,27 @@ pub struct Collider {
 }
 
 impl Collider {
+    /// A collider of `shape`, with wood-like defaults.
     pub fn new(shape: Shape) -> Self {
         Self { shape, offset: Vec3::ZERO, friction: 0.7, restitution: 0.0, density: 600.0, sensor: false }
     }
 
+    /// A ball.
     pub fn ball(radius: f32) -> Self {
         Self::new(Shape::Ball(radius))
     }
 
+    /// A box of these half sizes.
     pub fn cuboid(half: Vec3) -> Self {
         Self::new(Shape::Cuboid(half))
     }
 
+    /// An upright capsule.
     pub fn capsule(half_height: f32, radius: f32) -> Self {
         Self::new(Shape::Capsule { half_height, radius })
     }
 
+    /// An upright cylinder.
     pub fn cylinder(half_height: f32, radius: f32) -> Self {
         Self::new(Shape::Cylinder { half_height, radius })
     }
@@ -228,18 +248,22 @@ impl Collider {
         Self::new(Shape::ConvexHull(pts))
     }
 
+    /// The same, moved in the entity's space.
     pub fn offset(self, offset: Vec3) -> Self {
         Self { offset, ..self }
     }
 
+    /// The same, with this friction.
     pub fn friction(self, friction: f32) -> Self {
         Self { friction, ..self }
     }
 
+    /// The same, this bouncy.
     pub fn restitution(self, restitution: f32) -> Self {
         Self { restitution, ..self }
     }
 
+    /// The same, this dense.
     pub fn density(self, density: f32) -> Self {
         Self { density, ..self }
     }
@@ -342,7 +366,9 @@ impl Collider {
 /// entered or left) or a body's with [`ReportContacts`].
 #[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Contact {
+    /// One of the two.
     pub a: Entity,
+    /// The other.
     pub b: Entity,
     /// Started touching (false: stopped).
     pub started: bool,
@@ -375,11 +401,17 @@ pub struct ReportContacts;
 pub struct Surface(pub &'static str);
 
 impl Surface {
+    /// Stone.
     pub const STONE: Surface = Surface("stone");
+    /// Wood.
     pub const WOOD: Surface = Surface("wood");
+    /// Metal.
     pub const METAL: Surface = Surface("metal");
+    /// Dirt.
     pub const DIRT: Surface = Surface("dirt");
+    /// Grass.
     pub const GRASS: Surface = Surface("grass");
+    /// Water.
     pub const WATER: Surface = Surface("water");
 }
 
@@ -396,7 +428,9 @@ pub fn surface_under(world: &World, at: Vec3, skip: &[Entity]) -> Option<(Entity
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 #[require(CharacterMove, CharacterState)]
 pub struct CharacterController {
+    /// The capsule's radius (m).
     pub radius: f32,
+    /// Its full height (m).
     pub height: f32,
     /// Steepest ground it walks up (radians from flat).
     pub max_slope: f32,
@@ -457,6 +491,7 @@ impl CharacterMove {
 /// footsteps, landing).
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct CharacterState {
+    /// Standing on something.
     pub grounded: bool,
     /// Sliding down ground too steep to stand on.
     pub sliding: bool,
@@ -471,7 +506,9 @@ pub struct CharacterState {
 /// A ray or sweep that hit something.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hit {
+    /// What it hit.
     pub entity: Entity,
+    /// Where.
     pub point: Vec3,
     /// The surface's outward normal there.
     pub normal: Vec3,
@@ -556,10 +593,12 @@ fn owner(c: &rp::Collider) -> Entity {
 }
 
 impl Physics {
+    /// Gravity (m/s²; down is −y).
     pub fn gravity(&self) -> Vec3 {
         from_r(self.world.gravity)
     }
 
+    /// Changes gravity.
     pub fn set_gravity(&mut self, g: Vec3) {
         self.world.gravity = to_r(g);
     }
@@ -704,6 +743,7 @@ impl Physics {
         self.bodies.len() + self.colliders.len()
     }
 
+    /// No bodies or colliders.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

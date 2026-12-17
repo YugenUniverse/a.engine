@@ -34,10 +34,13 @@ use crate::Ctx;
 /// One input an action can be bound to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Binding {
+    /// A keyboard key.
     Key(Key),
+    /// A mouse button.
     Mouse(MouseButton),
     /// The wheel: up (true) or down.
     Scroll(bool),
+    /// A gamepad button.
     Pad(PadButton),
     /// A gamepad axis pushed one way: positive (true) or negative.
     Axis(PadAxis, bool),
@@ -70,6 +73,7 @@ impl<A> Default for InputMap<A> {
 }
 
 impl<A: Copy + PartialEq> InputMap<A> {
+    /// An empty map: no actions, no layers.
     pub fn new() -> Self {
         Self::default()
     }
@@ -99,12 +103,14 @@ impl<A: Copy + PartialEq> InputMap<A> {
         self.layers.iter_mut().find(|l| l.name == context)
     }
 
+    /// Turns a context's bindings on or off (a menu's while it is open).
     pub fn set_active(&mut self, context: &str, on: bool) {
         if let Some(l) = self.layer_mut(context) {
             l.active = on;
         }
     }
 
+    /// Whether a context's bindings are on (false if there is no such context).
     pub fn is_active(&self, context: &str) -> bool {
         self.layers.iter().any(|l| l.name == context && l.active)
     }
@@ -114,6 +120,7 @@ impl<A: Copy + PartialEq> InputMap<A> {
         self.names.iter().map(|(a, n)| (*a, n.as_str()))
     }
 
+    /// The action's name, for menus and saved controls (`"?"` if unnamed).
     pub fn name(&self, a: A) -> &str {
         self.names.iter().find(|(x, _)| *x == a).map_or("?", |(_, n)| n.as_str())
     }

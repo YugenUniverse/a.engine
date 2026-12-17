@@ -14,9 +14,11 @@ use crate::geom::{Point, Rect, pt};
 
 /// Smallest and largest world zoom.
 pub const MIN_ZOOM: f32 = 1.0 / 16.0;
+/// See `MIN_ZOOM`.
 pub const MAX_ZOOM: f32 = 16.0;
 
 #[derive(Clone, Debug)]
+/// A camera over a grid world: where the screen's `view` looks, how near (zoom), following a point smoothly within a dead zone and kept inside `bounds`. `world_to_screen`, `screen_to_tile` and the like convert between them. Its shape matches the 3D cameras, so a game can move between them.
 pub struct Camera2D {
     view: Rect,
     center: (f32, f32),
@@ -39,6 +41,7 @@ pub struct Camera2D {
 }
 
 impl Camera2D {
+    /// A camera showing `view` (screen cells), at the world origin, zoom 1.
     pub fn new(view: Rect) -> Self {
         Self {
             view,
@@ -71,6 +74,7 @@ impl Camera2D {
         self.center
     }
 
+    /// The zoom now (2 = each world cell drawn 2×2).
     pub fn zoom(&self) -> f32 {
         self.zoom
     }

@@ -38,26 +38,33 @@ impl Grid {
         Self::filled(w, h, Cell::TRANSPARENT)
     }
 
+    /// `w × h` copies of `cell`.
     pub fn filled(w: i32, h: i32, cell: Cell) -> Self {
         let (w, h) = (w.max(0), h.max(0));
         Self { w, h, cells: vec![cell; (w * h) as usize] }
     }
 
+    /// Width in cells.
     pub fn width(&self) -> i32 {
         self.w
     }
+    /// Height in cells.
     pub fn height(&self) -> i32 {
         self.h
     }
+    /// Width and height.
     pub fn size(&self) -> Point {
         pt(self.w, self.h)
     }
+    /// Its area, at the origin.
     pub fn rect(&self) -> Rect {
         Rect::new(0, 0, self.w, self.h)
     }
+    /// Every cell, row-major.
     pub fn cells(&self) -> &[Cell] {
         &self.cells
     }
+    /// Every cell, row-major, to change.
     pub fn cells_mut(&mut self) -> &mut [Cell] {
         &mut self.cells
     }
@@ -68,6 +75,7 @@ impl Grid {
         &self.cells[start..start + self.w as usize]
     }
 
+    /// Whether `p` is inside.
     pub fn in_bounds(&self, p: Point) -> bool {
         p.x >= 0 && p.y >= 0 && p.x < self.w && p.y < self.h
     }
@@ -76,10 +84,12 @@ impl Grid {
         self.in_bounds(p).then(|| (p.y * self.w + p.x) as usize)
     }
 
+    /// The cell at `p` (`None` outside).
     pub fn get(&self, p: Point) -> Option<&Cell> {
         self.idx(p).map(|i| &self.cells[i])
     }
 
+    /// The cell at `p`, to change (`None` outside).
     pub fn get_mut(&mut self, p: Point) -> Option<&mut Cell> {
         self.idx(p).map(move |i| &mut self.cells[i])
     }

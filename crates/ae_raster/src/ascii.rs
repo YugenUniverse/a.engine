@@ -33,6 +33,7 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// Every mode, in the order the examples' keys 1–6 pick them.
     pub const ALL: [Mode; 6] = [Mode::Ramp, Mode::Edges, Mode::HalfBlock, Mode::Quadrant, Mode::Braille, Mode::Shapes];
 
     /// A good sub-cell resolution (pixels per cell) for this mode.
@@ -52,6 +53,7 @@ impl Mode {
         Mode::ALL.iter().position(|m| *m == self).unwrap_or(0)
     }
 
+    /// Its name, as `parse` reads it ("edges").
     pub fn name(self) -> &'static str {
         match self {
             Mode::Ramp => "ramp",
@@ -108,11 +110,15 @@ pub const LETTERS: &str = ".,:;-~=+*|/\\_()<>!?ivxcrszunoeaqpdbkhwmgyQOUDGHKMNRW
 pub const RAMP_LONG: &str = " .'`^\",:;Il!i><~+_-?][}{1)(|/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$";
 
 #[derive(Clone, Debug)]
+/// How a picture becomes cells: the mode, the glyphs, colour, exposure and the rest. Start from `Style::letters()` (the 3D look) or `Style::new(mode)`.
 pub struct Style {
+    /// How glyphs are picked.
     pub mode: Mode,
     /// Characters from dark to bright (Ramp, and inside Edges).
     pub ramp: Vec<char>,
+    /// How cells are coloured.
     pub color: ColorStyle,
+    /// What goes behind the glyphs.
     pub background: Background,
     /// Ordered (Bayer) dithering: smoother gradients with few levels.
     pub dither: bool,
@@ -151,6 +157,7 @@ pub struct Style {
     /// a scene reads the same from a bright fire to a dark field, and a
     /// new scene needs no tuning. See [`AutoExposure`].
     pub auto_exposure: Option<AutoExposure>,
+    /// Below 1 brightens the shadows.
     pub gamma: f32,
     /// Edge sensitivity: lower finds more edges (Edges mode).
     pub edge_threshold: f32,
@@ -170,6 +177,7 @@ pub struct Style {
     /// faint tint), and the least brightness they keep (0..1 of the ramp),
     /// so one standing in shadow still shows as letters.
     pub figure_pale: f32,
+    /// See `figure_pale`.
     pub figure_floor: f32,
     /// Brightness at which a braille dot turns on (with `dither`, the
     /// dither pattern is spread around it).
@@ -218,6 +226,7 @@ pub struct History {
 }
 
 impl History {
+    /// Nothing remembered yet.
     pub fn new() -> Self {
         Self::default()
     }
@@ -277,6 +286,7 @@ pub struct AutoExposure {
     pub key: f32,
     /// Least and most the exposure is multiplied by.
     pub min: f32,
+    /// See `min`.
     pub max: f32,
     /// How fast it adapts (1/s; ~1.5: most of the way in a second or two).
     pub speed: f32,
@@ -459,6 +469,7 @@ impl Default for Style {
 }
 
 impl Style {
+    /// The defaults for `mode`.
     pub fn new(mode: Mode) -> Self {
         Self { mode, ..Self::default() }
     }
@@ -1188,7 +1199,9 @@ fn braille_cell(
 /// Glyph coverage sampled on a small grid, for shape matching.
 #[derive(Clone, Debug)]
 pub struct GlyphSet {
+    /// Samples across a glyph.
     pub sx: usize,
+    /// Samples down a glyph.
     pub sy: usize,
     glyphs: Vec<(char, Vec<f32>, f32)>,
     max_mean: f32,
@@ -1238,6 +1251,7 @@ impl GlyphSet {
         Self::from_font(&font, ASCII, sx, sy)
     }
 
+    /// Glyphs in the set.
     pub fn len(&self) -> usize {
         self.glyphs.len()
     }
@@ -1260,6 +1274,7 @@ impl GlyphSet {
         self.max_mean
     }
 
+    /// No glyphs.
     pub fn is_empty(&self) -> bool {
         self.glyphs.is_empty()
     }

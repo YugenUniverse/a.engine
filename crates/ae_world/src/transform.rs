@@ -14,10 +14,13 @@ use bevy_ecs::prelude::*;
 pub struct Transform {
     // Saved files leave out the parts at their defaults.
     #[serde(skip_serializing_if = "is_zero")]
+    /// Where, relative to the parent.
     pub translation: Vec3,
     #[serde(skip_serializing_if = "is_identity")]
+    /// Turned how.
     pub rotation: Quat,
     #[serde(skip_serializing_if = "is_one")]
+    /// Scaled how.
     pub scale: Vec3,
 }
 
@@ -40,20 +43,25 @@ impl Default for Transform {
 }
 
 impl Transform {
+    /// At the parent's origin, unturned, unscaled.
     pub const IDENTITY: Self = Self { translation: Vec3::ZERO, rotation: Quat::IDENTITY, scale: Vec3::ONE };
 
+    /// At (x, y, z).
     pub fn from_xyz(x: f32, y: f32, z: f32) -> Self {
         Self::from_translation(Vec3::new(x, y, z))
     }
 
+    /// At `translation`.
     pub fn from_translation(translation: Vec3) -> Self {
         Self { translation, ..Self::IDENTITY }
     }
 
+    /// Turned by `rotation`.
     pub fn from_rotation(rotation: Quat) -> Self {
         Self { rotation, ..Self::IDENTITY }
     }
 
+    /// Scaled by `scale`.
     pub fn from_scale(scale: Vec3) -> Self {
         Self { scale, ..Self::IDENTITY }
     }
@@ -64,14 +72,17 @@ impl Transform {
         Self { translation, rotation, scale }
     }
 
+    /// The same, at `translation`.
     pub fn with_translation(self, translation: Vec3) -> Self {
         Self { translation, ..self }
     }
 
+    /// The same, turned by `rotation`.
     pub fn with_rotation(self, rotation: Quat) -> Self {
         Self { rotation, ..self }
     }
 
+    /// The same, scaled by `scale`.
     pub fn with_scale(self, scale: Vec3) -> Self {
         Self { scale, ..self }
     }
@@ -89,10 +100,12 @@ impl Transform {
         Self { rotation, ..self }
     }
 
+    /// As a matrix: scale, then rotation, then translation.
     pub fn matrix(&self) -> Mat4 {
         Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
     }
 
+    /// A point from its space to the parent's.
     pub fn transform_point(&self, p: Vec3) -> Vec3 {
         self.translation + self.rotation * (self.scale * p)
     }
@@ -102,14 +115,17 @@ impl Transform {
         self.rotation * Vec3::NEG_Z
     }
 
+    /// +X, its right.
     pub fn right(&self) -> Vec3 {
         self.rotation * Vec3::X
     }
 
+    /// +Y, its up.
     pub fn up(&self) -> Vec3 {
         self.rotation * Vec3::Y
     }
 
+    /// Moves it by `by`.
     pub fn translate(&mut self, by: Vec3) {
         self.translation += by;
     }
@@ -125,6 +141,7 @@ impl Transform {
         self.rotation = (self.rotation * Quat::from_axis_angle(axis, angle)).normalize();
     }
 
+    /// Turns around its own X axis (pitch).
     pub fn rotate_local_x(&mut self, angle: f32) {
         self.rotate_local(Vec3::X, angle);
     }
@@ -134,6 +151,7 @@ impl Transform {
         self.rotate_local(Vec3::Y, angle);
     }
 
+    /// Turns around its own Z axis (roll).
     pub fn rotate_local_z(&mut self, angle: f32) {
         self.rotate_local(Vec3::Z, angle);
     }
@@ -162,22 +180,27 @@ impl Default for GlobalTransform {
 }
 
 impl GlobalTransform {
+    /// As a matrix.
     pub fn matrix(&self) -> Mat4 {
         self.0
     }
 
+    /// Where it is in the world.
     pub fn translation(&self) -> Vec3 {
         self.0.w_axis.truncate()
     }
 
+    /// A point from its space to the world.
     pub fn transform_point(&self, p: Vec3) -> Vec3 {
         self.0.transform_point3(p)
     }
 
+    /// A direction from its space to the world (scaled, not moved).
     pub fn transform_vector(&self, v: Vec3) -> Vec3 {
         self.0.transform_vector3(v)
     }
 
+    /// As a translation, rotation and scale (a shear is lost).
     pub fn to_transform(&self) -> Transform {
         Transform::from_matrix(self.0)
     }

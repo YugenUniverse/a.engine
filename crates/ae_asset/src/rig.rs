@@ -46,6 +46,7 @@ pub struct Rig {
 }
 
 impl Rig {
+    /// No bones, no parts.
     pub fn new() -> Self {
         Self::default()
     }
@@ -60,6 +61,7 @@ impl Rig {
         Bone(self.names.len() - 1)
     }
 
+    /// Bones added.
     pub fn bone_count(&self) -> usize {
         self.names.len()
     }

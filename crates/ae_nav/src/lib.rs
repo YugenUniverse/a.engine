@@ -22,6 +22,8 @@
 //! Grid games (a roguelike's tiles) use `ae_rogue`'s A* and Dijkstra maps
 //! straight on their map instead.
 
+#![warn(missing_docs)]
+
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -54,6 +56,7 @@ pub struct NavSettings {
     pub step: f32,
     /// Probes start this high (m, world y) and go down `depth`.
     pub top: f32,
+    /// How far down probes reach (m).
     pub depth: f32,
 }
 
@@ -74,8 +77,11 @@ impl NavSettings {
 /// normal's y) and the room above it (to the next solid).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Floor {
+    /// The floor's height (world y).
     pub y: f32,
+    /// Its normal's y: 1 is flat.
     pub up: f32,
+    /// Room above it to the next solid (m).
     pub headroom: f32,
 }
 
@@ -233,6 +239,7 @@ impl NavGrid {
         }
     }
 
+    /// What the grid was built with.
     pub fn settings(&self) -> &NavSettings {
         &self.settings
     }
@@ -242,6 +249,7 @@ impl NavGrid {
         self.y.len()
     }
 
+    /// No walkable floor at all.
     pub fn is_empty(&self) -> bool {
         self.y.is_empty()
     }
@@ -474,7 +482,9 @@ pub enum NavStatus {
     /// No goal.
     #[default]
     Idle,
+    /// Walking toward the goal.
     Moving,
+    /// Within `arrive` of the goal.
     Arrived,
     /// The goal can't be reached from here.
     NoPath,
@@ -486,6 +496,7 @@ pub enum NavStatus {
 #[derive(Component, Clone, Debug)]
 #[require(CharacterMove)]
 pub struct NavAgent {
+    /// Where to go; `None` stands still.
     pub goal: Option<Vec3>,
     /// Walking speed (m/s).
     pub speed: f32,
@@ -495,6 +506,7 @@ pub struct NavAgent {
     pub slow: f32,
     /// Step aside for other characters.
     pub avoid: bool,
+    /// Where it is in reaching the goal (set by the navigation system).
     pub status: NavStatus,
     path: Vec<Vec3>,
     at: usize,
@@ -522,6 +534,7 @@ impl Default for NavAgent {
 }
 
 impl NavAgent {
+    /// An agent walking at `speed` m/s, with no goal.
     pub fn new(speed: f32) -> Self {
         Self { speed, ..Self::default() }
     }
@@ -532,6 +545,7 @@ impl NavAgent {
         self
     }
 
+    /// The same, heading for `goal`.
     pub fn going_to(mut self, goal: Vec3) -> Self {
         self.goal = Some(goal);
         self

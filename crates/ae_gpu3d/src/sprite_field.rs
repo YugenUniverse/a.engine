@@ -31,14 +31,17 @@ struct Chunk {
 }
 
 impl SpriteField {
+    /// Sprites in the field.
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// No sprites.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// Chunks the field is split into (for culling).
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
     }
@@ -153,6 +156,7 @@ pub struct SpriteBudget {
 }
 
 impl SpriteBudget {
+    /// A budget of `total` sprites a frame.
     pub fn new(total: u32) -> Self {
         Self { total, settle: 0.3, range: (1.0 / 64.0, 64.0), log_scale: None, planned: 0 }
     }

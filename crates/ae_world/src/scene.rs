@@ -216,16 +216,19 @@ impl SceneRegistry {
         }
     }
 
+    /// Names a mesh, for saved files.
     pub fn name_mesh(&mut self, id: MeshId, name: &str) -> &mut Self {
         self.names.insert("mesh", id.index(), name);
         self
     }
 
+    /// Names a glyph set, for saved files.
     pub fn name_glyph_set(&mut self, id: GlyphSetId, name: &str) -> &mut Self {
         self.names.insert("glyph set", id.0, name);
         self
     }
 
+    /// Names a texture, for saved files.
     pub fn name_texture(&mut self, id: TextureId, name: &str) -> &mut Self {
         self.names.insert("texture", id.0, name);
         self
@@ -280,12 +283,14 @@ impl SceneRegistry {
         })
     }
 
+    /// Reads a prefab from a RON file.
     pub fn load_file(&self, path: impl AsRef<Path>) -> Result<Prefab, SceneError> {
         let path = path.as_ref();
         let text = ae_core::files::read_to_string(path).map_err(|e| SceneError(format!("{}: {e}", path.display())))?;
         self.load(&text).map_err(|e| SceneError(format!("{}: {}", path.display(), e.0)))
     }
 
+    /// Writes a prefab as a RON file.
     pub fn save_file(&self, prefab: &Prefab, path: impl AsRef<Path>) -> Result<(), SceneError> {
         let path = path.as_ref();
         std::fs::write(path, self.save(prefab)?).map_err(|e| SceneError(format!("{}: {e}", path.display())))
@@ -338,6 +343,7 @@ impl Prefab {
         count(&self.roots)
     }
 
+    /// No entities.
     pub fn is_empty(&self) -> bool {
         self.roots.is_empty()
     }

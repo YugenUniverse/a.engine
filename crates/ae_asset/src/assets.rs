@@ -41,6 +41,7 @@ use crate::model::Model;
 
 /// Something [`Assets`] can load from a file.
 pub trait Asset: Sized + Send + Sync + 'static {
+    /// Reads it from `path` (on a loader thread), or says why not.
     fn load(path: &Path) -> Result<Self, String>;
 }
 
@@ -89,6 +90,7 @@ pub struct Handle<T> {
 }
 
 impl<T> Handle<T> {
+    /// Its id, the same for every handle to the same file.
     pub fn id(self) -> AssetId {
         self.id
     }
@@ -120,7 +122,9 @@ impl<T> std::fmt::Debug for Handle<T> {
 /// Where an asset is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LoadState {
+    /// Still loading.
     Loading,
+    /// Loaded, ready to use.
     Ready,
     /// The first load failed (a failed reload keeps the asset ready).
     Failed(String),
@@ -129,13 +133,18 @@ pub enum LoadState {
 /// What [`Assets::update`] found.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AssetEvent {
+    /// Which asset.
     pub id: AssetId,
+    /// Its file.
     pub path: PathBuf,
+    /// What happened.
     pub kind: AssetEventKind,
 }
 
 #[derive(Clone, Debug, PartialEq)]
+/// What happened to an asset.
 pub enum AssetEventKind {
+    /// Loaded for the first time.
     Loaded,
     /// Changed on disk and loaded again.
     Reloaded,
@@ -384,6 +393,7 @@ impl Assets {
         self.slots.get(handle.id.0 as usize)?.value.clone()?.downcast().ok()
     }
 
+    /// Where the asset is: loading, ready or failed.
     pub fn state<T>(&self, handle: Handle<T>) -> LoadState {
         match self.slots.get(handle.id.0 as usize) {
             Some(s) if s.value.is_some() => LoadState::Ready,
@@ -399,6 +409,7 @@ impl Assets {
         self.slots.get(handle.id.0 as usize).map_or(0, |s| s.version)
     }
 
+    /// The file it comes from.
     pub fn path<T>(&self, handle: Handle<T>) -> Option<&Path> {
         self.slots.get(handle.id.0 as usize).map(|s| s.path.as_path())
     }

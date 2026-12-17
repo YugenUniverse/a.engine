@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 /// A step of a quest: its id and what the journal says at it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stage {
+    /// Its id, unique in the quest.
     pub id: String,
+    /// What the journal says.
     pub text: String,
     /// The quest is over here.
     pub last: bool,
@@ -15,9 +17,13 @@ pub struct Stage {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+/// A quest: its id, its title and its stages, in order.
 pub struct Quest {
+    /// Its id, unique among the quests.
     pub id: String,
+    /// Its title in the journal.
     pub title: String,
+    /// Its stages, in the order written.
     pub stages: Vec<Stage>,
     /// The game's own (`giver: Wren`, `reward: 20 gold`), in the order
     /// written.
@@ -39,16 +45,19 @@ impl Quest {
         self.get(key)?.parse().ok()
     }
 
+    /// The stage `id`.
     pub fn stage(&self, id: &str) -> Option<&Stage> {
         self.stages.iter().find(|s| s.id == id)
     }
 }
 
 impl Stage {
+    /// One of the stage's own fields (`marker`).
     pub fn get(&self, key: &str) -> Option<&str> {
         field(&self.fields, key)
     }
 
+    /// One of the stage's own fields, parsed (`None` if absent or unparsable).
     pub fn get_as<T: std::str::FromStr>(&self, key: &str) -> Option<T> {
         self.get(key)?.parse().ok()
     }
@@ -108,6 +117,7 @@ impl Quests {
         Ok(Quests(out))
     }
 
+    /// The quest `id`.
     pub fn get(&self, id: &str) -> Option<&Quest> {
         self.0.iter().find(|q| q.id == id)
     }
@@ -126,12 +136,15 @@ pub struct Journal {
 pub struct JournalEntry {
     /// The quest's id and the stage reached (to look up their fields).
     pub quest: String,
+    /// See `quest`.
     pub stage: String,
+    /// The quest's title.
     pub title: String,
     /// What it says now (the stage reached last).
     pub now: String,
     /// What it said before, oldest first.
     pub before: Vec<String>,
+    /// The quest is over.
     pub done: bool,
 }
 

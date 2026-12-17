@@ -29,6 +29,7 @@ impl std::fmt::Debug for Terrain {
 }
 
 impl Terrain {
+    /// The ground is `heights`.
     pub fn new(heights: impl HeightField + 'static) -> Self {
         Self(Arc::new(heights))
     }
@@ -38,10 +39,12 @@ impl Terrain {
         Self(field)
     }
 
+    /// The ground's height at (x, z).
     pub fn height_at(&self, x: f32, z: f32) -> f32 {
         self.0.height_at(x, z)
     }
 
+    /// Whether there is no ground at (x, z) (a cave mouth).
     pub fn is_hole(&self, x: f32, z: f32) -> bool {
         self.0.is_hole(x, z)
     }
@@ -64,8 +67,11 @@ impl Terrain {
 #[derive(Component, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct OnGround {
+    /// Height above the ground.
     pub offset: f32,
+    /// How much it leans with the slope (0 upright, 1 flush).
     pub tilt: f32,
+    /// The width the slope is measured over.
     pub span: f32,
     /// The lean applied this frame (world transform only).
     #[serde(skip)]
@@ -126,13 +132,17 @@ pub fn stand_on_ground(terrain: Option<Res<Terrain>>, mut q: Query<(&mut Transfo
 #[require(Transform)]
 #[serde(default)]
 pub struct TerrainPatch {
+    /// The width it spans (world units).
     pub size: f32,
+    /// Samples a side.
     pub resolution: u32,
     /// Row-major heights, z rows of x samples, from the -x -z corner.
     pub heights: Vec<f32>,
     /// Weights of layers 0–3 per sample (0–255 each); empty: all layer 0.
     pub paint: Vec<[u8; 4]>,
+    /// How it is drawn.
     pub material: ae_raster::Material,
+    /// It is the ground things stand on (the first such patch counts).
     pub ground: bool,
 }
 
@@ -155,6 +165,7 @@ impl TerrainPatch {
     /// are held to it.
     pub const MAX_RESOLUTION: u32 = 2049;
 
+    /// A flat patch of `size`, `resolution` samples a side.
     pub fn flat(size: f32, resolution: u32, material: ae_raster::Material) -> Self {
         let n = resolution.clamp(2, Self::MAX_RESOLUTION);
         Self { size, resolution: n, heights: vec![0.0; (n * n) as usize], paint: Vec::new(), material, ground: true }

@@ -11,7 +11,9 @@ use glam::{Mat4, Vec3};
 /// shadow edges don't crawl.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shadow {
+    /// The middle of the area that gets shadows (follow the player).
     pub center: Vec3,
+    /// How far around `center` shadows reach.
     pub radius: f32,
     /// Shadow map size in texels (square).
     pub resolution: u32,
@@ -73,6 +75,7 @@ impl Shadow {
         t * t * (3.0 - 2.0 * t)
     }
 
+    /// The map's size in texels, kept within 16..=4096.
     pub fn resolution(&self) -> u32 {
         self.resolution.clamp(16, 4096)
     }
@@ -91,6 +94,7 @@ impl Shadow {
 /// Distance fog: things fade toward `color` with distance from the camera.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Fog {
+    /// What things fade to.
     pub color: Vec3,
     /// How fast it thickens (per world unit) after `start`.
     pub density: f32,
@@ -110,9 +114,13 @@ impl Fog {
 /// row 0 at the top (light-space y = +1).
 #[derive(Clone, Debug)]
 pub struct ShadowMap {
+    /// Texels a side.
     pub size: usize,
+    /// Depth per texel, row-major.
     pub depth: Vec<f32>,
+    /// World to light space.
     pub view_proj: Mat4,
+    /// The settings it was made with.
     pub settings: Shadow,
 }
 

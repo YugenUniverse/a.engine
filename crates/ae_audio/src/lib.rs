@@ -23,6 +23,8 @@
 //! assert!(heard.rms() > 0.001);
 //! ```
 
+#![warn(missing_docs)]
+
 pub mod synth;
 
 use std::path::Path;
@@ -95,6 +97,7 @@ impl Sound {
         self
     }
 
+    /// Whether it plays round and round.
     pub fn is_looping(&self) -> bool {
         self.data.settings.loop_region.is_some()
     }
@@ -118,6 +121,7 @@ impl Sound {
 /// or softer, so a sound heard again and again (footsteps, blows) doesn't
 /// repeat like a machine.
 pub struct Sfx {
+    /// The takes, at least one.
     pub sounds: Vec<Sound>,
     /// Gain (1: as recorded).
     pub gain: f32,
@@ -143,6 +147,7 @@ impl Clone for Sfx {
 }
 
 impl Sfx {
+    /// An effect of these takes (at least one), played as recorded. Panics on none.
     pub fn new(sounds: Vec<Sound>) -> Self {
         assert!(!sounds.is_empty(), "an Sfx needs a sound");
         let seed = sounds.len() as u64 * 0x2545_F491_4F6C_DD1D + sounds[0].data.frames.len() as u64;
@@ -156,6 +161,7 @@ impl Sfx {
         }
     }
 
+    /// An effect of one take.
     pub fn one(sound: Sound) -> Self {
         Self::new(vec![sound])
     }
@@ -165,6 +171,7 @@ impl Sfx {
         Self::new(takes.into_iter().map(|s| Sound::from_samples(&s)).collect())
     }
 
+    /// The same, at this gain.
     pub fn gain(mut self, gain: f32) -> Self {
         self.gain = gain;
         self
@@ -215,10 +222,12 @@ impl Sfx {
 pub struct Voice(StaticSoundHandle);
 
 impl Voice {
+    /// Stops it, fading out over `fade` seconds.
     pub fn stop(&mut self, fade: f32) {
         self.0.stop(tween(fade));
     }
 
+    /// Changes its gain (1: as played), over `fade` seconds.
     pub fn set_gain(&mut self, gain: f32, fade: f32) {
         self.0.set_volume(decibels(gain), tween(fade));
     }
@@ -228,6 +237,7 @@ impl Voice {
         self.0.set_playback_rate(PlaybackRate(rate as f64), tween(fade));
     }
 
+    /// Whether it has stopped (played out or stopped).
     pub fn finished(&self) -> bool {
         self.0.state() == kira::sound::PlaybackState::Stopped
     }
@@ -242,10 +252,12 @@ pub struct Footsteps {
 }
 
 impl Footsteps {
+    /// No sets yet.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Adds the steps for `surface`.
     pub fn with(mut self, surface: &'static str, sfx: Sfx) -> Self {
         self.sets.push((surface, sfx));
         self
@@ -256,6 +268,7 @@ impl Footsteps {
         self.sets.iter().find(|(s, _)| *s == surface).or(self.sets.first()).map(|(_, x)| x)
     }
 
+    /// The surfaces with a set, in the order added.
     pub fn surfaces(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.sets.iter().map(|(s, _)| *s)
     }
@@ -324,6 +337,7 @@ impl Speaker {
 /// volume (all under the master volume).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Bus {
+    /// Music.
     Music,
     /// Blows, steps, the things that happen.
     Effects,
@@ -334,6 +348,7 @@ pub enum Bus {
 }
 
 impl Bus {
+    /// Every bus.
     pub const ALL: [Bus; 4] = [Bus::Music, Bus::Effects, Bus::Ambience, Bus::Voice];
 
     fn index(self) -> usize {
@@ -344,11 +359,17 @@ impl Bus {
 /// Volume settings (linear, 0..1), saved with a game's settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Volumes {
+    /// Everything (0..=1).
     pub master: f32,
+    /// The music bus (0..=1, under `master`).
     pub music: f32,
+    /// The effects bus.
     pub effects: f32,
+    /// The ambience bus.
     pub ambience: f32,
+    /// The voice bus.
     pub voice: f32,
+    /// Silence everything, keeping the volumes.
     pub muted: bool,
 }
 
@@ -361,6 +382,7 @@ impl Default for Volumes {
 }
 
 impl Volumes {
+    /// A bus's volume.
     pub fn of(&self, bus: Bus) -> f32 {
         match bus {
             Bus::Music => self.music,
@@ -370,6 +392,7 @@ impl Volumes {
         }
     }
 
+    /// A bus's volume, to change.
     pub fn of_mut(&mut self, bus: Bus) -> &mut f32 {
         match bus {
             Bus::Music => &mut self.music,
@@ -457,6 +480,7 @@ pub struct Emitter {
 }
 
 impl Emitter {
+    /// Where it is.
     pub fn position(&self) -> Vec3 {
         self.at
     }
@@ -474,6 +498,7 @@ impl Emitter {
         }
     }
 
+    /// How muffled it is now (0: clear, 1: fully behind walls).
     pub fn occlusion(&self) -> f32 {
         self.occlusion
     }
@@ -526,6 +551,7 @@ impl Emitter {
 /// the edge it fades into what's around.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReverbZone {
+    /// Its middle.
     pub center: Vec3,
     /// Fully inside this near...
     pub radius: f32,
@@ -576,10 +602,12 @@ pub fn reverb_at(zones: &[ReverbZone], outside: &ReverbZone, at: Vec3) -> (f32, 
 /// game goes ([`Audio::set_layers`]); they stay in time.
 #[derive(Clone)]
 pub struct Music {
+    /// The layers, looping (see [`Audio::set_layers`]).
     pub layers: Vec<Sound>,
 }
 
 impl Music {
+    /// Music of these layers, each made to loop.
     pub fn new(layers: Vec<Sound>) -> Self {
         Self { layers: layers.into_iter().map(Sound::looping).collect() }
     }
@@ -622,6 +650,7 @@ pub struct Audio<B: Backend = DefaultBackend> {
     reverb_now: (f32, f32, f32),
     /// Reverb zones, and the open air's reverb (where no zone is).
     pub zones: Vec<ReverbZone>,
+    /// The reverb where no zone is.
     pub outside: ReverbZone,
     volumes: Volumes,
     clock: ClockHandle,
@@ -704,6 +733,7 @@ impl<B: Backend> Audio<B> {
         Ok(audio)
     }
 
+    /// The volumes as last set.
     pub fn volumes(&self) -> Volumes {
         self.volumes
     }
@@ -732,6 +762,7 @@ impl<B: Backend> Audio<B> {
         self.listener.set_orientation(rotation, tween(0.03));
     }
 
+    /// Where the listener is.
     pub fn listener(&self) -> Vec3 {
         self.hearing
     }
@@ -821,6 +852,7 @@ impl<B: Backend> Audio<B> {
         &self.mix
     }
 
+    /// Stops the music, fading out over `fade` seconds.
     pub fn stop_music(&mut self, fade: f32) {
         if let Some(mut m) = self.music.take() {
             for v in &mut m.voices {

@@ -51,8 +51,11 @@ pub struct GroundField {
     pub height: f32,
     /// Height above the ground where grass takes its light.
     pub grass_light_height: f32,
+    /// How grass moves.
     pub grass: GrassLayer,
+    /// How water moves.
     pub water: WaterLayer,
+    /// How soft ground (snow, sand) takes prints.
     pub soft: SoftLayer,
 }
 
@@ -161,9 +164,13 @@ impl GroundField {
 pub struct FieldLayers(pub u32);
 
 impl FieldLayers {
+    /// The grass layer.
     pub const GRASS: Self = Self(1);
+    /// The water layer.
     pub const WATER: Self = Self(2);
+    /// The soft ground layer.
     pub const SOFT: Self = Self(4);
+    /// Every layer.
     pub const ALL: Self = Self(7);
 }
 
@@ -179,6 +186,7 @@ impl std::ops::BitOr for FieldLayers {
 pub struct FieldPush {
     /// World xz of the push.
     pub at: Vec2,
+    /// How far it reaches (world units).
     pub radius: f32,
     /// Lean added per second at the centre (fades to 0 at the radius).
     pub strength: f32,

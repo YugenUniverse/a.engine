@@ -22,8 +22,11 @@ use crate::mesh::Mesh;
 /// edge sample holds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Heightmap {
+    /// The minimum corner (x, z).
     pub origin: Vec2,
+    /// The width it spans (world units).
     pub size: f32,
+    /// Samples a side.
     pub resolution: u32,
     /// Row-major heights, z rows of x samples.
     pub heights: Vec<f32>,
@@ -150,6 +153,7 @@ impl Heightmap {
 /// (an endless procedural land). Terrain chunks, things standing on the
 /// ground and the ground field all read one.
 pub trait HeightField: Send + Sync {
+    /// The ground's height at (x, z).
     fn height_at(&self, x: f32, z: f32) -> f32;
 
     /// Is there a hole at `x`, `z`? (No, unless the field says so.)

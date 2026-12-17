@@ -4,6 +4,8 @@
 //! `ae_render`. That separation is what lets one game run in a GPU window
 //! and in a terminal unchanged.
 
+#![warn(missing_docs)]
+
 pub mod anim;
 pub mod array2d;
 pub mod boxdraw;
@@ -12,10 +14,10 @@ pub mod cell;
 pub mod color;
 pub mod cp437;
 pub mod export;
+pub mod files;
 pub mod geom;
 pub mod grid;
 pub mod input;
-pub mod files;
 pub mod jobs;
 pub mod layers;
 pub mod markup;

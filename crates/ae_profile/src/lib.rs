@@ -31,6 +31,8 @@
 //! `ae_app` turns it on with F3 (an overlay of the frame history) or
 //! `AE_PROFILE=1`.
 
+#![warn(missing_docs)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -58,6 +60,7 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }
 
+/// Whether spans are being recorded.
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
@@ -77,6 +80,7 @@ fn state() -> MutexGuard<'static, State> {
 /// A span of a thread's time, one row of a frame's timeline.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpanTime {
+    /// The span's name.
     pub name: &'static str,
     /// The thread (0: the first to record a span, usually the main one).
     pub thread: u32,
@@ -84,6 +88,7 @@ pub struct SpanTime {
     pub depth: u8,
     /// Its start from the frame's start, and its length (milliseconds).
     pub start: f32,
+    /// How long it ran (milliseconds).
     pub ms: f32,
     /// Allocations made while it ran (by any thread; counted with
     /// [`CountingAlloc`], else 0).
@@ -157,6 +162,7 @@ impl Drop for Span {
 /// One frame as recorded.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
+    /// Counts frames from the start.
     pub index: u64,
     /// From this frame's mark to the next (milliseconds).
     pub ms: f32,
@@ -169,6 +175,7 @@ pub struct Frame {
     /// Allocations made in it, and the heap in use at its end (with
     /// [`CountingAlloc`] installed).
     pub allocs: u64,
+    /// Bytes of heap in use at the frame's end.
     pub heap: usize,
 }
 
@@ -297,11 +304,17 @@ pub fn clear() {
 /// Frame times summed up: the average and the slow end.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FrameStats {
+    /// Frames summed.
     pub count: usize,
+    /// The average (milliseconds).
     pub avg: f32,
+    /// The median: half the frames took longer.
     pub p50: f32,
+    /// One frame in twenty took longer.
     pub p95: f32,
+    /// One frame in a hundred took longer.
     pub p99: f32,
+    /// The slowest.
     pub max: f32,
 }
 
@@ -338,11 +351,13 @@ impl std::fmt::Display for FrameStats {
 /// A span's or pass's time over some frames.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stat {
+    /// The span's or pass's name.
     pub name: &'static str,
     /// How deep it usually sits (CPU spans).
     pub depth: u8,
     /// Milliseconds a frame, on average and at most.
     pub ms: f32,
+    /// At most in one frame (milliseconds).
     pub max: f32,
     /// Times a frame it ran, on average.
     pub calls: f32,
@@ -365,6 +380,7 @@ pub struct Report {
     pub allocs: f32,
     /// Each value ([`value`]) averaged over the frames that kept it.
     pub values: Vec<(&'static str, f64)>,
+    /// Bytes of heap in use at the last frame's end.
     pub heap: usize,
 }
 
@@ -537,6 +553,7 @@ fn allocations() -> u64 {
 pub struct Memory {
     /// Bytes in use now, and the most ever.
     pub live: usize,
+    /// The most bytes ever in use at once.
     pub peak: usize,
     /// Allocations since the start.
     pub allocs: u64,

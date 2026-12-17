@@ -14,6 +14,8 @@
 //! run(Config::default(), Hi).unwrap();
 //! ```
 
+#![warn(missing_docs)]
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io;
@@ -53,20 +55,26 @@ pub enum BackendKind {
     /// GPU window when a display is available, else the terminal.
     #[default]
     Auto,
+    /// The GPU window.
     Gpu,
+    /// The terminal this runs in.
     Terminal,
     /// No output; run this many frames, then print the last one as text.
     Headless(u32),
 }
 
 #[derive(Clone, Debug)]
+/// How a game starts: its window, grid and pace. Start from `Config::default()`.
 pub struct Config {
+    /// The window's title.
     pub title: String,
     /// Grid size in cells.
     pub cols: i32,
+    /// Rows; see `cols`.
     pub rows: i32,
     /// Target frames per second.
     pub fps: u32,
+    /// Where it shows (`--gpu`, `--term` and `AE_BACKEND` override it).
     pub backend: BackendKind,
     /// What the screen is cleared to before each `draw`.
     pub clear: Cell,
@@ -115,7 +123,9 @@ impl Default for Config {
 
 /// Your game. `update` runs logic, `draw` paints the screen; both once per frame.
 pub trait Game {
+    /// Advance the game: read input from `ctx`, change state. Called once a frame before `draw`.
     fn update(&mut self, ctx: &mut Ctx);
+    /// Draw the game into `screen` (cleared to `Config::clear` first).
     fn draw(&mut self, ctx: &Ctx, screen: &mut Grid);
 }
 
@@ -629,6 +639,7 @@ pub struct Runner<G> {
 }
 
 impl<G: Game> Runner<G> {
+    /// Starts `game` on `backend` (it is resized to `config`'s grid).
     pub fn new(config: Config, game: G, backend: &mut dyn Backend) -> Self {
         let initial = Self::fit_size(&config, backend).unwrap_or(pt(config.cols, config.rows));
         let screen = Grid::filled(initial.x, initial.y, config.clear);

@@ -218,6 +218,7 @@ pub enum Tiny {
 }
 
 impl Tiny {
+    /// Its cell size in pixels (width, height).
     pub fn cell(self) -> (u32, u32) {
         match self {
             Tiny::T4x6 => (4, 6),

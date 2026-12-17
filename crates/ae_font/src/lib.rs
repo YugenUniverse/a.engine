@@ -7,6 +7,8 @@
 //! - [`Atlas`]: on-demand glyph texture for GPU renderers.
 //! - [`software`]: CPU grid → image renderer (snapshots, PNG export).
 
+#![warn(missing_docs)]
+
 pub mod atlas;
 pub mod font;
 pub mod mask;

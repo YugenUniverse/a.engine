@@ -92,6 +92,7 @@ impl Default for MessageLog {
 }
 
 impl MessageLog {
+    /// A log keeping the last `cap` messages (at least 1).
     pub fn new(cap: usize) -> Self {
         Self { entries: VecDeque::new(), cap: cap.max(1) }
     }
@@ -111,14 +112,17 @@ impl MessageLog {
         }
     }
 
+    /// Forgets every message.
     pub fn clear(&mut self) {
         self.entries.clear();
     }
 
+    /// Messages kept.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    /// No messages.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

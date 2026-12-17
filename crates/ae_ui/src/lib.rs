@@ -25,6 +25,8 @@
 //! assert!(g.to_text().contains("settings"));
 //! ```
 
+#![warn(missing_docs)]
+
 use std::collections::HashMap;
 
 mod controls;
@@ -58,9 +60,13 @@ pub fn id_n(name: &str, n: usize) -> Id {
 /// hand (tests, scripted input).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UiInput {
+    /// Up: arrow, d-pad, stick.
     pub up: bool,
+    /// Down.
     pub down: bool,
+    /// Left.
     pub left: bool,
+    /// Right.
     pub right: bool,
     /// Tab, a right bumper: the next widget.
     pub next: bool,
@@ -72,9 +78,11 @@ pub struct UiInput {
     pub enter: bool,
     /// Escape, a pad's east button.
     pub back: bool,
+    /// The mouse's cell, if it is over the grid.
     pub mouse: Option<Point>,
     /// The left button went down this frame.
     pub click: bool,
+    /// Wheel steps this frame (up is negative).
     pub scroll: i32,
     /// Typing, in the order it came (a text field reads it).
     pub typed: Vec<Typing>,
@@ -83,12 +91,19 @@ pub struct UiInput {
 /// A key a text field cares about, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Typing {
+    /// A letter.
     Char(char),
+    /// Erase before the cursor.
     Backspace,
+    /// Erase after the cursor.
     Delete,
+    /// Cursor left.
     Left,
+    /// Cursor right.
     Right,
+    /// Cursor to the start.
     Home,
+    /// Cursor to the end.
     End,
 }
 
@@ -173,20 +188,31 @@ impl UiInput {
 /// Colors and frames: one for a game, another for its tools.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Theme {
+    /// Panel background.
     pub bg: Rgba,
+    /// Text.
     pub fg: Rgba,
+    /// Hints, placeholders, what can't be used.
     pub dim: Rgba,
+    /// Panel frames.
     pub border: Rgba,
+    /// The frames' lines.
     pub style: BoxStyle,
+    /// Panel titles.
     pub title: Rgba,
+    /// Behind the focused widget.
     pub focus_bg: Rgba,
+    /// The focused widget's text.
     pub focus_fg: Rgba,
     /// Values: a slider's number, a binding, a count.
     pub value: Rgba,
+    /// A slider's filled part.
     pub bar: Rgba,
+    /// A slider's empty part.
     pub bar_bg: Rgba,
     /// A slider's bar: its filled and empty glyphs.
     pub bar_on: char,
+    /// See `bar_on`.
     pub bar_off: char,
     /// Before the focused item.
     pub marker: char,
@@ -248,6 +274,7 @@ impl Theme {
 /// cursors and list scrolls are.
 #[derive(Default)]
 pub struct Ui {
+    /// How widgets look.
     pub theme: Theme,
     focus: Option<Id>,
     /// Focusable widgets in the order drawn: last frame's, and this one's.
@@ -264,8 +291,11 @@ pub struct Ui {
 /// What a widget of your own gets from [`UiFrame::widget`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Widget {
+    /// Its id.
     pub id: Id,
+    /// Where it is.
     pub rect: Rect,
+    /// It has the focus.
     pub focused: bool,
     /// Clicked this frame (the click is taken).
     pub clicked: bool,
@@ -276,17 +306,25 @@ pub struct Widget {
 /// An input a widget can take ([`UiFrame::take`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Nav {
+    /// Up.
     Up,
+    /// Down.
     Down,
+    /// Left.
     Left,
+    /// Right.
     Right,
+    /// Tab: the next widget.
     Next,
+    /// Shift-tab: the one before.
     Prev,
     /// Enter, space, the pad's south button.
     Activate,
     /// Enter alone.
     Enter,
+    /// Escape, the pad's east button.
     Back,
+    /// A click on it.
     Click,
 }
 
@@ -294,9 +332,13 @@ pub enum Nav {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Place {
     #[default]
+    /// Under it.
     Below,
+    /// Over it.
     Above,
+    /// To its right.
     Right,
+    /// To its left.
     Left,
     /// Just here.
     At(Point),
@@ -304,8 +346,11 @@ pub enum Place {
 
 /// How a slider reads ([`UiFrame::slider_with`]).
 pub struct Slider<'s> {
+    /// The lowest value.
     pub min: f32,
+    /// The highest value.
     pub max: f32,
+    /// How much a key press moves it.
     pub step: f32,
     /// Cells before the bar (None: the label's length, at least 18, at
     /// most half the row).
@@ -317,10 +362,12 @@ pub struct Slider<'s> {
 }
 
 impl<'s> Slider<'s> {
+    /// From `min` to `max` in steps of `step`.
     pub fn new(min: f32, max: f32, step: f32) -> Self {
         Self { min, max, step, label_width: None, show: None, value_width: 5 }
     }
 
+    /// With this many cells before the bar.
     pub fn label_width(mut self, w: i32) -> Self {
         self.label_width = Some(w);
         self
@@ -332,6 +379,7 @@ impl<'s> Slider<'s> {
         self
     }
 
+    /// With this many cells for the number.
     pub fn value_width(mut self, w: i32) -> Self {
         self.value_width = w;
         self
@@ -341,13 +389,17 @@ impl<'s> Slider<'s> {
 /// How an item grid is laid out ([`UiFrame::items_with`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ItemGrid {
+    /// Slots across.
     pub cols: usize,
     /// Cells a slot takes across and down (at least 3 × 1).
     pub slot_w: i32,
+    /// See `slot_w`.
     pub slot_h: i32,
     /// Around the glyph, and in an empty slot.
     pub open: char,
+    /// See `open`.
     pub close: char,
+    /// See `open`.
     pub empty: char,
     /// Counts over 1 under the glyph (when slots are 2 or more tall).
     pub counts: bool,
@@ -378,22 +430,29 @@ pub struct TextField<'s> {
 /// How a list row is to be drawn ([`UiFrame::list_with`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Row {
+    /// Which item.
     pub index: usize,
     /// It's the selection; the list has the focus.
     pub picked: bool,
+    /// See `picked`.
     pub focused: bool,
     /// The colours for it (the row is already filled when picked and
     /// focused).
     pub fg: Rgba,
+    /// See `fg`.
     pub bg: Rgba,
 }
 
 /// An item in an item grid ([`UiFrame::items`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Slot {
+    /// What it looks like.
     pub glyph: char,
+    /// The glyph's colour.
     pub color: Rgba,
+    /// Its name (shown in the tooltip).
     pub name: String,
+    /// How many (shown over 1).
     pub count: u32,
 }
 
@@ -409,12 +468,14 @@ pub struct Picked {
 /// What a text field did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Typed {
+    /// The text changed.
     pub changed: bool,
     /// Enter was pressed in it.
     pub submitted: bool,
 }
 
 impl Ui {
+    /// A UI drawn in `theme`.
     pub fn new(theme: Theme) -> Self {
         Self { theme, ..Self::default() }
     }
@@ -428,10 +489,12 @@ impl Ui {
         UiFrame { ui: self, g, input, moved, tip: None, ended: false }
     }
 
+    /// The widget with the focus.
     pub fn focused(&self) -> Option<Id> {
         self.focus
     }
 
+    /// Gives `id` the focus.
     pub fn set_focus(&mut self, id: Id) {
         self.focus = Some(id);
     }
@@ -461,14 +524,17 @@ pub struct UiFrame<'a> {
 }
 
 impl UiFrame<'_> {
+    /// How widgets look.
     pub fn theme(&self) -> &Theme {
         &self.ui.theme
     }
 
+    /// The grid drawn into, to draw your own things.
     pub fn grid(&mut self) -> &mut Grid {
         self.g
     }
 
+    /// This frame's input (what widgets have taken is gone).
     pub fn input(&self) -> &UiInput {
         &self.input
     }
@@ -486,6 +552,7 @@ impl UiFrame<'_> {
         std::mem::take(&mut self.input.back)
     }
 
+    /// Whether `id` has the focus.
     pub fn is_focused(&self, id: Id) -> bool {
         self.ui.focus == Some(id)
     }

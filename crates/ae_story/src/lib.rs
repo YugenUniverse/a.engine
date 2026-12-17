@@ -58,6 +58,8 @@
 //! (`!`: the quest is over at that stage.) The journal keeps where each
 //! quest stands and the way it got there.
 
+#![warn(missing_docs)]
+
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -72,7 +74,9 @@ pub use quest::{Journal, JournalEntry, Quest, Quests, Stage};
 /// (`hp()`, `has_item("key")`). `Vars` alone is a host with no functions
 /// of its own.
 pub trait Host {
+    /// The variables (`$name`).
     fn vars(&self) -> &Vars;
+    /// The variables, to set.
     fn vars_mut(&mut self) -> &mut Vars;
     /// The game's function `name` (None: not one of the game's; the
     /// built-ins are tried next).
@@ -115,10 +119,12 @@ impl<F: FnMut(&str, &[Value]) -> Option<Value>> Host for With<'_, F> {
 pub struct Vars(pub HashMap<String, Value>);
 
 impl Vars {
+    /// A variable's value (an unset one is false).
     pub fn get(&self, name: &str) -> Value {
         self.0.get(name.trim_start_matches('$')).cloned().unwrap_or(Value::Bool(false))
     }
 
+    /// Sets a variable.
     pub fn set(&mut self, name: &str, v: impl Into<Value>) {
         self.0.insert(name.trim_start_matches('$').to_string(), v.into());
     }
@@ -189,7 +195,9 @@ pub struct Script {
 /// A script that didn't read, and where.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScriptError {
+    /// The line it is on (1 = the first).
     pub line: usize,
+    /// What is wrong.
     pub message: String,
 }
 
@@ -335,10 +343,12 @@ impl Script {
         Ok(script)
     }
 
+    /// Whether there is a node titled `node`.
     pub fn has(&self, node: &str) -> bool {
         self.nodes.contains_key(node)
     }
 
+    /// The nodes' titles.
     pub fn nodes(&self) -> impl Iterator<Item = &str> {
         self.nodes.keys().map(String::as_str)
     }
@@ -535,7 +545,9 @@ fn parse_block(lines: &[Src], at: &mut usize, indent: usize) -> Result<Vec<Stmt>
 /// A line said.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Said {
+    /// Who says it (`None`: no speaker written).
     pub who: Option<String>,
+    /// What is said, variables filled in.
     pub text: String,
     /// The line's `#tags` (`line:w1`, `angry`).
     pub tags: Vec<String>,
@@ -661,7 +673,9 @@ pub struct Conversation {
     /// The line shown (speaker, text, its tags; empty when choices come
     /// without a line before them).
     pub who: String,
+    /// What is said.
     pub text: String,
+    /// Its `#tags`.
     pub tags: Vec<String>,
     /// The choices after it.
     pub choices: Vec<String>,

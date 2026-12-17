@@ -185,18 +185,23 @@ impl Default for Play {
 }
 
 impl Play {
+    /// Fading in over `fade` seconds.
     pub fn fade(self, fade: f32) -> Self {
         Self { fade, ..self }
     }
+    /// At this playback rate.
     pub fn speed(self, speed: f32) -> Self {
         Self { speed, ..self }
     }
+    /// At the playing clip's phase.
     pub fn synced(self) -> Self {
         Self { sync: true, ..self }
     }
+    /// Once, holding the last frame.
     pub fn once(self) -> Self {
         Self { once: true, ..self }
     }
+    /// From the start, even if already playing.
     pub fn restart(self) -> Self {
         Self { restart: true, ..self }
     }
@@ -225,9 +230,13 @@ struct Layer {
 /// An event a [`Player`] played past.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FiredEvent {
+    /// The layer its clip plays on.
     pub layer: usize,
+    /// The clip.
     pub clip: usize,
+    /// The event's name.
     pub name: String,
+    /// Where it happens, if somewhere.
     pub node: Option<usize>,
     /// How much its clip shows (layer weight times fade).
     pub weight: f32,

@@ -8,8 +8,11 @@ use std::path::Path;
 use glam::{Mat3, Mat4, Vec2, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+/// A corner of a triangle.
 pub struct Vertex {
+    /// Where it is.
     pub pos: Vec3,
+    /// Which way the surface faces there (unit length).
     pub normal: Vec3,
     /// Per-vertex color, multiplied with the material color (white = none).
     pub color: Vec3,
@@ -18,10 +21,12 @@ pub struct Vertex {
 }
 
 impl Vertex {
+    /// A white vertex at UV (0, 0).
     pub fn new(pos: Vec3, normal: Vec3) -> Self {
         Self { pos, normal, color: Vec3::ONE, uv: Vec2::ZERO }
     }
 
+    /// The same with these texture coordinates.
     pub fn with_uv(mut self, uv: Vec2) -> Self {
         self.uv = uv;
         self
@@ -29,13 +34,16 @@ impl Vertex {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+/// Triangles: vertices and three indices into them per triangle. Make them with `cube`, `plane`, `sphere`, `torus`, `rock`, `lathe`..., or load OBJ.
 pub struct Mesh {
+    /// The corners.
     pub vertices: Vec<Vertex>,
     /// Three indices per triangle.
     pub indices: Vec<u32>,
 }
 
 impl Mesh {
+    /// How many triangles.
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
     }
@@ -489,6 +497,7 @@ impl Mesh {
         Ok(m)
     }
 
+    /// Reads a Wavefront OBJ file (faces fanned into triangles; smooth normals made where it has none).
     pub fn load_obj(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
         let text = ae_core::files::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;

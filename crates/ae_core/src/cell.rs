@@ -6,11 +6,17 @@ bitflags::bitflags! {
     /// Text attributes. Backends render what they support.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     pub struct CellFlags: u8 {
+        /// Heavier letters.
         const BOLD      = 1 << 0;
+        /// Fainter letters.
         const DIM       = 1 << 1;
+        /// Slanted letters.
         const ITALIC    = 1 << 2;
+        /// A line under.
         const UNDERLINE = 1 << 3;
+        /// Foreground and background swapped.
         const REVERSE   = 1 << 4;
+        /// Blinking (terminals that do it).
         const BLINK     = 1 << 5;
     }
 }
@@ -18,9 +24,13 @@ bitflags::bitflags! {
 /// One character cell of the grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Cell {
+    /// The character drawn.
     pub glyph: char,
+    /// The glyph's colour.
     pub fg: Rgba,
+    /// The cell's background colour.
     pub bg: Rgba,
+    /// Text attributes (bold, underline, ...).
     pub flags: CellFlags,
 }
 
@@ -30,10 +40,12 @@ impl Cell {
     /// A blank opaque black cell: the default screen content.
     pub const BLANK: Cell = Cell::new(' ', Rgba::WHITE, Rgba::BLACK);
 
+    /// A cell with no flags.
     pub const fn new(glyph: char, fg: Rgba, bg: Rgba) -> Self {
         Self { glyph, fg, bg, flags: CellFlags::empty() }
     }
 
+    /// The same cell with these flags.
     pub const fn with_flags(self, flags: CellFlags) -> Self {
         Self { flags, ..self }
     }

@@ -11,6 +11,7 @@ pub struct Bloom {
     pub threshold: f32,
     /// Halo size as a fraction of the picture height.
     pub radius: f32,
+    /// How bright the halo is.
     pub strength: f32,
 }
 

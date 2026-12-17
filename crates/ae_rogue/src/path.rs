@@ -18,6 +18,7 @@ pub enum Moves {
 const DIRS8: [Point; 8] = [pt(0, -1), pt(1, 0), pt(0, 1), pt(-1, 0), pt(1, -1), pt(1, 1), pt(-1, 1), pt(-1, -1)];
 
 impl Moves {
+    /// The steps allowed: four orthogonal, then (for `Eight`) four diagonal.
     pub fn dirs(self) -> &'static [Point] {
         match self {
             Moves::Four => &DIRS8[..4],

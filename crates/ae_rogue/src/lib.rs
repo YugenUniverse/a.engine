@@ -8,6 +8,8 @@
 //! Everything works through closures (`opaque(p)`, `cost(p)`), so it fits
 //! whatever map representation a game uses.
 
+#![warn(missing_docs)]
+
 pub mod fov;
 pub mod light;
 pub mod mapgen;

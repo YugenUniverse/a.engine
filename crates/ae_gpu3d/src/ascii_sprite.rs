@@ -27,9 +27,11 @@ use crate::{Facing, Gpu3D, MeshId};
 /// frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AsciiSprite {
+    /// One texture per frame of the art.
     pub frames: Vec<TextureId>,
     /// Grid size in cells.
     pub cols: u32,
+    /// See `cols`.
     pub rows: u32,
     /// Width / height of the art (cells times the font's cell shape).
     pub aspect: f32,

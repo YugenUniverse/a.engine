@@ -10,12 +10,16 @@ use crate::atlas::Atlas;
 /// An RGBA8 image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
+    /// Width in pixels.
     pub w: u32,
+    /// Height in pixels.
     pub h: u32,
+    /// RGBA bytes, row-major.
     pub rgba: Vec<u8>,
 }
 
 impl Image {
+    /// The pixel at (x, y).
     pub fn pixel(&self, x: u32, y: u32) -> Rgba {
         let i = ((y * self.w + x) * 4) as usize;
         Rgba::new(self.rgba[i], self.rgba[i + 1], self.rgba[i + 2], self.rgba[i + 3])
@@ -35,6 +39,7 @@ impl Image {
         Image { w, h, rgba }
     }
 
+    /// Writes it as a PNG.
     pub fn save_png(&self, path: impl AsRef<Path>) -> Result<(), String> {
         image::save_buffer(path.as_ref(), &self.rgba, self.w, self.h, image::ExtendedColorType::Rgba8)
             .map_err(|e| e.to_string())

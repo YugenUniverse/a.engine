@@ -26,7 +26,9 @@
 pub struct DynamicScale {
     /// Frame time to hold (seconds).
     pub target: f32,
+    /// The lowest render scale it goes to.
     pub min: f32,
+    /// The highest render scale it goes to.
     pub max: f32,
     /// The lowest [`Gpu3D::painted_scale`](crate::Gpu3D::painted_scale),
     /// reached in one step before the render scale goes down (1: leave
@@ -50,6 +52,7 @@ pub struct DynamicScale {
 }
 
 impl DynamicScale {
+    /// How much the scale changes in one step.
     pub const STEP: f32 = 0.05;
     /// Step down when frames average this much over the target.
     const SLOW: f32 = 1.1;

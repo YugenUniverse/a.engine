@@ -9,6 +9,7 @@ pub struct Rng {
 }
 
 impl Rng {
+    /// From a seed: the same seed, the same numbers.
     pub fn new(seed: u64) -> Self {
         let mut r = Rng { state: 0, inc: (0xda3e39cb94b95bdb_u64 << 1) | 1 };
         r.next_u32();
@@ -31,6 +32,7 @@ impl Rng {
         z ^ (z >> 31)
     }
 
+    /// The next number.
     pub fn next_u32(&mut self) -> u32 {
         let old = self.state;
         self.state = old.wrapping_mul(6364136223846793005).wrapping_add(self.inc);
@@ -68,10 +70,12 @@ impl Rng {
         (0..n).map(|_| self.range(1, sides + 1)).sum()
     }
 
+    /// One of `items` at random (`None` if empty).
     pub fn pick<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
         if items.is_empty() { None } else { Some(&items[self.range(0, items.len() as i32) as usize]) }
     }
 
+    /// Puts `items` in random order.
     pub fn shuffle<T>(&mut self, items: &mut [T]) {
         for i in (1..items.len()).rev() {
             let j = self.range(0, i as i32 + 1) as usize;

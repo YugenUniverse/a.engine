@@ -10,6 +10,7 @@ use ae_core::{Point, pt};
 use crate::noise::noise1;
 
 #[derive(Clone, Copy, Debug)]
+/// Screen shake from trauma: `add` some on a hit, read `offset` (cells) or the 3D angles each frame; it fades by itself. Movement grows with trauma squared, so small hits stay small.
 pub struct Shake {
     trauma: f32,
     time: f32,
@@ -37,11 +38,13 @@ impl Shake {
         self.trauma = (self.trauma + amount).min(1.0);
     }
 
+    /// Moves on by `dt` seconds, losing trauma at `decay`.
     pub fn update(&mut self, dt: f32) {
         self.time += dt;
         self.trauma = (self.trauma - self.decay * dt).max(0.0);
     }
 
+    /// The trauma now (0..=1).
     pub fn trauma(&self) -> f32 {
         self.trauma
     }

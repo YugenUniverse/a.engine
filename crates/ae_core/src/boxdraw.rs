@@ -17,9 +17,13 @@ pub const RIGHT: u8 = 8;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BoxStyle {
     #[default]
+    /// `┌─┐`
     Light,
+    /// `╭─╮`
     Rounded,
+    /// `┏━┓`
     Heavy,
+    /// `╔═╗`
     Double,
     /// `+-|`, for fonts without box glyphs.
     Ascii,

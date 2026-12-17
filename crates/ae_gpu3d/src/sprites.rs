@@ -28,6 +28,7 @@ pub struct GlyphSprite {
 }
 
 impl GlyphSprite {
+    /// A sprite at `pos`, `size` tall, of `color`, the set's first glyph.
     pub fn new(pos: Vec3, size: f32, color: Vec3) -> Self {
         Self { pos, size, color, phase: 0.0, glyph: 0 }
     }
@@ -48,7 +49,9 @@ pub enum Facing {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SpriteStyle {
+    /// The glyphs drawn.
     pub set: GlyphSetId,
+    /// How they turn to the camera.
     pub facing: Facing,
     /// Pick the glyph by how the sprite leans on screen. The set (added
     /// with `add_glyph_set_ordered`) is read as rows of `lean_steps`
@@ -99,8 +102,11 @@ pub struct SpriteStyle {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SpriteLod {
+    /// Every sprite is drawn up to this distance.
     pub full: f32,
+    /// None are drawn beyond this distance.
     pub far: f32,
+    /// How much the kept ones widen at most.
     pub widen: f32,
 }
 
@@ -136,6 +142,7 @@ impl Default for SpriteStyle {
 }
 
 impl SpriteStyle {
+    /// Upright sprites of `set`, the rest default.
     pub fn new(set: GlyphSetId) -> Self {
         Self {
             set,
@@ -203,6 +210,7 @@ impl Default for Wind {
 }
 
 impl Wind {
+    /// No wind.
     pub const CALM: Wind =
         Wind { dir: Vec2::X, strength: 0.0, gust_scale: 0.35, speed: 0.0, flutter: 0.0, waves: 0.0, wavelength: 6.0 };
 

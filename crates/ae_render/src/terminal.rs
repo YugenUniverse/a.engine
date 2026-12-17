@@ -90,6 +90,7 @@ pub struct TermRenderer {
 }
 
 impl TermRenderer {
+    /// Writes grids in `mode` to a terminal of `term_size` cells.
     pub fn new(mode: ColorMode, term_size: Point) -> Self {
         Self { mode, prev: None, term_size, origin: Point::ZERO }
     }
@@ -122,6 +123,7 @@ impl TermRenderer {
         }
     }
 
+    /// Writes `grid` to `out`: only the cells changed since the last call, all of them the first time or after a resize.
     pub fn render<W: Write>(&mut self, out: &mut W, grid: &Grid) -> io::Result<()> {
         let full = self.prev.as_ref().is_none_or(|p| p.size() != grid.size());
         self.origin =
@@ -231,6 +233,7 @@ pub struct TermBackend {
 }
 
 impl TermBackend {
+    /// Takes over the terminal (raw mode, alternate screen, mouse); it is restored on drop and on a panic.
     pub fn new() -> io::Result<Self> {
         PANIC_HOOK.call_once(|| {
             let prev = std::panic::take_hook();

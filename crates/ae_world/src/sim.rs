@@ -26,10 +26,15 @@ use crate::{Time, transform};
 /// otherwise; [`Sim::set_parallel`] runs those that touch different data
 /// at the same time.
 pub struct Sim {
+    /// The entities and resources.
     pub world: World,
+    /// Run once, before the first frame.
     pub startup: Schedule,
+    /// Run each fixed step (the rules, physics).
     pub fixed: Schedule,
+    /// Run each frame (drawing, input, what follows the frame rate).
     pub update: Schedule,
+    /// Run on each `turn()` (a turn-based game's rules).
     pub turn: Schedule,
     post: Schedule,
     remember: Schedule,
@@ -49,6 +54,7 @@ impl Sim {
         Self::with_time(Time::default())
     }
 
+    /// A sim with this clock (another fixed step).
     pub fn with_time(time: Time) -> Self {
         let mut world = World::new();
         world.insert_resource(time);
@@ -94,21 +100,25 @@ impl Sim {
         self
     }
 
+    /// Adds systems to `startup`.
     pub fn add_startup<M>(&mut self, systems: impl IntoScheduleConfigs<ScheduleSystem, M>) -> &mut Self {
         self.startup.add_systems(systems);
         self
     }
 
+    /// Adds systems to `fixed`.
     pub fn add_fixed<M>(&mut self, systems: impl IntoScheduleConfigs<ScheduleSystem, M>) -> &mut Self {
         self.fixed.add_systems(systems);
         self
     }
 
+    /// Adds systems to `update`.
     pub fn add_update<M>(&mut self, systems: impl IntoScheduleConfigs<ScheduleSystem, M>) -> &mut Self {
         self.update.add_systems(systems);
         self
     }
 
+    /// Adds systems to `turn`.
     pub fn add_turn<M>(&mut self, systems: impl IntoScheduleConfigs<ScheduleSystem, M>) -> &mut Self {
         self.turn.add_systems(systems);
         self
@@ -159,10 +169,12 @@ impl Sim {
         self
     }
 
+    /// The clock.
     pub fn time(&self) -> &Time {
         self.world.resource::<Time>()
     }
 
+    /// The clock, to pause or scale.
     pub fn time_mut(&mut self) -> Mut<'_, Time> {
         self.world.resource_mut::<Time>()
     }

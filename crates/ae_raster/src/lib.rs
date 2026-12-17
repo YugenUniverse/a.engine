@@ -8,6 +8,8 @@
 //!   shape matching), with color, background and dithering options.
 //! - [`picture`]: pictures → raster, for converting images.
 
+#![warn(missing_docs)]
+
 pub mod ascii;
 pub mod camera;
 pub mod camera_rigs;

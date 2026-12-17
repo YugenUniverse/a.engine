@@ -44,15 +44,39 @@ pub enum JointKind {
     Ball,
     /// Turn about `axis` only (a door, a wheel, a seesaw), within `limits`
     /// (radians) if given, driven by a motor if given.
-    Hinge { axis: Vec3, limits: Option<(f32, f32)>, motor: Option<Motor> },
+    Hinge {
+        /// The axis, in the body's space.
+        axis: Vec3,
+        /// Lowest and highest angle (radians).
+        limits: Option<(f32, f32)>,
+        /// What drives it.
+        motor: Option<Motor>,
+    },
     /// Slide along `axis` only (a drawer, a piston, a lift), within
     /// `limits` (metres) if given, driven by a motor if given.
-    Slider { axis: Vec3, limits: Option<(f32, f32)>, motor: Option<Motor> },
+    Slider {
+        /// The axis, in the body's space.
+        axis: Vec3,
+        /// Lowest and highest offset (m).
+        limits: Option<(f32, f32)>,
+        /// What drives it.
+        motor: Option<Motor>,
+    },
     /// At most `length` apart, slack when nearer (a rope, a leash).
-    Rope { length: f32 },
+    Rope {
+        /// The longest it lets them be apart (m).
+        length: f32,
+    },
     /// Pulled toward `rest` apart (stiffness in newtons per metre,
     /// damping in newtons per metre per second).
-    Spring { rest: f32, stiffness: f32, damping: f32 },
+    Spring {
+        /// The distance it pulls toward (m).
+        rest: f32,
+        /// Pull per metre off `rest` (N/m).
+        stiffness: f32,
+        /// Pull against the speed apart (N per m/s).
+        damping: f32,
+    },
 }
 
 /// What drives a hinge or a slider.
@@ -62,10 +86,22 @@ pub enum Motor {
     /// with at most `max_force` (newton metres, or newtons). Speed 0 with
     /// a small force is friction in the joint (a creaky hinge, a stiff
     /// drawer).
-    Speed { speed: f32, max_force: f32 },
+    Speed {
+        /// Radians or metres a second.
+        speed: f32,
+        /// The most it pushes (N·m or N).
+        max_force: f32,
+    },
     /// Hold an angle or offset, as a spring (stiffness and damping per
     /// unit mass: the same for heavy and light parts).
-    Hold { target: f32, stiffness: f32, damping: f32 },
+    Hold {
+        /// The angle (radians) or offset (m) held.
+        target: f32,
+        /// Pull toward it, per unit mass.
+        stiffness: f32,
+        /// Pull against the speed, per unit mass.
+        damping: f32,
+    },
 }
 
 /// Where a joint joins.
@@ -76,47 +112,62 @@ pub enum Anchor {
     Pivot(Option<Vec3>),
     /// A point on the body and a point on the other (in their own spaces;
     /// in the world when joined to the world).
-    Points { here: Vec3, there: Vec3 },
+    Points {
+        /// On the body, in its space.
+        here: Vec3,
+        /// On the other, in its space (or in the world).
+        there: Vec3,
+    },
 }
 
 /// A joint (on an entity of its own; see the module docs).
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub struct Joint {
+    /// The body it holds.
     pub body: Entity,
     /// The other body, or `None`: the world. (Fixed scenery, a collider
     /// without a body, counts as the world.)
     pub to: Option<Entity>,
+    /// How it holds.
     pub kind: JointKind,
+    /// Where.
     pub anchor: Anchor,
     /// The joined bodies still collide with each other.
     pub collide: bool,
 }
 
 impl Joint {
+    /// A joint holding `body` to the world, at its origin.
     pub fn new(body: Entity, kind: JointKind) -> Self {
         Self { body, to: None, kind, anchor: Anchor::Pivot(None), collide: false }
     }
 
+    /// `body` welded to the world (`to` for another body).
     pub fn fixed(body: Entity) -> Self {
         Self::new(body, JointKind::Fixed)
     }
 
+    /// `body` turning every way about its origin.
     pub fn ball(body: Entity) -> Self {
         Self::new(body, JointKind::Ball)
     }
 
+    /// `body` turning about `axis`.
     pub fn hinge(body: Entity, axis: Vec3) -> Self {
         Self::new(body, JointKind::Hinge { axis, limits: None, motor: None })
     }
 
+    /// `body` sliding along `axis`.
     pub fn slider(body: Entity, axis: Vec3) -> Self {
         Self::new(body, JointKind::Slider { axis, limits: None, motor: None })
     }
 
+    /// `body` at most `length` away.
     pub fn rope(body: Entity, length: f32) -> Self {
         Self::new(body, JointKind::Rope { length })
     }
 
+    /// `body` pulled toward `rest` away.
     pub fn spring(body: Entity, rest: f32, stiffness: f32, damping: f32) -> Self {
         Self::new(body, JointKind::Spring { rest, stiffness, damping })
     }

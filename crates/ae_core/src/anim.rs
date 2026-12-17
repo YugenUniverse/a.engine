@@ -14,6 +14,7 @@ pub enum Playback {
     /// To its last frame, and stays there.
     Once,
     #[default]
+    /// From its first frame to its last, over and over.
     Loop,
     /// To the end and back, over and over.
     PingPong,
@@ -22,35 +23,47 @@ pub enum Playback {
 /// A frame: its grid and how long it shows (s).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnimFrame {
+    /// What it shows.
     pub grid: Grid,
+    /// Seconds on screen.
     pub duration: f32,
 }
 
 /// A named range of frames (`from..=to`) and how it plays.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tag {
+    /// Its name ("walk"), to play it by.
     pub name: String,
+    /// Its first frame.
     pub from: usize,
+    /// Its last frame (included).
     pub to: usize,
+    /// How it plays.
     pub playback: Playback,
 }
 
 /// Something that happens when a frame shows ("step", "swing").
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameEvent {
+    /// The frame it happens on.
     pub frame: usize,
+    /// Its name, handed to the game.
     pub name: String,
 }
 
 /// Frames, tags and events.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Animation {
+    /// The frames, in order.
     pub frames: Vec<AnimFrame>,
+    /// Named frame ranges.
     pub tags: Vec<Tag>,
+    /// Named moments on frames.
     pub events: Vec<FrameEvent>,
 }
 
 impl Animation {
+    /// No frames.
     pub fn new() -> Self {
         Self::default()
     }
@@ -79,6 +92,7 @@ impl Animation {
         self
     }
 
+    /// The tag called `name`.
     pub fn tag(&self, name: &str) -> Option<&Tag> {
         self.tags.iter().find(|t| t.name == name)
     }

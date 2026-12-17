@@ -11,6 +11,8 @@
 //! It mirrors [`ae_raster::Renderer3D`] (same meshes, materials, lights and
 //! camera), which stays the reference: tests check the GPU output against it.
 
+#![warn(missing_docs)]
+
 use ae_core::{Grid, Point, Rect};
 use ae_raster::ascii::Style;
 use ae_raster::glam::{Mat3, Mat4, Vec3};
@@ -77,6 +79,7 @@ impl MeshId {
         self.0
     }
 
+    /// The id with this registry number (from a saved file).
     pub fn from_index(i: u32) -> Self {
         Self(i)
     }
@@ -85,17 +88,24 @@ impl MeshId {
 /// Counts of what's on the GPU (see [`Gpu3D::resources`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Resources {
+    /// Meshes uploaded.
     pub meshes: usize,
+    /// Textures added.
     pub textures: usize,
+    /// Sprite batches uploaded.
     pub sprite_batches: usize,
+    /// Particle systems made.
     pub particle_systems: usize,
 }
 
 /// Counts from the last frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
+    /// Draw calls.
     pub draws: usize,
+    /// Mesh instances drawn (after culling).
     pub instances: usize,
+    /// Triangles drawn.
     pub triangles: usize,
     /// Glyph sprites drawn.
     pub sprites: usize,
@@ -364,8 +374,11 @@ pub struct Gpu3D {
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_name: String,
+    /// Where the scene is seen from.
     pub camera: Camera3D,
+    /// The lights (the first directional one casts the shadow).
     pub lights: Vec<Light>,
+    /// Light that reaches everywhere, unshadowed.
     pub ambient: Vec3,
     /// Shadow map for the first directional light (`None` = no shadows).
     pub shadow: Option<Shadow>,
@@ -375,6 +388,7 @@ pub struct Gpu3D {
     pub cull: bool,
     /// `draw_instanced`'s culled list, kept for its memory.
     cull_scratch: Vec<Mat4>,
+    /// Distance fog (`None` = clear air).
     pub fog: Option<Fog>,
     /// Glow in the pixel output ([`Gpu3D::render_layer`]).
     pub bloom: Option<Bloom>,
@@ -402,6 +416,7 @@ pub struct Gpu3D {
     pub winds: Vec<Wind>,
     /// Seconds, for the wind (set it from the game clock each frame).
     pub time: f32,
+    /// Counts from the last frame.
     pub stats: Stats,
     view: Rect,
     sub: (u32, u32),
@@ -478,6 +493,7 @@ pub struct Gpu3D {
     /// shape reads against walls and ground in the same light, the way a
     /// back light picks out an actor. Zero: off.
     pub rim: Vec3,
+    /// See `rim`.
     pub figure_shade: f32,
     /// How much a surface's letters keep its own color under colored
     /// light (hybrid frames; 0 = as lit, 1 = the material's hue at the
@@ -1231,6 +1247,7 @@ impl Gpu3D {
         }
     }
 
+    /// The grid rectangle the picture is fitted to.
     pub fn view(&self) -> Rect {
         self.view
     }
@@ -1263,6 +1280,7 @@ impl Gpu3D {
         self.place.unwrap_or([0.0, 0.0, self.out_size.0 as f32, self.out_size.1 as f32])
     }
 
+    /// The render size in pixels.
     pub fn size(&self) -> (u32, u32) {
         self.size
     }

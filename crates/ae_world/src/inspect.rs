@@ -15,16 +15,25 @@ use serde::ser;
 /// A value as serde sees it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
+    /// `()`.
     Unit,
+    /// `true` or `false`.
     Bool(bool),
+    /// A whole number.
     Int(i64),
+    /// A number.
     Float(f64),
+    /// A character.
     Char(char),
+    /// Text.
     Str(String),
     /// `None`, or `Some` of a value.
     Option(Option<Box<Val>>),
+    /// A list.
     List(Vec<Val>),
+    /// A tuple.
     Tuple(Vec<Val>),
+    /// A map, key and value pairs in order.
     Map(Vec<(Val, Val)>),
     /// A struct (fields in order); a tuple struct has fields "0", "1"…
     Struct(Vec<(String, Val)>),
@@ -52,6 +61,7 @@ impl Val {
         }
     }
 
+    /// A struct's field `name`, to change.
     pub fn field_mut(&mut self, name: &str) -> Option<&mut Val> {
         match self {
             Val::Struct(f) => f.iter_mut().find(|(n, _)| n == name).map(|(_, v)| v),
@@ -71,6 +81,7 @@ impl Val {
         Some(v)
     }
 
+    /// The value at `path`, to change (see `at`).
     pub fn at_mut(&mut self, path: &str) -> Option<&mut Val> {
         let mut v = self;
         for part in path.split('.').filter(|p| !p.is_empty()) {
@@ -251,6 +262,7 @@ fn float(f: f64) -> String {
 // ----- the serializer ------------------------------------------------------------
 
 #[derive(Debug)]
+/// A value that doesn't fit the type it is turned into.
 pub struct ValError(String);
 
 impl fmt::Display for ValError {

@@ -20,10 +20,12 @@ pub struct Fsm<S> {
 }
 
 impl<S: Copy + PartialEq> Fsm<S> {
+    /// Starts in `state` (entered, as if just switched to).
     pub fn new(state: S) -> Self {
         Self { state, previous: None, time: 0.0, entered: true }
     }
 
+    /// The state now.
     pub fn state(&self) -> S {
         self.state
     }
@@ -43,6 +45,7 @@ impl<S: Copy + PartialEq> Fsm<S> {
         self.entered
     }
 
+    /// Whether the state now is `s`.
     pub fn is(&self, s: S) -> bool {
         self.state == s
     }

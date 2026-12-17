@@ -7,11 +7,13 @@
 //!     ae show walk.aeg                          # play it in the terminal
 //!     ae export walk.aeg walk.gif --scale 2
 //!     ae export old.xp new.aeg
+//!     ae new my_game --template 3d              # a game to start from
 //!     ae pack night_garden --example --archive  # a game to ship
 //!     ae web rogue_demo --example --serve        # a game as a web page
 //!
 //! Run `ae help` for every option.
 
+mod new;
 mod pack;
 mod web;
 
@@ -63,10 +65,11 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some(cmd @ ("export" | "show" | "info" | "pack" | "web")) => {
+        Some(cmd @ ("export" | "show" | "info" | "new" | "pack" | "web")) => {
             let r = match cmd {
                 "export" => export(&args[1..]),
                 "show" => show(&args[1..]),
+                "new" => new::new(&args[1..]),
                 "pack" => pack::pack(&args[1..]),
                 "web" => web::web(&args[1..]),
                 _ => info(&args[1..]),
@@ -80,7 +83,7 @@ fn main() -> ExitCode {
             }
         }
         Some("help" | "-h" | "--help") | None => {
-            print!("{HELP}{}\n{}", pack::HELP, web::HELP);
+            print!("{HELP}{}\n{}\n{}", new::HELP, pack::HELP, web::HELP);
             ExitCode::SUCCESS
         }
         Some(other) => {

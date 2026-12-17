@@ -12,8 +12,11 @@ use crate::color::Rgba;
 /// A run of text with the colors it should be drawn in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Span {
+    /// The text.
     pub text: String,
+    /// Its colour.
     pub fg: Rgba,
+    /// Its background.
     pub bg: Rgba,
 }
 

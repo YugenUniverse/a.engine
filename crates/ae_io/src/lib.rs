@@ -17,6 +17,8 @@
 //!
 //! [`load`] and [`save`] pick the format by the file's extension.
 
+#![warn(missing_docs)]
+
 use std::path::Path;
 
 use ae_core::{AnimFrame, Animation, Blend, Cell, FrameEvent, Grid, Tag, pt};
@@ -29,6 +31,7 @@ pub mod xp;
 /// Something read or written that went wrong.
 #[derive(Debug)]
 pub enum IoError {
+    /// The file couldn't be read or written.
     Io(std::io::Error),
     /// Not what the format says should be there.
     Format(String),
@@ -61,14 +64,18 @@ pub(crate) fn bad<T>(m: impl Into<String>) -> Result<T, IoError> {
 /// A layer's name and how it's drawn.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerInfo {
+    /// Its name in an editor.
     pub name: String,
+    /// Hidden layers are left out when flattening.
     pub visible: bool,
     /// Not to be drawn on (an editor's lock; drawn as usual).
     pub locked: bool,
+    /// How it combines with the layers below.
     pub blend: Blend,
 }
 
 impl LayerInfo {
+    /// A visible, unlocked layer drawn over the ones below.
     pub fn new(name: &str) -> Self {
         Self { name: name.into(), visible: true, locked: false, blend: Blend::Over }
     }
@@ -77,18 +84,26 @@ impl LayerInfo {
 /// A frame: a grid per layer, and its time on screen (s).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
+    /// One grid per layer, in the document's layer order.
     pub layers: Vec<Grid>,
+    /// Seconds on screen.
     pub duration: f32,
 }
 
 /// A piece of ASCII art: layers over frames, tags and events.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Document {
+    /// Size in cells (every layer of every frame).
     pub width: i32,
+    /// Size in cells.
     pub height: i32,
+    /// The layers, bottom first.
     pub layers: Vec<LayerInfo>,
+    /// The frames, in play order.
     pub frames: Vec<Frame>,
+    /// Named frame ranges ("walk", "attack").
     pub tags: Vec<Tag>,
+    /// Names on frames, told when the frame starts playing.
     pub events: Vec<FrameEvent>,
     /// The artist's palette (kept with the art; not every colour used).
     pub palette: Vec<ae_core::Rgba>,

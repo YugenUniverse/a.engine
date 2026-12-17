@@ -69,10 +69,12 @@ impl Texture {
         Ok(Self::new(w as usize, h as usize, img.into_raw()))
     }
 
+    /// Width in texels.
     pub fn width(&self) -> usize {
         self.w
     }
 
+    /// Height in texels.
     pub fn height(&self) -> usize {
         self.h
     }

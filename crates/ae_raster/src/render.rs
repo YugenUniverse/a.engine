@@ -21,6 +21,7 @@ use crate::mesh::Mesh;
 pub struct Raster {
     w: usize,
     h: usize,
+    /// Colour per pixel, row-major.
     pub color: Vec<Vec3>,
     /// Distance in front of the camera (view-space depth), INFINITY = empty.
     pub depth: Vec<f32>,
@@ -33,6 +34,7 @@ pub struct Raster {
 }
 
 impl Raster {
+    /// `w × h` empty pixels, each `pixel_aspect` wide per unit high.
     pub fn new(w: usize, h: usize, pixel_aspect: f32) -> Self {
         let n = w * h;
         Self {
@@ -46,9 +48,11 @@ impl Raster {
         }
     }
 
+    /// Width in pixels.
     pub fn width(&self) -> usize {
         self.w
     }
+    /// Height in pixels.
     pub fn height(&self) -> usize {
         self.h
     }
@@ -58,14 +62,17 @@ impl Raster {
         self.w as f32 / self.h.max(1) as f32 * self.pixel_aspect
     }
 
+    /// The index of pixel (x, y) in the buffers.
     pub fn index(&self, x: usize, y: usize) -> usize {
         y * self.w + x
     }
 
+    /// Whether pixel `i` was drawn on.
     pub fn is_covered(&self, i: usize) -> bool {
         self.depth[i].is_finite()
     }
 
+    /// Empties every pixel, coloured `color`.
     pub fn clear(&mut self, color: Vec3) {
         // (In bands on threads: a 720p clear writes ~37 MB.)
         let rows = self.h.div_ceil(band_count(self.w, self.h)).max(1);
@@ -118,9 +125,21 @@ impl Raster {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Light {
     /// Parallel light travelling along `dir` (e.g. sunlight).
-    Directional { dir: Vec3, color: Vec3 },
+    Directional {
+        /// The way it travels (unit length).
+        dir: Vec3,
+        /// Its colour and strength (1 = white at full).
+        color: Vec3,
+    },
     /// Light from a point, fading to zero at `range`.
-    Point { pos: Vec3, color: Vec3, range: f32 },
+    Point {
+        /// Where it is.
+        pos: Vec3,
+        /// Its colour and strength at the centre.
+        color: Vec3,
+        /// Where it fades to nothing.
+        range: f32,
+    },
 }
 
 /// How a surface reacts to light.
@@ -128,6 +147,7 @@ pub enum Light {
 #[serde(default)]
 pub struct Material {
     #[serde(skip_serializing_if = "unchanged::material_color")]
+    /// The surface's colour (0..1 linear).
     pub color: Vec3,
     /// Light added regardless of lights (glow).
     #[serde(skip_serializing_if = "unchanged::material_emissive")]
@@ -136,6 +156,7 @@ pub struct Material {
     #[serde(skip_serializing_if = "unchanged::material_specular")]
     pub specular: f32,
     #[serde(skip_serializing_if = "unchanged::material_shininess")]
+    /// How sharp the highlight is (higher is smaller).
     pub shininess: f32,
     /// Ignore lights: draw `color` as is.
     #[serde(skip_serializing_if = "unchanged::material_unlit")]
@@ -254,12 +275,14 @@ pub enum GlyphMapping {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SurfaceGlyphs {
+    /// The glyphs painted.
     pub set: GlyphSetId,
     /// Glyph height in world units (`Box`, `Surface`), UV units (`Uv`) or
     /// output pixels (`Screen`); the width
     /// follows the font's cell shape.
     pub size: f32,
     #[serde(skip_serializing_if = "unchanged::glyphs_mapping")]
+    /// How glyphs are laid on the surface.
     pub mapping: GlyphMapping,
     /// Brightness to density: higher fills dim areas with denser glyphs.
     #[serde(skip_serializing_if = "unchanged::glyphs_gain")]
@@ -291,6 +314,7 @@ impl Default for SurfaceGlyphs {
 }
 
 impl SurfaceGlyphs {
+    /// Glyphs of `set`, `size` tall, laid out in a box around the object.
     pub fn new(set: GlyphSetId, size: f32) -> Self {
         Self {
             set,
@@ -309,10 +333,12 @@ impl SurfaceGlyphs {
         Self { smooth_paper: on, ..self }
     }
 
+    /// The same, laid out this way.
     pub fn mapping(self, mapping: GlyphMapping) -> Self {
         Self { mapping, ..self }
     }
 
+    /// The same, glyphs shifted at random this much.
     pub fn jitter(self, jitter: f32) -> Self {
         Self { jitter, ..self }
     }
@@ -326,6 +352,7 @@ impl SurfaceGlyphs {
 /// One terrain layer of a [`Splat`]: its glyph set, color and gain.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SplatLayer {
+    /// Its glyphs.
     pub set: GlyphSetId,
     /// Multiplies the material color (and texture) where this layer shows.
     pub color: Vec3,
@@ -340,10 +367,12 @@ fn one() -> f32 {
 }
 
 impl SplatLayer {
+    /// A layer of `set` in `color`, gain 1.
     pub fn new(set: GlyphSetId, color: Vec3) -> Self {
         Self { set, color, gain: 1.0 }
     }
 
+    /// The same with this gain.
     pub fn gain(self, gain: f32) -> Self {
         Self { gain, ..self }
     }
@@ -359,6 +388,7 @@ impl SplatLayer {
 /// The color between glyphs blends smoothly.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Splat {
+    /// Layers 0 to 3 (`None`: unused).
     pub layers: [Option<SplatLayer>; 4],
 }
 
@@ -397,10 +427,16 @@ pub enum FieldSurface {
     /// from the winds) and takes its normals from it. `reflect` is the
     /// color mirrored from the sky, strongest at grazing angles (Fresnel),
     /// so every ripple shows as a change of light.
-    Water { reflect: Vec3 },
+    Water {
+        /// The sky colour it mirrors.
+        reflect: Vec3,
+    },
     /// Sinks where pushed (footprints, tracks): up to `depth` world units
     /// at a full dent, filling back in over time.
-    Soft { depth: f32 },
+    Soft {
+        /// The deepest dent (world units).
+        depth: f32,
+    },
 }
 
 impl Default for Material {
@@ -429,6 +465,7 @@ impl Default for Material {
 }
 
 impl Material {
+    /// A matte surface of `color`.
     pub fn color(color: Vec3) -> Self {
         Self { color, ..Self::default() }
     }
@@ -442,8 +479,11 @@ impl Material {
 /// Counts from the last frame (for overlays and tuning).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
+    /// Triangles handed to `draw`.
     pub triangles_in: usize,
+    /// Triangles left after culling and clipping.
     pub triangles_drawn: usize,
+    /// Pixels shaded.
     pub pixels_shaded: usize,
 }
 
@@ -480,9 +520,13 @@ impl ClipVert {
 #[derive(Clone, Debug)]
 pub struct Renderer3D {
     raster: Raster,
+    /// Where the scene is seen from.
     pub camera: Camera3D,
+    /// The lights (the first directional one casts the shadow).
     pub lights: Vec<Light>,
+    /// Light that reaches everywhere, unshadowed.
     pub ambient: Vec3,
+    /// Counts from the last frame.
     pub stats: Stats,
     view: Rect,
     sub: (u32, u32),
@@ -490,6 +534,7 @@ pub struct Renderer3D {
     textures: Vec<Texture>,
     /// Shadow map for the first directional light (`None` = no shadows).
     pub shadow: Option<Shadow>,
+    /// Distance fog (`None` = clear air).
     pub fog: Option<Fog>,
     queue: Vec<Queued>,
     shadow_map: Option<ShadowMap>,
@@ -544,6 +589,7 @@ impl Renderer3D {
         self.view
     }
 
+    /// Pixels per cell (across, down).
     pub fn sub(&self) -> (u32, u32) {
         self.sub
     }
@@ -725,6 +771,7 @@ impl Renderer3D {
         TextureId(self.textures.len() as u32 - 1)
     }
 
+    /// The texture `id`.
     pub fn texture(&self, id: TextureId) -> Option<&Texture> {
         self.textures.get(id.0 as usize)
     }

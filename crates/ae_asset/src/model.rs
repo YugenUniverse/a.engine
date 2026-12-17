@@ -21,26 +21,35 @@ use ae_raster::{Material, Mesh, Texture, Vertex};
 /// A loaded glTF model.
 #[derive(Clone, Debug, Default)]
 pub struct Model {
+    /// The meshes, each in parts by material.
     pub meshes: Vec<ModelMesh>,
+    /// The materials.
     pub materials: Vec<ModelMaterial>,
+    /// The textures the materials read.
     pub textures: Vec<Texture>,
+    /// Every node (a mesh, a joint, a group).
     pub nodes: Vec<Node>,
     /// Nodes without a parent, in the default scene's order.
     pub roots: Vec<usize>,
+    /// The skins (joints a mesh bends with).
     pub skins: Vec<Skin>,
+    /// The animation clips.
     pub animations: Vec<Animation>,
 }
 
 /// A glTF mesh: one or more primitives drawn together.
 #[derive(Clone, Debug, Default)]
 pub struct ModelMesh {
+    /// Its name in the file.
     pub name: String,
+    /// Its parts, one per material.
     pub primitives: Vec<Primitive>,
 }
 
 /// One part of a mesh with a single material.
 #[derive(Clone, Debug, Default)]
 pub struct Primitive {
+    /// The triangles.
     pub mesh: Mesh,
     /// Index into [`Model::materials`] (`None`: the default material).
     pub material: Option<usize>,
@@ -50,14 +59,18 @@ pub struct Primitive {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// A vertex's joints and how much each moves it.
 pub struct SkinWeights {
+    /// Up to four joints (indices into the skin's joint list).
     pub joints: [u16; 4],
+    /// How much each joint moves the vertex (summing to 1).
     pub weights: [f32; 4],
 }
 
 /// A material, and the texture its base color reads.
 #[derive(Clone, Debug)]
 pub struct ModelMaterial {
+    /// Its name in the file.
     pub name: String,
     /// Everything but the texture (which a renderer assigns on upload).
     pub material: Material,
@@ -68,20 +81,28 @@ pub struct ModelMaterial {
 /// A node of the hierarchy.
 #[derive(Clone, Debug, Default)]
 pub struct Node {
+    /// Its name in the file (bones are found by name).
     pub name: String,
+    /// Its parent node (`None`: a root).
     pub parent: Option<usize>,
+    /// Its child nodes.
     pub children: Vec<usize>,
     /// Local transform (relative to the parent).
     pub transform: Transform,
+    /// The mesh it shows, if any.
     pub mesh: Option<usize>,
+    /// The skin its mesh bends with, if any.
     pub skin: Option<usize>,
 }
 
 /// Translation, rotation, scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transform {
+    /// Where, relative to the parent.
     pub translation: Vec3,
+    /// Turned how.
     pub rotation: Quat,
+    /// Scaled how.
     pub scale: Vec3,
 }
 
@@ -92,6 +113,7 @@ impl Default for Transform {
 }
 
 impl Transform {
+    /// As a matrix: scale, then rotation, then translation.
     pub fn matrix(&self) -> Mat4 {
         Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
     }
@@ -100,6 +122,7 @@ impl Transform {
 /// The joints a skinned mesh bends with.
 #[derive(Clone, Debug, Default)]
 pub struct Skin {
+    /// Its name in the file.
     pub name: String,
     /// Joint nodes (indices into [`Model::nodes`]).
     pub joints: Vec<usize>,
@@ -110,7 +133,9 @@ pub struct Skin {
 /// A named animation clip: keyframe channels moving nodes.
 #[derive(Clone, Debug, Default)]
 pub struct Animation {
+    /// Its name ("Walk", "Run"), to play it by.
     pub name: String,
+    /// What it moves.
     pub channels: Vec<Channel>,
     /// Length in seconds (the last keyframe of any channel).
     pub duration: f32,
@@ -126,6 +151,7 @@ pub struct Animation {
 pub struct AnimEvent {
     /// Seconds from the clip's start.
     pub time: f32,
+    /// Its name ("step").
     pub name: String,
     /// Where it happens, if somewhere (the foot of a footstep).
     pub node: Option<usize>,
@@ -134,25 +160,35 @@ pub struct AnimEvent {
 /// Keyframes for one property of one node.
 #[derive(Clone, Debug)]
 pub struct Channel {
+    /// The node moved.
     pub node: usize,
+    /// How values between keyframes are found.
     pub interpolation: Interpolation,
     /// Keyframe times (seconds, increasing).
     pub times: Vec<f32>,
+    /// One value per keyframe.
     pub values: ChannelValues,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How a channel goes from one keyframe to the next.
 pub enum Interpolation {
+    /// Holds each value until the next.
     Step,
+    /// Straight between them (rotations along the shortest arc).
     Linear,
     /// Hermite spline: values hold (in-tangent, value, out-tangent) per key.
     CubicSpline,
 }
 
 #[derive(Clone, Debug)]
+/// A channel's keyframe values, for the property it moves.
 pub enum ChannelValues {
+    /// Positions.
     Translation(Vec<Vec3>),
+    /// Rotations.
     Rotation(Vec<Quat>),
+    /// Scales.
     Scale(Vec<Vec3>),
 }
 

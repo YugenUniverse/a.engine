@@ -116,6 +116,7 @@ pub struct Fov {
 }
 
 impl Fov {
+    /// A map of `w`×`h` cells, nothing seen yet.
     pub fn new(w: i32, h: i32) -> Self {
         Self { visible: Array2D::new(w, h, false), seen: Array2D::new(w, h, false) }
     }
@@ -136,6 +137,7 @@ impl Fov {
         );
     }
 
+    /// Whether `p` was seen by the last compute (false off the map).
     pub fn is_visible(&self, p: Point) -> bool {
         self.visible.get(p).copied().unwrap_or(false)
     }
@@ -151,6 +153,7 @@ impl Fov {
         self.seen.fill(false);
     }
 
+    /// Every cell's visibility from the last compute.
     pub fn visible(&self) -> &Array2D<bool> {
         &self.visible
     }

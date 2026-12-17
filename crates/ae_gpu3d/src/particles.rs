@@ -22,6 +22,7 @@ use crate::{GlyphSprite, Gpu3D, SpriteBatch, SpriteStyle};
 /// Where particles are born.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum EmitShape {
+    /// At the emitter's position.
     Point,
     /// Anywhere in a ball of this radius.
     Sphere(f32),
@@ -40,13 +41,18 @@ pub struct ParticleEmitter {
     /// `looping`, each slot is reborn as it dies: about `count / life`
     /// are born a second.
     pub count: u32,
+    /// Where it emits from (world).
     pub pos: Vec3,
+    /// The space around `pos` they are born in.
     pub shape: EmitShape,
     /// Launch direction, and the cone around it (half angle in radians:
     /// 0 = straight, PI = every way).
     pub dir: Vec3,
+    /// See `dir`.
     pub spread: f32,
+    /// Launch speed (units a second).
     pub speed: (f32, f32),
+    /// Lifetime (seconds).
     pub life: (f32, f32),
     /// Acceleration: down for falling sparks, up for rising flames.
     pub gravity: Vec3,
