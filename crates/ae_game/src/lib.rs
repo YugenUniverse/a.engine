@@ -244,7 +244,7 @@ impl Store {
 
     pub fn try_load_settings<T: DeserializeOwned>(&self, name: &str) -> Result<T, StoreError> {
         let path = self.config_file(&format!("{name}.ron")).ok_or(StoreError::Nowhere)?;
-        let text = std::fs::read_to_string(path)?;
+        let text = ae_core::files::read_to_string(path)?;
         ron::from_str(&text).map_err(|e| StoreError::Format(e.to_string()))
     }
 
@@ -268,7 +268,7 @@ impl Store {
     /// in a list of saves.
     pub fn save<T: Serialize>(&self, slot: &str, summary: &str, data: &T) -> Result<(), StoreError> {
         let path = self.slot_file(slot)?;
-        let saved = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let saved = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let file = SaveFile { version: self.version, saved, summary: summary.to_string(), data };
         let text = ron::ser::to_string_pretty(&file, pretty()).map_err(|e| StoreError::Format(e.to_string()))?;
         write_safely(&path, &text)
@@ -296,7 +296,7 @@ impl Store {
         read: impl FnOnce(u32, SaveData) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let path = self.slot_file(slot)?;
-        let text = std::fs::read_to_string(path)?;
+        let text = ae_core::files::read_to_string(path)?;
         let head: SaveFile<serde::de::IgnoredAny> =
             ron::from_str(&text).map_err(|e| StoreError::Format(e.to_string()))?;
         if head.version > self.version {
@@ -307,7 +307,7 @@ impl Store {
 
     /// What a slot holds (none: nothing saved there, or it doesn't read).
     pub fn info(&self, slot: &str) -> Option<SaveInfo> {
-        let text = std::fs::read_to_string(self.slot_file(slot).ok()?).ok()?;
+        let text = ae_core::files::read_to_string(self.slot_file(slot).ok()?).ok()?;
         let f: SaveFile<serde::de::IgnoredAny> = ron::from_str(&text).ok()?;
         Some(SaveInfo { slot: slot.to_string(), version: f.version, saved: f.saved, summary: f.summary })
     }

@@ -30,7 +30,7 @@ use aengine::world::prelude::{Environment, draw_world};
 
 use ae_editor::parts::Parts;
 use ae_editor::{EditInput, Scene};
-use game::{AREA, Cue, Hollow};
+use game::{Cue, Hollow, area};
 
 struct Sounds {
     audio: Audio,
@@ -196,7 +196,7 @@ impl Game for App {
                 ctx.gpu().ok_or("the hollow needs the GPU window (run without --term)".to_string()).and_then(|gpu| {
                     let mut r = Gpu3D::with_context(gpu)?;
                     let parts = Parts::upload(&mut r)?;
-                    let game = Hollow::new(&parts, AREA)?;
+                    let game = Hollow::new(&parts, area())?;
                     Ok((r, game))
                 });
             match made {

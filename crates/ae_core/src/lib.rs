@@ -15,6 +15,7 @@ pub mod export;
 pub mod geom;
 pub mod grid;
 pub mod input;
+pub mod files;
 pub mod jobs;
 pub mod layers;
 pub mod markup;

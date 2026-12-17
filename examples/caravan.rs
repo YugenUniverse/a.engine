@@ -135,11 +135,14 @@ struct Waymarker;
 
 /// Where the scene is saved (`p`) and reloaded from (`l`).
 const SCENE_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/caravan.scene.ron");
-const WAYMARKER_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/prefabs/waymarker.ron");
+/// The waymarker prefab (edit it while the caravan runs: it reloads).
+fn waymarker_file() -> std::path::PathBuf {
+    aengine::asset_path!("prefabs/waymarker.ron")
+}
 
 /// Spawn the waymarkers from their prefab file, by the road.
 fn spawn_waymarkers(w: &mut World, registry: &SceneRegistry) -> Result<(), String> {
-    let waymarker: Prefab = registry.load_file(WAYMARKER_FILE).map_err(|e| e.to_string())?;
+    let waymarker: Prefab = registry.load_file(waymarker_file()).map_err(|e| e.to_string())?;
     for a in [0.35f32, 2.25, 4.15] {
         let at = Vec3::new(a.cos(), 0.0, a.sin()) * (ROAD + 0.8);
         // Facing the road (the prefab's -Z), toward the middle.
@@ -1207,7 +1210,7 @@ impl Caravan {
             false => None,
         };
         // Check the prefab before changing anything.
-        if let Err(e) = sc.registry.load_file(WAYMARKER_FILE) {
+        if let Err(e) = sc.registry.load_file(waymarker_file()) {
             return format!("[#f88]{e}[/]");
         }
         let w = &mut self.sim.world;
@@ -1500,10 +1503,8 @@ mod sound {
     use aengine::audio::{Audio, Bus, Emitter, Sfx, Sound, Spatial};
     use aengine::raster::glam::{Quat, Vec3};
 
-    const SOUNDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/sounds/kenney_rpg");
-
     fn load(name: &str) -> Result<Sound, String> {
-        Sound::load(format!("{SOUNDS}/{name}.ogg"))
+        Sound::load(aengine::asset_path!(format!("sounds/kenney_rpg/{name}.ogg")))
     }
 
     /// Wheels on a dirt road: a low rumble with the bumps of stones (a

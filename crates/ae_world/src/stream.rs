@@ -19,8 +19,10 @@
 //! resource, so [`crate::OnGround`] things stand on the streamed land.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use ae_gpu3d::{Gpu3D, MeshId};
@@ -63,6 +65,23 @@ struct Job {
     /// change while it runs).
     size: f32,
     skirt: f32,
+}
+
+/// A chunk's job done: its mesh.
+fn build(field: &dyn HeightField, weights: Option<&Weights>, job: &Job) -> Built {
+    let corner = job.key.as_vec2() * job.size;
+    let w = weights.map(|w| w.as_ref() as &dyn Fn(Vec3, Vec3) -> Vec4);
+    let mesh = chunk_mesh(field, corner, job.size, job.div, job.skirt, w);
+    Built { key: job.key, lod: job.lod, mesh }
+}
+
+/// Where the browser builds chunks (no workers there).
+#[cfg(target_arch = "wasm32")]
+struct Inline {
+    rx: Receiver<Job>,
+    done: Sender<Built>,
+    field: Arc<dyn HeightField>,
+    weights: Option<Weights>,
 }
 
 struct Built {
@@ -112,6 +131,9 @@ pub struct TerrainStream {
     /// Built but not uploaded yet (over the per-frame budget).
     backlog: Vec<Built>,
     workers: Vec<JoinHandle<()>>,
+    /// The browser has no threads: jobs are built here, on the frame.
+    #[cfg(target_arch = "wasm32")]
+    inline: Inline,
 }
 
 impl TerrainStream {
@@ -132,25 +154,27 @@ impl TerrainStream {
     ) -> Self {
         let (jobs, rx) = channel::<Job>();
         let (done, built) = channel::<Built>();
-        let rx = Arc::new(Mutex::new(rx));
-        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(1).clamp(1, 4);
-        let workers = (0..threads)
-            .map(|_| {
-                let (rx, done, field, weights) = (rx.clone(), done.clone(), field.clone(), weights.clone());
-                std::thread::spawn(move || {
-                    loop {
-                        let job = { rx.lock().ok().and_then(|r| r.recv().ok()) };
-                        let Some(job) = job else { return };
-                        let corner = job.key.as_vec2() * job.size;
-                        let w = weights.as_deref().map(|w| w as &dyn Fn(Vec3, Vec3) -> Vec4);
-                        let mesh = chunk_mesh(field.as_ref(), corner, job.size, job.div, job.skirt, w);
-                        if done.send(Built { key: job.key, lod: job.lod, mesh }).is_err() {
-                            return;
+        #[cfg(target_arch = "wasm32")]
+        let (workers, inline) = (Vec::new(), Inline { rx, done, field: field.clone(), weights: weights.clone() });
+        #[cfg(not(target_arch = "wasm32"))]
+        let workers = {
+            let rx = Arc::new(Mutex::new(rx));
+            let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(1).clamp(1, 4);
+            (0..threads)
+                .map(|_| {
+                    let (rx, done, field, weights) = (rx.clone(), done.clone(), field.clone(), weights.clone());
+                    std::thread::spawn(move || {
+                        loop {
+                            let job = { rx.lock().ok().and_then(|r| r.recv().ok()) };
+                            let Some(job) = job else { return };
+                            if done.send(build(field.as_ref(), weights.as_ref(), &job)).is_err() {
+                                return;
+                            }
                         }
-                    }
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
         let lods = (0..4).map(|k| ChunkLod { within: 64.0 * (1 << k) as f32, div: 64 >> k }).collect();
         Self {
             chunk_size,
@@ -168,6 +192,8 @@ impl TerrainStream {
             built,
             backlog: Vec::new(),
             workers,
+            #[cfg(target_arch = "wasm32")]
+            inline,
         }
         .keep_weights(weights)
     }
@@ -283,7 +309,8 @@ impl TerrainStream {
             }
         }
         wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let room = (self.workers.len() * 3).saturating_sub(self.building.len());
+        // (The browser builds on the frame, as one worker would.)
+        let room = (self.workers.len().max(1) * 3).saturating_sub(self.building.len());
         if let Some(jobs) = &self.jobs {
             for (_, key, lod) in wanted.into_iter().take(room) {
                 let job = Job { key, lod, div: self.lods[lod].div, size: self.chunk_size, skirt: self.skirt };
@@ -291,6 +318,10 @@ impl TerrainStream {
                     self.building.insert((key, lod));
                 }
             }
+        }
+        #[cfg(target_arch = "wasm32")]
+        while let Ok(job) = self.inline.rx.try_recv() {
+            let _ = self.inline.done.send(build(self.inline.field.as_ref(), self.inline.weights.as_ref(), &job));
         }
 
         // Content in near chunks; taken away again as they fall behind.

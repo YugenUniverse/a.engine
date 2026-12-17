@@ -36,7 +36,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
-use std::time::Instant;
+use web_time::Instant;
 
 /// How many frames are kept.
 pub const HISTORY: usize = 300;

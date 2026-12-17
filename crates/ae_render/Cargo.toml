@@ -6,7 +6,6 @@ edition.workspace = true
 
 [dependencies]
 ae_core = { path = "../ae_core" }
-crossterm.workspace = true
 unicode-width = "0.2"
 ae_font = { path = "../ae_font" }
 wgpu = "31"
@@ -14,3 +13,15 @@ winit = "0.30"
 pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+web-time.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+crossterm.workspace = true
+
+# The browser: a canvas, WebGPU where there is one, else WebGL2.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# (The page runs on one thread: wgpu objects may then go in ECS components.)
+wgpu = { version = "31", features = ["webgl", "fragile-send-sync-non-atomic-wasm"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "CssStyleDeclaration", "console"] }

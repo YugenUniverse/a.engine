@@ -79,7 +79,9 @@ impl Sound {
     /// A sound file (Ogg Vorbis).
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
-        StaticSoundData::from_file(path).map(|data| Self { data }).map_err(|e| format!("{}: {e}", path.display()))
+        let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        let bytes = ae_core::files::read(path).map_err(|e| fail(&e))?;
+        StaticSoundData::from_cursor(std::io::Cursor::new(bytes)).map(|data| Self { data }).map_err(|e| fail(&e))
     }
 
     /// A sound file's bytes (`include_bytes!`).

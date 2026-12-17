@@ -17,7 +17,9 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use web_time::Instant;
 
 use ae_core::{
     Cell, Event, Grid, Key, KeyState, Mods, MouseButton, MouseKind, PadAxis, PadButton, PadEvent, Point, pt,
@@ -30,8 +32,12 @@ pub use actions::{Binding, InputMap};
 pub use ae_font::FontSpec;
 use ae_render::Backend;
 pub use ae_render::PostFx;
-use ae_render::gpu::{GpuBackend, WindowOptions};
+#[cfg(not(target_arch = "wasm32"))]
+use ae_render::gpu::GpuBackend;
+use ae_render::gpu::WindowOptions;
+#[cfg(not(target_arch = "wasm32"))]
 use ae_render::headless::Headless;
+#[cfg(not(target_arch = "wasm32"))]
 use ae_render::terminal::TermBackend;
 pub use ae_render::{GpuContext, Layer};
 
@@ -424,6 +430,7 @@ fn fold(key: Key) -> Key {
 
 /// Feed `AE_KEYS="frame:key ..."` presses to a headless run (scripted tests).
 /// Keys: a single character, or Up Down Left Right Enter Esc Space Tab F1..F12.
+#[cfg(not(target_arch = "wasm32"))]
 fn scripted_keys(mut h: Headless) -> Headless {
     let Some(spec) = env("AE_KEYS") else { return h };
     for item in spec.split_whitespace() {
@@ -456,6 +463,7 @@ fn env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The backend asked for by config, command line and environment.
 fn choose_kind(config: &Config) -> BackendKind {
     if let Some(n) = env("AE_HEADLESS").and_then(|v| v.parse().ok()) {
@@ -477,6 +485,7 @@ fn choose_kind(config: &Config) -> BackendKind {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// True if a window could plausibly be opened.
 fn has_display() -> bool {
     if cfg!(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")) {
@@ -486,18 +495,21 @@ fn has_display() -> bool {
     }
 }
 
+fn window_options(config: &Config) -> WindowOptions {
+    WindowOptions {
+        title: config.title.clone(),
+        cols: config.cols,
+        rows: config.rows,
+        font: config.font.clone(),
+        vsync: config.vsync,
+        fit_window: config.fit_window,
+        zoom: config.zoom,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn make_backend(config: &Config, kind: BackendKind) -> io::Result<Box<dyn Backend>> {
-    let gpu = || {
-        GpuBackend::new(WindowOptions {
-            title: config.title.clone(),
-            cols: config.cols,
-            rows: config.rows,
-            font: config.font.clone(),
-            vsync: config.vsync,
-            fit_window: config.fit_window,
-            zoom: config.zoom,
-        })
-    };
+    let gpu = || GpuBackend::new(window_options(config));
     Ok(match kind {
         BackendKind::Headless(n) => Box::new(scripted_keys(Headless::new(n))),
         BackendKind::Terminal => Box::new(TermBackend::new()?),
@@ -517,7 +529,36 @@ fn make_backend(config: &Config, kind: BackendKind) -> io::Result<Box<dyn Backen
 ///
 /// A headless run prints the last frame to stdout as plain text. With
 /// `AE_SNAPSHOT=path.png` the last frame is also saved as an image.
-pub fn run<G: Game>(mut config: Config, game: G) -> io::Result<()> {
+///
+/// In the browser this opens a canvas and returns at once: the page runs
+/// the loop, a frame per animation frame (the game must own its data).
+#[cfg(target_arch = "wasm32")]
+pub fn run<G: Game + 'static>(config: Config, game: G) -> io::Result<()> {
+    std::panic::set_hook(Box::new(|info| ae_render::gpu::log_error(&info.to_string())));
+    let mut game = Some(game);
+    let mut runner: Option<Runner<G>> = None;
+    let mut events = Vec::new();
+    let opts = window_options(&config);
+    ae_render::gpu::run_web(opts, move |backend| {
+        ae_profile::frame();
+        let r = match &mut runner {
+            Some(r) => r,
+            None => runner.insert(Runner::new(config.clone(), game.take().expect("one game"), backend)),
+        };
+        let go = backend.poll(Duration::ZERO, &mut events).and_then(|_| r.step(backend, &mut events));
+        go.unwrap_or_else(|e| {
+            ae_render::gpu::log_error(&e.to_string());
+            false
+        })
+    })
+}
+
+/// Run the game loop until the game quits (or a headless run ends).
+///
+/// A headless run prints the last frame to stdout as plain text. With
+/// `AE_SNAPSHOT=path.png` the last frame is also saved as an image.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run<G: Game + 'static>(mut config: Config, game: G) -> io::Result<()> {
     if let Some(spec) = env("AE_FONT") {
         config.font = FontSpec::parse(&spec).map_err(io::Error::other)?;
     }
@@ -551,49 +592,97 @@ pub fn run<G: Game>(mut config: Config, game: G) -> io::Result<()> {
 /// time against the frame budget, the costliest spans and GPU passes,
 /// and the heap. `AE_PROFILE=1` starts with it shown and prints the last
 /// frames summed up when the run ends.
-pub fn run_with<G: Game>(config: &Config, mut game: G, backend: &mut dyn Backend) -> io::Result<Grid> {
-    let fit_size = |b: &dyn Backend| b.output_cells().filter(|_| config.fit_window);
-    let initial = fit_size(backend).unwrap_or(pt(config.cols, config.rows));
-    let mut screen = Grid::filled(initial.x, initial.y, config.clear);
-    let mut ctx = Ctx::new(screen.size(), backend.supports_key_release(), backend.name(), config.post_fx);
-    ctx.backend_info = backend.info();
-    ctx.zoom = backend.zoom();
-    ctx.cell_aspect = backend.cell_aspect();
-    ctx.gpu = backend.gpu();
-    let start_zoom = ctx.zoom;
-    let mut applied_fx = config.post_fx;
-    backend.set_post_fx(applied_fx);
-    let frame_time = Duration::from_secs_f64(1.0 / config.fps.max(1) as f64);
+pub fn run_with<G: Game>(config: &Config, game: G, backend: &mut dyn Backend) -> io::Result<Grid> {
+    let mut runner = Runner::new(config.clone(), game, backend);
     let mut events = Vec::new();
-    let mut pads = gamepad::Pads::new();
-    let mut last = Instant::now();
-    let mut next_frame = last;
-    let mut overlay = profiler::Overlay::new(config.fps);
-    let print_profile = env("AE_PROFILE").is_some_and(|v| v != "0");
-    if print_profile {
-        overlay.show(true);
-    }
-
+    let mut next_frame = Instant::now();
     loop {
         ae_profile::frame();
         // Collect input until the next frame is due: a steady frame rate.
-        next_frame += frame_time;
+        next_frame += runner.frame_time;
         backend.poll(next_frame.saturating_duration_since(Instant::now()), &mut events)?;
-        pads.poll(&mut events);
         let now = Instant::now();
-        if events.iter().any(|e| matches!(e, Event::Key(k) if k.key == Key::F(3) && k.state == KeyState::Pressed)) {
-            overlay.toggle();
-        }
-        if now > next_frame + frame_time {
+        if now > next_frame + runner.frame_time {
             next_frame = now; // fell behind (debugger, slow frame): don't try to catch up
         }
-        let dt = if backend.fixed_step() { frame_time.as_secs_f32() } else { (now - last).as_secs_f32().min(0.25) };
-        last = now;
+        if !runner.step(backend, &mut events)? {
+            break;
+        }
+    }
+    Ok(runner.finish())
+}
+
+/// The game loop one frame at a time: [`run_with`] calls [`Runner::step`]
+/// after waiting for input; a browser calls it on each animation frame.
+pub struct Runner<G> {
+    config: Config,
+    game: G,
+    screen: Grid,
+    ctx: Ctx,
+    start_zoom: u32,
+    applied_fx: PostFx,
+    frame_time: Duration,
+    pads: gamepad::Pads,
+    last: Instant,
+    overlay: profiler::Overlay,
+    print_profile: bool,
+}
+
+impl<G: Game> Runner<G> {
+    pub fn new(config: Config, game: G, backend: &mut dyn Backend) -> Self {
+        let initial = Self::fit_size(&config, backend).unwrap_or(pt(config.cols, config.rows));
+        let screen = Grid::filled(initial.x, initial.y, config.clear);
+        let mut ctx = Ctx::new(screen.size(), backend.supports_key_release(), backend.name(), config.post_fx);
+        ctx.backend_info = backend.info();
+        ctx.zoom = backend.zoom();
+        ctx.cell_aspect = backend.cell_aspect();
+        ctx.gpu = backend.gpu();
+        backend.set_post_fx(config.post_fx);
+        let mut overlay = profiler::Overlay::new(config.fps);
+        let print_profile = env("AE_PROFILE").is_some_and(|v| v != "0");
+        if print_profile {
+            overlay.show(true);
+        }
+        Self {
+            start_zoom: ctx.zoom,
+            applied_fx: config.post_fx,
+            frame_time: Duration::from_secs_f64(1.0 / config.fps.max(1) as f64),
+            pads: gamepad::Pads::new(),
+            last: Instant::now(),
+            overlay,
+            print_profile,
+            config,
+            game,
+            screen,
+            ctx,
+        }
+    }
+
+    fn fit_size(config: &Config, b: &dyn Backend) -> Option<Point> {
+        b.output_cells().filter(|_| config.fit_window)
+    }
+
+    /// One frame with the input in `events` (taken): update, draw,
+    /// present. False when the run is over (the game quit, the frame limit,
+    /// a finished backend).
+    pub fn step(&mut self, backend: &mut dyn Backend, events: &mut Vec<Event>) -> io::Result<bool> {
+        let (config, ctx) = (&self.config, &mut self.ctx);
+        self.pads.poll(events);
+        let now = Instant::now();
+        if events.iter().any(|e| matches!(e, Event::Key(k) if k.key == Key::F(3) && k.state == KeyState::Pressed)) {
+            self.overlay.toggle();
+        }
+        let dt = if backend.fixed_step() {
+            self.frame_time.as_secs_f32()
+        } else {
+            (now - self.last).as_secs_f32().min(0.25)
+        };
+        self.last = now;
 
         if config.zoom_keys {
             let mut z = ctx.zoom as i32;
-            for e in &events {
-                z += zoom_step(e, start_zoom as i32 - z);
+            for e in events.iter() {
+                z += zoom_step(e, self.start_zoom as i32 - z);
             }
             ctx.set_zoom(z.max(1) as u32);
         }
@@ -601,53 +690,55 @@ pub fn run_with<G: Game>(config: &Config, mut game: G, backend: &mut dyn Backend
             backend.set_zoom(ctx.zoom);
             ctx.zoom = backend.zoom();
         }
-        if let Some(size) = fit_size(backend) {
+        if let Some(size) = Self::fit_size(config, backend) {
             // The grid follows the output: the loop reports the new grid
             // size once (a terminal reports its own resize too).
             events.retain(|e| !matches!(e, Event::Resize { .. }));
-            if size != screen.size() {
-                screen = Grid::filled(size.x, size.y, config.clear);
+            if size != self.screen.size() {
+                self.screen = Grid::filled(size.x, size.y, config.clear);
                 ctx.size = size;
                 events.push(Event::Resize { cols: size.x, rows: size.y });
             }
         }
 
         ctx.layer_px = backend.layer_px(ctx.size);
-        ctx.begin_frame(dt, &mut events);
+        ctx.begin_frame(dt, events);
         if !ctx.quit {
             let _s = ae_profile::span("update");
-            game.update(&mut ctx);
+            self.game.update(ctx);
         }
         if ctx.quit {
-            break;
+            return Ok(false);
         }
-        if ctx.post_fx != applied_fx {
-            applied_fx = ctx.post_fx;
-            backend.set_post_fx(applied_fx);
+        if ctx.post_fx != self.applied_fx {
+            self.applied_fx = ctx.post_fx;
+            backend.set_post_fx(self.applied_fx);
         }
-        screen.clear(config.clear);
+        self.screen.clear(config.clear);
         {
             let _s = ae_profile::span("draw");
-            game.draw(&ctx, &mut screen);
+            self.game.draw(ctx, &mut self.screen);
         }
-        if overlay.shown {
+        if self.overlay.shown {
             let _s = ae_profile::span("profiler");
-            overlay.draw(&mut screen);
+            self.overlay.draw(&mut self.screen);
         }
         backend.set_backdrop(ctx.backdrop.borrow().clone());
         {
             let _s = ae_profile::span("present");
-            backend.present(&screen)?;
+            backend.present(&self.screen)?;
         }
         ae_profile::value(profiler::CPU, now.elapsed().as_secs_f64() * 1000.0);
-        if backend.finished() || config.max_frames.is_some_and(|n| ctx.frame >= n) {
-            break;
+        Ok(!(backend.finished() || config.max_frames.is_some_and(|n| ctx.frame >= n)))
+    }
+
+    /// End the run: the profile summary (`AE_PROFILE`); the last frame.
+    pub fn finish(self) -> Grid {
+        if self.print_profile {
+            eprint!("{}", profiler::summary(self.config.fps));
         }
+        self.screen
     }
-    if print_profile {
-        eprint!("{}", profiler::summary(config.fps));
-    }
-    Ok(screen)
 }
 
 #[cfg(test)]

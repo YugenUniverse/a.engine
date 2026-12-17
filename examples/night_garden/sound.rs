@@ -124,13 +124,12 @@ impl Mood {
     }
 }
 
-const SOUNDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/sounds/kenney_rpg");
 /// Music: 16 beats at 80 a minute (12 s), every layer the same length.
 const BPM: f32 = 80.0;
 const BEATS: usize = 16;
 
 fn load(name: &str) -> Result<Sound, String> {
-    Sound::load(format!("{SOUNDS}/{name}.ogg"))
+    Sound::load(aengine::asset_path!(format!("sounds/kenney_rpg/{name}.ogg")))
 }
 
 /// A soft, steady tone for a lit lantern: two high sines a fifth apart,

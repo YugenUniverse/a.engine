@@ -43,6 +43,16 @@ edition = "2024"
 [workspace.dependencies]
 bitflags = "2"
 crossterm = "0.29"
+# `Instant` that works in the browser too (std's panics there).
+web-time = "1"
+
+# Games to ship (`ae pack`): release, smaller and a little faster, slower
+# to build.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = true
 
 # Debug builds: every example and test is its own binary holding the whole
 # engine (wgpu, naga, bevy_ecs), ~200 MB each with full debug info. Line

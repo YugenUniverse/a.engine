@@ -282,7 +282,7 @@ impl SceneRegistry {
 
     pub fn load_file(&self, path: impl AsRef<Path>) -> Result<Prefab, SceneError> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path).map_err(|e| SceneError(format!("{}: {e}", path.display())))?;
+        let text = ae_core::files::read_to_string(path).map_err(|e| SceneError(format!("{}: {e}", path.display())))?;
         self.load(&text).map_err(|e| SceneError(format!("{}: {}", path.display(), e.0)))
     }
 

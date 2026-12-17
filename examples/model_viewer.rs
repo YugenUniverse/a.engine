@@ -38,7 +38,10 @@ use aengine::prelude::*;
 use aengine::raster::glam::{Mat4, Vec2, Vec3};
 use aengine::raster::{Fog, Follow, GlyphMapping, GlyphSetId, Light, Material, Mesh, Orbit, Shadow, SurfaceGlyphs};
 
-const FOX: &str = "assets/models/fox/fox.glb";
+/// The fox, the model shown when none is named.
+fn fox_path() -> String {
+    aengine::asset_path!("models/fox/fox.glb").to_string_lossy().into_owned()
+}
 /// Radius of the circle the model walks.
 /// (Wide: a 1.5 m fox running a tight circle looks like it skids.)
 const PATH: f32 = 5.0;
@@ -212,7 +215,7 @@ impl Viewer {
             .collect();
         // The Fox's run is authored slow (a lazy lope at 1x): 1.7x reads
         // as a run, tuned by eye.
-        let fox = self.path == FOX;
+        let fox = self.path == fox_path();
         self.pace = m.animations.iter().map(|a| if fox && a.name == "Run" { RUN_PACE } else { 1.0 }).collect();
         // Keep the clip on a reload; start on the walk if there is one.
         let walk = m.animations.iter().position(|a| a.name.eq_ignore_ascii_case("walk")).unwrap_or(0);
@@ -671,7 +674,7 @@ impl Viewer {
 aengine::profile::count_heap!();
 
 fn main() -> std::io::Result<()> {
-    let path = std::env::args().nth(1).unwrap_or_else(|| FOX.to_string());
+    let path = std::env::args().nth(1).unwrap_or_else(fox_path);
     let config =
         Config {
             title: "a.engine · model viewer".into(), cols: 160, rows: 50, fit_window: true, ..Default::default()

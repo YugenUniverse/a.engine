@@ -11,7 +11,9 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
+
+use web_time::Instant;
 
 use crate::Gpu3D;
 
@@ -54,7 +56,7 @@ pub(crate) fn source(name: &str) -> Cow<'static, str> {
     let embedded = EMBEDDED.iter().find(|(n, _)| *n == name).map_or("", |(_, s)| *s);
     if let Ok(dir) = DIR.read()
         && let Some(dir) = dir.as_ref()
-        && let Ok(text) = std::fs::read_to_string(dir.join(name))
+        && let Ok(text) = ae_core::files::read_to_string(dir.join(name))
     {
         return Cow::Owned(text);
     }

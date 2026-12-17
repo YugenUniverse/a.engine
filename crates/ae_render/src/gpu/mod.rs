@@ -23,6 +23,8 @@ use bytemuck::Zeroable;
 use wgpu::util::DeviceExt;
 
 pub use window::{GpuBackend, MAX_ZOOM, WindowOptions};
+#[cfg(target_arch = "wasm32")]
+pub use window::{log_error, run_web};
 
 /// The window's GPU device, shared with other renderers (3D) so their
 /// output can be drawn into the window without leaving the GPU.
@@ -558,19 +560,24 @@ pub fn timing_features(adapter: &wgpu::Adapter) -> wgpu::Features {
 /// it asks for `downlevel_defaults` limits, so the device can be shared with
 /// the 3D renderer ([`GpuContext`]); otherwise WebGL2-level limits.
 pub(crate) fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue, bool), String> {
+    pollster::block_on(request_device_async(adapter))
+}
+
+/// [`request_device`], waiting without blocking (the browser).
+pub(crate) async fn request_device_async(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue, bool), String> {
     let compute = adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS);
     let ask = |limits: wgpu::Limits| {
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("a.engine"),
             required_features: timing_features(adapter),
             required_limits: limits.using_resolution(adapter.limits()),
             ..Default::default()
-        }))
+        })
     };
-    if compute && let Ok((d, q)) = ask(wgpu::Limits::downlevel_defaults()) {
+    if compute && let Ok((d, q)) = ask(wgpu::Limits::downlevel_defaults()).await {
         return Ok((d, q, true));
     }
-    let (d, q) = ask(wgpu::Limits::downlevel_webgl2_defaults()).map_err(|e| format!("no GPU device: {e}"))?;
+    let (d, q) = ask(wgpu::Limits::downlevel_webgl2_defaults()).await.map_err(|e| format!("no GPU device: {e}"))?;
     Ok((d, q, false))
 }
 

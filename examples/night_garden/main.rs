@@ -231,7 +231,6 @@ const FOX_SPOT: Vec3 = Vec3::new(0.95, 0.0, 0.7);
 /// Further than this from where it's going the fox runs (m).
 const FOX_RUN: f32 = 4.0;
 /// The Fox model (centimetres): scaled to about a metre nose to tail.
-const FOX_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/models/fox/fox.glb");
 const FOX_SCALE: f32 = 0.0065;
 /// Its run is authored slow (a lazy lope at 1x, as the model viewer found).
 const FOX_RUN_PACE: f32 = 1.7;
@@ -1097,7 +1096,8 @@ impl Fox {
     }
 
     fn new(entity: Entity) -> Self {
-        let mut model = Model::load(FOX_PATH).expect("the fox model (assets/models/fox)");
+        let mut model =
+            Model::load(aengine::asset_path!("models/fox/fox.glb")).expect("the fox model (assets/models/fox)");
         let clip = |name: &str| model.animations.iter().position(|a| a.name == name).unwrap_or(0);
         let (idle, walk, run) = (clip("Survey"), clip("Walk"), clip("Run"));
         let speed = |c: usize, pace: f32| (model.stride(c).speed * FOX_SCALE * pace).max(0.1);

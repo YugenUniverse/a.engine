@@ -24,9 +24,14 @@ use aengine::world::prelude::{LightSource, MeshDraw, OnGround, Terrain};
 use aengine::world::{GlobalTransform, SceneRegistry, Sim, TerrainPatch, Transform};
 
 /// The area, as the editor saves it.
-pub const AREA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/scenes/hollow.ron");
+pub fn area() -> PathBuf {
+    aengine::asset_path!("scenes/hollow.ron")
+}
+
 /// Where its scripts are.
-pub const SCRIPTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/scripts");
+fn scripts() -> PathBuf {
+    aengine::asset_path!("scripts")
+}
 
 const SPEED: f32 = 3.2;
 const RADIUS: f32 = 0.3;
@@ -80,7 +85,7 @@ impl Hollow {
         let registry = Arc::new(parts.registry());
         let mut sim = Sim::new();
         ae_editor::parts::add_systems(&mut sim);
-        install(&mut sim, Scripts::new(SCRIPTS, registry.clone()));
+        install(&mut sim, Scripts::new(scripts(), registry.clone()));
         sim.world.init_resource::<Heard>();
         sim.add_update(hear.after(run_scripts));
         let player = spawn_player(&mut sim.world, parts);
@@ -334,7 +339,7 @@ mod tests {
 
     #[test]
     fn the_hollow_plays_through() {
-        let mut h = hollow(Path::new(AREA));
+        let mut h = hollow(&area());
         assert_eq!(h.lanterns, 3);
         assert!(h.said.iter().all(|s| !s.0.contains("rhai")), "{:?}", h.said);
         let gate = h.named("gate").expect("a gate");
@@ -380,7 +385,7 @@ mod tests {
 
     #[test]
     fn the_sentry_sends_you_back_to_the_start() {
-        let mut h = hollow(Path::new(AREA));
+        let mut h = hollow(&area());
         let sentry = of_script(&mut h, "sentry.rhai")[0];
         run(&mut h, Vec2::ZERO, 0.1);
         let t = *h.sim.world.get::<GlobalTransform>(sentry).unwrap();
@@ -398,7 +403,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hollow_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("hollow.ron");
-        std::fs::copy(AREA, &file).unwrap();
+        std::fs::copy(area(), &file).unwrap();
         let mut h = hollow(&file);
         run(&mut h, Vec2::ZERO, 0.6);
 

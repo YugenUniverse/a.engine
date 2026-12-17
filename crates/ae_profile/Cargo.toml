@@ -9,4 +9,5 @@ edition.workspace = true
 tracy = ["dep:tracy-client"]
 
 [dependencies]
+web-time.workspace = true
 tracy-client = { version = "0.19", optional = true }

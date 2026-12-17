@@ -160,8 +160,17 @@ impl Model {
     /// Load a `.gltf` (with its files beside it) or `.glb`.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
-        let (doc, buffers, images) = gltf::import(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Self::from_gltf(&doc, &buffers, &images)
+        // (The browser has no files to find a `.gltf`'s neighbours in: there
+        // a model is a `.glb`, or a `.gltf` with its data inside.)
+        #[cfg(target_arch = "wasm32")]
+        return ae_core::files::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| Self::from_slice(&b).map_err(|e| format!("{}: {e}", path.display())));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (doc, buffers, images) = gltf::import(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Self::from_gltf(&doc, &buffers, &images)
+        }
     }
 
     /// Load from the bytes of a `.glb` (or a `.gltf` with embedded data).

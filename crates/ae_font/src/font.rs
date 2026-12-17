@@ -167,7 +167,7 @@ impl FontSpec {
             FontSource::Default => Kind::ttf(DEFAULT_TTF, DEFAULT_PX)?,
             FontSource::TtfBytes { bytes, px } => Kind::ttf(bytes, *px)?,
             FontSource::Ttf { path, px } => {
-                let data = std::fs::read(path).map_err(|e| FontError::Io(path.clone(), e))?;
+                let data = ae_core::files::read(path).map_err(|e| FontError::Io(path.clone(), e))?;
                 Kind::ttf(&data, *px)?
             }
             FontSource::Builtin8x8 => Kind::Builtin8x8,

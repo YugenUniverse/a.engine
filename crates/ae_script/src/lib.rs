@@ -366,7 +366,7 @@ impl Scripts {
     }
 
     fn compile_file(&self, file: &Path) -> Result<(AST, HashSet<(String, usize)>), String> {
-        let src = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+        let src = ae_core::files::read_to_string(file).map_err(|e| e.to_string())?;
         let mut ast = self.engine.compile(&src).map_err(|e| e.to_string())?;
         ast.set_source(file.to_string_lossy().to_string());
         let hooks = ast.iter_functions().map(|f| (f.name.to_string(), f.params.len())).collect();

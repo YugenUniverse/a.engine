@@ -1,22 +1,29 @@
 //! The windowed GPU backend: winit drives the window, the engine drives the
 //! loop. winit's `pump_app_events` lets [`Backend::poll`] pull events instead
 //! of handing control to winit.
+//!
+//! In the browser the page drives: [`run_web`] hands the loop to winit,
+//! which calls back once per animation frame.
 
 use std::io;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ae_core::{Event, Grid, Key, KeyEvent, KeyState, Mods, MouseButton, MouseEvent, MouseKind, pt};
 use ae_font::{Atlas, FontSpec};
+use web_time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key as WKey, NamedKey};
+#[cfg(not(target_arch = "wasm32"))]
 use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
 use winit::window::{Window, WindowId};
 
-use super::{GpuContext, GpuRenderer, Layer, PostFx, Viewport, request_device};
+#[cfg(not(target_arch = "wasm32"))]
+use super::request_device;
+use super::{GpuContext, GpuRenderer, Layer, PostFx, Viewport};
 use crate::Backend;
 
 /// Options for the GPU window.
@@ -59,8 +66,12 @@ impl Gfx {
     /// this, a GPU slower than the loop lets work pile up in the driver,
     /// which then stalls at random: frames reach the screen unevenly while
     /// the loop (and its fps count and `dt`) still looks smooth. With it,
-    /// a slow GPU slows the loop evenly, and `dt` tells the truth.
+    /// a slow GPU slows the loop evenly, and `dt` tells the truth. (The
+    /// browser paces frames itself and can't wait.)
     fn pace(&mut self, submitted: Option<wgpu::SubmissionIndex>) {
+        if cfg!(target_arch = "wasm32") {
+            return;
+        }
         let Some(submitted) = submitted else { return };
         if let Some(prev) = self.last_frame.replace(submitted) {
             let _ = self.device.poll(wgpu::PollType::Wait {
@@ -71,9 +82,35 @@ impl Gfx {
     }
 }
 
+/// A GPU found for a window: what [`App::setup`] needs.
+struct Found {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    compute: bool,
+}
+
+/// The browser's GPU, found in the background, once found.
+#[cfg(target_arch = "wasm32")]
+type Pending = std::rc::Rc<std::cell::RefCell<Option<Result<Found, String>>>>;
+
+/// The canvas, and the GPU being looked for.
+#[cfg(target_arch = "wasm32")]
+struct Waiting {
+    window: Arc<Window>,
+    found: Pending,
+}
+
 struct App {
     opts: WindowOptions,
+    /// (Native: made with the event loop. Browser: made when the GPU is
+    /// found, WebGPU if the browser has it, else WebGL2.)
+    #[cfg(not(target_arch = "wasm32"))]
     instance: wgpu::Instance,
+    #[cfg(target_arch = "wasm32")]
+    pending: Option<Waiting>,
     atlas: Option<Atlas>,
     gfx: Option<Gfx>,
     error: Option<String>,
@@ -138,7 +175,9 @@ impl App {
         (((ww / (cw * self.zoom)) as i32).max(1), ((wh / (ch * self.zoom)) as i32).max(1))
     }
 
-    fn init(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
+    /// The window, sized to the grid at the largest zoom that fits the
+    /// monitor (the browser: the canvas, as the page sizes it).
+    fn create_window(&mut self, el: &ActiveEventLoop) -> Result<Arc<Window>, String> {
         let (cw, ch) = self.cell_px();
         let (gw, gh) = (self.opts.cols.max(1) as u32 * cw, self.opts.rows.max(1) as u32 * ch);
         // Largest integer scale that fits comfortably on the monitor.
@@ -155,8 +194,14 @@ impl App {
         self.zoom = scale;
         let attrs = Window::default_attributes()
             .with_title(self.opts.title.clone())
-            .with_inner_size(PhysicalSize::new(gw * scale, gh * scale))
             .with_min_inner_size(PhysicalSize::new(cw * 8, ch * 4));
+        #[cfg(not(target_arch = "wasm32"))]
+        let attrs = attrs.with_inner_size(PhysicalSize::new(gw * scale, gh * scale));
+        #[cfg(target_arch = "wasm32")]
+        let attrs = {
+            use winit::platform::web::WindowAttributesExtWebSys;
+            attrs.with_append(true).with_prevent_default(true)
+        };
         // `AE_APP_ID`: the window's app id (Wayland) / class (X11), so a
         // window manager rule can place it (test runs on a hidden
         // workspace).
@@ -171,6 +216,21 @@ impl App {
             _ => attrs,
         };
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
+        #[cfg(target_arch = "wasm32")]
+        {
+            use winit::platform::web::WindowExtWebSys;
+            // Crisp cells on high-density screens; keys go to the canvas.
+            self.zoom = self.zoom.max(window.scale_factor().round() as u32).min(MAX_ZOOM);
+            if let Some(c) = window.canvas() {
+                let _ = c.focus();
+            }
+        }
+        Ok(window)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn init(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
+        let window = self.create_window(el)?;
         let surface = self.instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
         let adapter = pollster::block_on(self.instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
@@ -178,6 +238,58 @@ impl App {
         }))
         .map_err(|e| format!("no GPU adapter: {e}"))?;
         let (device, queue, compute) = request_device(&adapter)?;
+        self.setup(Found { window, surface, adapter, device, queue, compute })
+    }
+
+    /// Open the canvas and look for the GPU in the background
+    /// ([`App::found`] finishes when it is there).
+    #[cfg(target_arch = "wasm32")]
+    fn init(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
+        let window = self.create_window(el)?;
+        let pending = Pending::default();
+        self.pending = Some(Waiting { window: window.clone(), found: pending.clone() });
+        window.request_redraw();
+        wasm_bindgen_futures::spawn_local(async move {
+            let found = async {
+                let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+                desc.backends = wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL;
+                let instance = wgpu::util::new_instance_with_webgpu_detection(desc).await;
+                let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+                let adapter = instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        compatible_surface: Some(&surface),
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|e| format!("no GPU adapter: {e}"))?;
+                let (device, queue, compute) = super::request_device_async(&adapter).await?;
+                // (Nothing else reports GPU errors in the browser.)
+                device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| log_error(&format!("GPU: {e}"))));
+                device.set_device_lost_callback(|why, msg| log_error(&format!("GPU device lost ({why:?}): {msg}")));
+                Ok(Found { window, surface, adapter, device, queue, compute })
+            }
+            .await;
+            *pending.borrow_mut() = Some(found);
+        });
+        Ok(())
+    }
+
+    /// The browser's GPU, set up if it has been found. True once ready.
+    #[cfg(target_arch = "wasm32")]
+    fn found(&mut self) -> bool {
+        if self.gfx.is_none()
+            && let Some(found) = self.pending.as_ref().and_then(|p| p.found.borrow_mut().take())
+        {
+            self.pending = None;
+            if let Err(e) = found.and_then(|f| self.setup(f)) {
+                self.error = Some(e);
+            }
+        }
+        self.gfx.is_some()
+    }
+
+    fn setup(&mut self, found: Found) -> Result<(), String> {
+        let Found { window, surface, adapter, device, queue, compute } = found;
         let ai = adapter.get_info();
         let info = format!("gpu · {} · {:?}", ai.name, ai.backend);
         let adapter_name = format!("{} ({:?})", ai.name, ai.backend);
@@ -239,7 +351,12 @@ impl App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
+        #[cfg(target_arch = "wasm32")]
+        let started = self.pending.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = false;
         if self.gfx.is_none()
+            && !started
             && self.error.is_none()
             && let Err(e) = self.init(el)
         {
@@ -357,41 +474,52 @@ fn convert_key(k: &WKey, mods: Mods) -> Option<Key> {
     })
 }
 
-/// A native window rendering the grid with wgpu.
+/// A native window rendering the grid with wgpu (in the browser, a canvas:
+/// see `run_web`, in builds for the browser).
 pub struct GpuBackend {
+    #[cfg(not(target_arch = "wasm32"))]
     event_loop: EventLoop<()>,
     app: App,
     fx: PostFx,
     start: Instant,
+    #[cfg(not(target_arch = "wasm32"))]
     exited: bool,
 }
 
+fn new_app(opts: WindowOptions, #[cfg(not(target_arch = "wasm32"))] instance: wgpu::Instance) -> io::Result<App> {
+    let font = opts.font.load().map_err(|e| io::Error::other(e.to_string()))?;
+    let (opts_cols, opts_rows) = (opts.cols, opts.rows);
+    Ok(App {
+        opts,
+        #[cfg(not(target_arch = "wasm32"))]
+        instance,
+        #[cfg(target_arch = "wasm32")]
+        pending: None,
+        atlas: Some(Atlas::new(font)),
+        gfx: None,
+        error: None,
+        events: Vec::new(),
+        mods: Mods::empty(),
+        cursor: None,
+        buttons: Vec::new(),
+        viewport: Viewport { x: 0.0, y: 0.0, w: 1.0, h: 1.0 },
+        grid_cells: (opts_cols, opts_rows),
+        zoom: 1,
+        can_present: true,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl GpuBackend {
     /// Open the window. Fails (so callers can fall back to the terminal) if
     /// there is no display, no GPU, or the font cannot be loaded.
     pub fn new(opts: WindowOptions) -> io::Result<Self> {
         let err = |e: String| io::Error::other(e);
-        let font = opts.font.load().map_err(|e| err(e.to_string()))?;
         let event_loop = EventLoop::new().map_err(|e| err(e.to_string()))?;
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(
             event_loop.owned_display_handle(),
         )));
-        let (opts_cols, opts_rows) = (opts.cols, opts.rows);
-        let app = App {
-            opts,
-            instance,
-            atlas: Some(Atlas::new(font)),
-            gfx: None,
-            error: None,
-            events: Vec::new(),
-            mods: Mods::empty(),
-            cursor: None,
-            buttons: Vec::new(),
-            viewport: Viewport { x: 0.0, y: 0.0, w: 1.0, h: 1.0 },
-            grid_cells: (opts_cols, opts_rows),
-            zoom: 1,
-            can_present: true,
-        };
+        let app = new_app(opts, instance)?;
         let mut b = Self { event_loop, app, fx: PostFx::NONE, start: Instant::now(), exited: false };
         // Pump until the window and GPU are up.
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -452,6 +580,14 @@ impl Backend for GpuBackend {
         Ok(())
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn poll(&mut self, _timeout: Duration, out: &mut Vec<Event>) -> io::Result<()> {
+        // The browser delivers events between frames: hand them over.
+        out.append(&mut self.app.events);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn poll(&mut self, timeout: Duration, out: &mut Vec<Event>) -> io::Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -555,4 +691,64 @@ impl Backend for GpuBackend {
     fn info(&self) -> String {
         self.app.gfx.as_ref().map_or_else(|| "gpu".into(), |g| g.info.clone())
     }
+}
+
+/// Run in the browser: a canvas filling its place in the page (style it
+/// with CSS), and `frame` called once per animation frame once the GPU is
+/// up, until it returns false. Returns at once; the page runs the loop.
+#[cfg(target_arch = "wasm32")]
+pub fn run_web(opts: WindowOptions, frame: impl FnMut(&mut dyn Backend) -> bool + 'static) -> io::Result<()> {
+    use winit::platform::web::EventLoopExtWebSys;
+
+    struct Web<F> {
+        backend: GpuBackend,
+        frame: F,
+        running: bool,
+        told: bool,
+    }
+
+    impl<F: FnMut(&mut dyn Backend) -> bool> ApplicationHandler for Web<F> {
+        fn resumed(&mut self, el: &ActiveEventLoop) {
+            self.backend.app.resumed(el);
+        }
+
+        fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+            let redraw = matches!(event, WindowEvent::RedrawRequested);
+            if matches!(event, WindowEvent::CloseRequested) {
+                self.running = false;
+            }
+            self.backend.app.window_event(el, id, event);
+            if !redraw || !self.running {
+                return;
+            }
+            if let Some(e) = self.backend.app.error.take().filter(|_| !self.told) {
+                self.told = true;
+                log_error(&e);
+                return;
+            }
+            if self.backend.app.found() && !(self.frame)(&mut self.backend) {
+                self.running = false;
+                el.exit();
+                return;
+            }
+            // The next frame (presenting asks too; a skipped present doesn't).
+            let app = &self.backend.app;
+            if let Some(g) = &app.gfx {
+                g.window.request_redraw();
+            } else if let Some(w) = &app.pending {
+                w.window.request_redraw(); // still looking for the GPU
+            }
+        }
+    }
+
+    let event_loop = EventLoop::new().map_err(|e| io::Error::other(e.to_string()))?;
+    let backend = GpuBackend { app: new_app(opts)?, fx: PostFx::NONE, start: Instant::now() };
+    event_loop.spawn_app(Web { backend, frame, running: true, told: false });
+    Ok(())
+}
+
+/// Report an error where the user can see it: the browser's console.
+#[cfg(target_arch = "wasm32")]
+pub fn log_error(e: &str) {
+    web_sys::console::error_1(&format!("a.engine: {e}").into());
 }

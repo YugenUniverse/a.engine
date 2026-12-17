@@ -5,10 +5,18 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+web-time.workspace = true
 bitflags.workspace = true
+
+# The page's files (`files`).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon = { version = "1", optional = true }
 
 [features]
-# `jobs` on a thread pool (`aengine` turns it on by default; leave it off
-# for targets without threads, such as the web).
+# `jobs` on a thread pool (`aengine` turns it on by default; the browser
+# runs them on one thread either way).
 parallel = ["dep:rayon"]

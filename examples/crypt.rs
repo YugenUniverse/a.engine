@@ -682,8 +682,8 @@ impl Crypt {
 /// A sprite sheet from an `.aeg` in `assets/art`: a clip per tag, each
 /// frame its own time, its events sent as `SpriteEvent`s.
 fn art_file(name: &str, anchor: Point) -> SpriteSheet {
-    let path = format!("{}/assets/art/{name}.aeg", env!("CARGO_MANIFEST_DIR"));
-    let doc = aengine::io::load(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let path = aengine::asset_path!(format!("art/{name}.aeg"));
+    let doc = aengine::io::load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     SpriteSheet::from_animation(&doc.animation(), anchor)
 }
 
@@ -1129,7 +1129,7 @@ impl Crypt {
             heard: Vec::new(),
             sound: None,
             art_watch: None,
-            art_root: concat!(env!("CARGO_MANIFEST_DIR"), "/assets").into(),
+            art_root: aengine::asset_path!(""),
         }
     }
 
@@ -1713,10 +1713,8 @@ mod sound {
     use aengine::audio::{Audio, Bus, Emitter, Music, Sfx, Sound, Spatial};
     use aengine::raster::glam::{Quat, Vec3};
 
-    const SOUNDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/sounds/kenney_rpg");
-
     fn load(name: &str) -> Result<Sound, String> {
-        Sound::load(format!("{SOUNDS}/{name}.ogg"))
+        Sound::load(aengine::asset_path!(format!("sounds/kenney_rpg/{name}.ogg")))
     }
 
     /// A cell's place in the world (1 m cells, the map's y along z).

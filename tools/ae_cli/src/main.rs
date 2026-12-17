@@ -7,8 +7,13 @@
 //!     ae show walk.aeg                          # play it in the terminal
 //!     ae export walk.aeg walk.gif --scale 2
 //!     ae export old.xp new.aeg
+//!     ae pack night_garden --example --archive  # a game to ship
+//!     ae web rogue_demo --example --serve        # a game as a web page
 //!
 //! Run `ae help` for every option.
+
+mod pack;
+mod web;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -45,6 +50,7 @@ ae export <in> <out> [options]   art file → art file or picture
 
 ae show <file> [--frame N] [--once]   art in the terminal (frames play)
 ae info <file>                        size, layers, frames, tags, events
+
 ";
 
 fn main() -> ExitCode {
@@ -57,10 +63,12 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some(cmd @ ("export" | "show" | "info")) => {
+        Some(cmd @ ("export" | "show" | "info" | "pack" | "web")) => {
             let r = match cmd {
                 "export" => export(&args[1..]),
                 "show" => show(&args[1..]),
+                "pack" => pack::pack(&args[1..]),
+                "web" => web::web(&args[1..]),
                 _ => info(&args[1..]),
             };
             match r {
@@ -72,7 +80,7 @@ fn main() -> ExitCode {
             }
         }
         Some("help" | "-h" | "--help") | None => {
-            print!("{HELP}");
+            print!("{HELP}{}\n{}", pack::HELP, web::HELP);
             ExitCode::SUCCESS
         }
         Some(other) => {

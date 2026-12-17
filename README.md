@@ -26,6 +26,8 @@ cargo run --release --example rope_bridge                # 2D physics and joints
 cargo run --release --example ui_gallery                 # ae_ui's widgets: an item grid, a list, settings, themes (also --term)
 cargo run --release --example hollow                     # M11: an area built in ae_editor with scripted lanterns, sentry and gate (GPU window)
 cargo run --release -p ae_cli -- convert photo.jpg --mode edges   # image → ASCII art
+cargo run --release -p ae_cli -- pack night_garden --example      # a game to ship (dist/)
+cargo run --release -p ae_cli -- web rogue_demo --example --serve # a game in the browser (2D for now)
 cargo run --example hello -- --term       # force the terminal
 AE_FONT=8x8 cargo run --example colors    # classic square 8×8 font
 AE_FONT=4x6 cargo run --release --example ascii_shader   # tiny 4×6 font: a dense grid (also 6x8)
@@ -82,7 +84,7 @@ In any game, Ctrl + wheel or Ctrl + `=` / `-` / `0` changes the font zoom in the
 | `crates/ae_rogue` | symmetric shadowcasting FOV, colored lights, A*, Dijkstra maps (chase/flee), BSP / cave / drunkard map generators |
 | `crates/ae_gpu3d` | wgpu 3D renderer (`Gpu3D`): meshes on the GPU, instanced draws, G-buffer, the ASCII pass as a compute shader (all modes, tested against `ae_raster`) |
 | `crates/ae_raster` | software 3D rasterizer (`Renderer3D`, depth/normal buffers, lights), `Camera3D` + `Orbit` + picking, meshes (primitives, OBJ), raster → glyph converters (ramp, edges, half/quadrant blocks, braille, shape matching), image conversion |
-| `tools/ae_cli` | `ae convert`: images → ASCII art (terminal, .txt, .ans, .png) |
+| `tools/ae_cli` | `ae convert`: images → ASCII art (terminal, .txt, .ans, .png); `ae export`/`show`/`info` for art files; `ae pack`: a game + assets for Linux, Windows, macOS; `ae web`: a game as a web page |
 | `crates/ae_fx` | particles (sparks, blood, smoke, embers, magic), easing + `Tween`, trauma screen shake, smooth noise + flicker |
 
 ## Status

@@ -241,7 +241,7 @@ fn ext(path: &Path) -> String {
 /// `.diz`, `.nfo`), `.txt`.
 pub fn load(path: impl AsRef<Path>) -> Result<Document, IoError> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path)?;
+    let bytes = ae_core::files::read(path)?;
     match ext(path).as_str() {
         "aeg" => aeg::read(&String::from_utf8_lossy(&bytes)),
         "xp" => xp::read(&bytes),

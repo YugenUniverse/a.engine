@@ -27,9 +27,13 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
+
+use web_time::Instant;
 
 use ae_raster::Texture;
 
@@ -63,14 +67,14 @@ impl Asset for ae_io::Document {
 /// A text file (ASCII art, a level, settings).
 impl Asset for String {
     fn load(path: &Path) -> Result<Self, String> {
-        std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+        ae_core::files::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 
 /// A file's bytes.
 impl Asset for Vec<u8> {
     fn load(path: &Path) -> Result<Self, String> {
-        std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+        ae_core::files::read(path).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 
@@ -169,6 +173,7 @@ struct Slot {
     modified: Option<SystemTime>,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // (no workers there)
 struct Job {
     id: AssetId,
     path: PathBuf,
@@ -262,6 +267,15 @@ impl Assets {
     }
 
     fn queue(&mut self, id: AssetId) {
+        // The browser has no threads: load now (it reads from memory there).
+        #[cfg(target_arch = "wasm32")]
+        {
+            let slot = &mut self.slots[id.0 as usize];
+            slot.loading = true;
+            let result = (slot.loader)(&slot.path);
+            let _ = self.done_tx.send(Done { id, result, modified: modified(&slot.path) });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if self.jobs.is_none() {
             let (tx, rx) = channel::<Job>();
             let rx = Arc::new(Mutex::new(rx));
@@ -294,11 +308,14 @@ impl Assets {
             }
             self.jobs = Some(tx);
         }
-        let slot = &mut self.slots[id.0 as usize];
-        slot.loading = true;
-        let job = Job { id, path: slot.path.clone(), loader: slot.loader };
-        if let Some(tx) = &self.jobs {
-            let _ = tx.send(job);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let slot = &mut self.slots[id.0 as usize];
+            slot.loading = true;
+            let job = Job { id, path: slot.path.clone(), loader: slot.loader };
+            if let Some(tx) = &self.jobs {
+                let _ = tx.send(job);
+            }
         }
     }
 

@@ -491,7 +491,7 @@ impl Mesh {
 
     pub fn load_obj(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = ae_core::files::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Self::from_obj(&text)
     }
 }

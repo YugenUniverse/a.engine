@@ -17,12 +17,18 @@ impl Rng {
         r
     }
 
-    /// A seed from the clock, for "random" runs.
+    /// A seed from the clock, for "random" runs. (Mixed, so every bit
+    /// varies: a browser's clock counts whole milliseconds.)
     pub fn time_seed() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let t = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x5eed)
+            .unwrap_or(0x5eed);
+        // splitmix64
+        let mut z = t.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
     }
 
     pub fn next_u32(&mut self) -> u32 {

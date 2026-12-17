@@ -2,9 +2,8 @@
 //! games too.
 //!
 //! With the `parallel` feature (which `aengine` turns on by default) these
-//! run on a shared thread pool; without it (the web, or a build that wants
-//! one thread) they run one after another on the calling thread, with the
-//! same results. Each function keeps the order of its items wherever order
+//! run on a shared thread pool; without it, or in the browser, they run
+//! one after another on the calling thread, with the same results. Each function keeps the order of its items wherever order
 //! shows in the result.
 //!
 //! ```
@@ -23,11 +22,12 @@
 //! assert_eq!(image[64 * 47], 47);
 //! ```
 
-/// Threads work is spread over (1 without the `parallel` feature).
+/// Threads work is spread over (1 without the `parallel` feature, or in
+/// the browser).
 pub fn threads() -> usize {
-    #[cfg(feature = "parallel")]
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     return rayon::current_num_threads();
-    #[cfg(not(feature = "parallel"))]
+    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
     1
 }
 
@@ -38,7 +38,7 @@ pub fn parallel() -> bool {
 
 /// Run `f` on every item, spread over the threads (in no set order).
 pub fn for_each<T: Send>(items: Vec<T>, f: impl Fn(T) + Sync + Send) {
-    #[cfg(feature = "parallel")]
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     if items.len() > 1 {
         use rayon::prelude::*;
         items.into_par_iter().for_each(f);
@@ -49,7 +49,7 @@ pub fn for_each<T: Send>(items: Vec<T>, f: impl Fn(T) + Sync + Send) {
 
 /// `f` of every item, in the items' order.
 pub fn map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
-    #[cfg(feature = "parallel")]
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     if items.len() > 1 {
         use rayon::prelude::*;
         return items.par_iter().map(f).collect();
@@ -74,9 +74,9 @@ pub fn rows_mut<T: Send>(
 
 /// Run `a` and `b`, possibly at the same time; both results.
 pub fn join<RA: Send, RB: Send>(a: impl FnOnce() -> RA + Send, b: impl FnOnce() -> RB + Send) -> (RA, RB) {
-    #[cfg(feature = "parallel")]
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     return rayon::join(a, b);
-    #[cfg(not(feature = "parallel"))]
+    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
     (a(), b())
 }
 

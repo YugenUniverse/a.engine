@@ -10,6 +10,7 @@ pub mod anim;
 pub mod assets;
 pub mod humanoid;
 pub mod model;
+pub mod paths;
 pub mod player;
 pub mod quadruped;
 pub mod rig;

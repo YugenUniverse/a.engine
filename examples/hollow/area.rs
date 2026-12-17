@@ -240,6 +240,6 @@ fn make_the_area() {
     let reg = parts.registry();
     let mut w = build(&parts, &reg);
     let prefab = reg.capture_world(&mut w);
-    reg.save_file(&prefab, AREA).expect("saved");
-    println!("{AREA}: {} entities", prefab.len());
+    reg.save_file(&prefab, area()).expect("saved");
+    println!("{}: {} entities", area().display(), prefab.len());
 }

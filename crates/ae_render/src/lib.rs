@@ -2,7 +2,8 @@
 //!
 //! - [`terminal::TermBackend`]: a real terminal via crossterm (ANSI, truecolor).
 //! - [`headless::Headless`]: no output; scripted input. For tests and CI.
-//! - [`gpu::GpuBackend`]: a native window drawn with wgpu (glyph atlas + post FX).
+//! - [`gpu::GpuBackend`]: a native window drawn with wgpu (glyph atlas + post FX);
+//!   in the browser, a canvas (`gpu::run_web`, in builds for the browser).
 
 use std::io;
 use std::time::Duration;
@@ -11,6 +12,7 @@ use ae_core::{Event, Grid};
 
 pub mod gpu;
 pub mod headless;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod terminal;
 
 pub use gpu::{GpuContext, Layer, PostFx};
