@@ -1,7 +1,8 @@
 //! `ae_ui`'s widgets in one place: a pack to sort (an item grid with
 //! tooltips), a list of places, settings (sliders, ticks, a name to type),
-//! and the theme switched at a press. The same in a window and in a
-//! terminal:
+//! and the theme switched at a press. The settings and the theme are kept
+//! between runs (`ae_game::Store`: a file on a desktop, the browser's
+//! storage on the web). The same in a window and in a terminal:
 //!
 //!     cargo run --release --example ui_gallery
 //!     cargo run --release --example ui_gallery -- --term
@@ -9,11 +10,33 @@
 //! Arrows / tab / pad move the focus, enter / space / the pad's south
 //! button choose, the mouse points and clicks, escape quits.
 
+use aengine::game::Store;
 use aengine::prelude::*;
 use aengine::ui::{Slot, Theme, Ui, UiInput, id};
+use serde::{Deserialize, Serialize};
+
+/// What the gallery keeps between runs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    name: String,
+    volume: f32,
+    speed: f32,
+    subtitles: bool,
+    theme: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { name: "Wren".into(), volume: 0.5, speed: 1.0, subtitles: true, theme: 0 }
+    }
+}
 
 struct Gallery {
     ui: Ui,
+    store: Store,
+    /// As last kept (saved again when the settings differ).
+    kept: Settings,
     theme: usize,
     pack: Vec<Option<Slot>>,
     picked: usize,
@@ -31,7 +54,8 @@ fn slot(glyph: char, color: Rgba, name: &str, count: u32) -> Option<Slot> {
 }
 
 impl Gallery {
-    fn new() -> Self {
+    fn new(store: Store) -> Self {
+        let kept: Settings = store.load_settings("settings");
         let mut pack = vec![
             slot('!', rgb(255, 90, 90), "healing draught", 3),
             slot('/', rgb(200, 160, 110), "ash staff", 1),
@@ -43,7 +67,7 @@ impl Gallery {
         pack.resize(16, None);
         Self {
             ui: Ui::default(),
-            theme: 0,
+            theme: kept.theme,
             pack,
             picked: 0,
             places: vec![
@@ -58,11 +82,23 @@ impl Gallery {
                 "the fox's den",
             ],
             place: 0,
-            name: "Wren".into(),
-            volume: 0.5,
-            speed: 1.0,
-            subtitles: true,
+            name: kept.name.clone(),
+            volume: kept.volume,
+            speed: kept.speed,
+            subtitles: kept.subtitles,
             log: vec!["welcome to the gallery".into()],
+            store,
+            kept,
+        }
+    }
+
+    fn settings(&self) -> Settings {
+        Settings {
+            name: self.name.clone(),
+            volume: self.volume,
+            speed: self.speed,
+            subtitles: self.subtitles,
+            theme: self.theme % 3,
         }
     }
 
@@ -131,6 +167,14 @@ impl Gallery {
         for s in said {
             self.say(s);
         }
+        // Kept as they change.
+        let now = self.settings();
+        if now != self.kept {
+            if let Err(e) = self.store.save_settings("settings", &now) {
+                self.say(format!("settings not kept: {e}"));
+            }
+            self.kept = now;
+        }
     }
 }
 
@@ -152,7 +196,7 @@ aengine::profile::count_heap!();
 fn main() -> std::io::Result<()> {
     let config =
         Config { title: "a.engine · ui gallery".into(), cols: 80, rows: 24, fit_window: true, ..Default::default() };
-    aengine::run(config, Gallery::new())
+    aengine::run(config, Gallery::new(Store::new("ui_gallery", 1)))
 }
 
 #[cfg(test)]
@@ -161,7 +205,7 @@ mod tests {
 
     #[test]
     fn the_gallery_works_by_keys() {
-        let mut g = Gallery::new();
+        let mut g = Gallery::new(Store::nowhere(1));
         let mut s = Grid::new(80, 24);
         let key = |k| UiInput::from_events(&[Event::press(k)]);
         g.frame(UiInput::default(), &mut s);
@@ -188,5 +232,22 @@ mod tests {
         if std::env::var_os("NG_PRINT").is_some() {
             eprintln!("{}", s.to_text());
         }
+    }
+
+    #[test]
+    fn settings_are_kept_between_runs() {
+        let dir = std::env::temp_dir().join(format!("ae_gallery_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Grid::new(80, 24);
+        let mut g = Gallery::new(Store::at(&dir, 1));
+        g.frame(UiInput::default(), &mut s);
+        g.ui.set_focus(id("volume"));
+        g.frame(UiInput::from_events(&[Event::press(Key::Right)]), &mut s);
+        g.ui.set_focus(id("theme"));
+        g.frame(UiInput::from_events(&[Event::press(Key::Enter)]), &mut s);
+        let again = Gallery::new(Store::at(&dir, 1));
+        assert!((again.volume - 0.6).abs() < 1e-4, "{}", again.volume);
+        assert_eq!(again.theme, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

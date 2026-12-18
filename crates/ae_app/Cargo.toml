@@ -12,6 +12,10 @@ ae_font = { path = "../ae_font" }
 web-time.workspace = true
 gilrs = { version = "0.11", optional = true }
 
+# A packaged game is a windowed program: its console, when it has one.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
 [features]
 default = ["gamepad"]
 # Gamepads through gilrs (on Linux it needs libudev).

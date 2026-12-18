@@ -18,6 +18,9 @@ ae pack <name> [options]         a game + its assets, ready to ship
   --assets DIR    the assets folder (default: ./assets)
   --out DIR       where to put the package (default: ./dist)
   --archive       also a .zip (Windows) or .tar.gz (Linux, macOS)
+  --console       Windows: keep the console window (a packaged game is
+                  a windowed program otherwise; started from a terminal
+                  it still writes there)
 ";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,6 +64,7 @@ pub fn pack(args: &[String]) -> Result<(), String> {
     let mut assets = PathBuf::from("assets");
     let mut out = PathBuf::from("dist");
     let mut archive = false;
+    let mut console = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{a} needs a value"));
@@ -71,6 +75,7 @@ pub fn pack(args: &[String]) -> Result<(), String> {
             "--assets" => assets = value()?.into(),
             "--out" => out = value()?.into(),
             "--archive" => archive = true,
+            "--console" => console = true,
             s if s.starts_with('-') => return Err(format!("unknown option {s}\n\n{HELP}")),
             s if name.is_none() => name = Some(s.to_string()),
             s => return Err(format!("one game at a time ({s:?})")),
@@ -84,6 +89,12 @@ pub fn pack(args: &[String]) -> Result<(), String> {
     };
     let assets = assets.is_dir().then_some(assets.as_path());
     let dir = layout(&name, platform, &bin, assets, &out)?;
+    if platform == Platform::Windows && !console {
+        let exe = dir.join(platform.exe(&name));
+        let mut bytes = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+        windowed(&mut bytes).map_err(|e| format!("{}: {e}", exe.display()))?;
+        std::fs::write(&exe, bytes).map_err(|e| format!("{}: {e}", exe.display()))?;
+    }
     println!("{}", dir.display());
     if archive {
         let file = compress(&dir, platform)?;
@@ -232,19 +243,119 @@ pub(crate) fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Marks a Windows executable as a windowed program (the PE header's
+/// subsystem: 2, GUI, in place of 3, console), as
+/// `#![windows_subsystem = "windows"]` would: no console window opens
+/// beside the game.
+pub fn windowed(exe: &mut [u8]) -> Result<(), String> {
+    let at = |i: usize, n: usize| exe.get(i..i + n).ok_or("not a Windows executable (too short)");
+    if at(0, 2)? != b"MZ" {
+        return Err("not a Windows executable (no MZ)".into());
+    }
+    let pe = u32::from_le_bytes(at(0x3c, 4)?.try_into().unwrap()) as usize;
+    if at(pe, 4)? != b"PE\0\0" {
+        return Err("not a Windows executable (no PE header)".into());
+    }
+    // The optional header follows the 20-byte file header; its subsystem
+    // field is at 68 in both PE32 and PE32+.
+    let opt = pe + 24;
+    if !matches!(u16::from_le_bytes(at(opt, 2)?.try_into().unwrap()), 0x10b | 0x20b) {
+        return Err("unknown PE optional header".into());
+    }
+    let sub = opt + 68;
+    match u16::from_le_bytes(at(sub, 2)?.try_into().unwrap()) {
+        2 | 3 => {
+            exe[sub..sub + 2].copy_from_slice(&2u16.to_le_bytes());
+            Ok(())
+        }
+        n => Err(format!("unexpected PE subsystem {n}")),
+    }
+}
+
+/// `dir` as a `.zip` at `file`, its entries under `dir`'s own name.
+/// Written here (deflated) rather than by a `zip` program, which
+/// Windows doesn't have.
+pub fn zip_dir(dir: &Path, file: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let base = dir.file_name().ok_or("no folder name")?.to_string_lossy().into_owned();
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))? {
+            let p = e.map_err(|e| e.to_string())?.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    let big = |n: usize| u32::try_from(n).map_err(|_| "over 4 GB: too big for a plain .zip".to_string());
+    let (mut out, mut central) = (Vec::new(), Vec::new());
+    for f in &files {
+        let rel = f.strip_prefix(dir).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+        let name = format!("{base}/{rel}");
+        let data = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        let mut crc = flate2::Crc::new();
+        crc.update(&data);
+        let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&data).map_err(|e| e.to_string())?;
+        let packed = z.finish().map_err(|e| e.to_string())?;
+        let offset = big(out.len())?;
+        // Version 2.0, UTF-8 names, deflate, 1980-01-01 00:00.
+        let common = |h: &mut Vec<u8>| -> Result<(), String> {
+            for v in [20u16, 0x0800, 8, 0, 0x21] {
+                h.extend(v.to_le_bytes());
+            }
+            for v in [crc.sum(), big(packed.len())?, big(data.len())?] {
+                h.extend(v.to_le_bytes());
+            }
+            h.extend((name.len() as u16).to_le_bytes());
+            h.extend(0u16.to_le_bytes()); // no extra field
+            Ok(())
+        };
+        out.extend(0x0403_4b50u32.to_le_bytes());
+        common(&mut out)?;
+        out.extend(name.as_bytes());
+        out.extend(&packed);
+        central.extend(0x0201_4b50u32.to_le_bytes());
+        central.extend(20u16.to_le_bytes()); // made by
+        common(&mut central)?;
+        for v in [0u16, 0, 0] {
+            central.extend(v.to_le_bytes()); // comment, disk, internal attributes
+        }
+        central.extend(0u32.to_le_bytes()); // external attributes
+        central.extend(offset.to_le_bytes());
+        central.extend(name.as_bytes());
+    }
+    let count = u16::try_from(files.len()).map_err(|_| "over 65535 files: too many for a plain .zip")?;
+    let at = big(out.len())?;
+    let size = big(central.len())?;
+    out.extend(central);
+    out.extend(0x0605_4b50u32.to_le_bytes());
+    for v in [0u16, 0, count, count] {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend(size.to_le_bytes());
+    out.extend(at.to_le_bytes());
+    out.extend(0u16.to_le_bytes()); // no comment
+    let mut f = std::fs::File::create(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    f.write_all(&out).map_err(|e| format!("{}: {e}", file.display()))
+}
+
 /// The package folder as one file beside it.
 fn compress(dir: &Path, platform: Platform) -> Result<PathBuf, String> {
     let parent = dir.parent().unwrap_or(Path::new("."));
     let base = dir.file_name().ok_or("no folder name")?.to_string_lossy().into_owned();
-    let (file, mut cmd) = if platform == Platform::Windows {
-        let mut c = Command::new("zip");
-        c.args(["-qr", &format!("{base}.zip"), &base]);
-        (parent.join(format!("{base}.zip")), c)
-    } else {
-        let mut c = Command::new("tar");
-        c.args(["-czf", &format!("{base}.tar.gz"), &base]);
-        (parent.join(format!("{base}.tar.gz")), c)
-    };
+    if platform == Platform::Windows {
+        let file = parent.join(format!("{base}.zip"));
+        zip_dir(dir, &file)?;
+        return Ok(file);
+    }
+    let file = parent.join(format!("{base}.tar.gz"));
+    let mut cmd = Command::new("tar");
+    cmd.args(["-czf", &format!("{base}.tar.gz"), &base]);
     let _ = std::fs::remove_file(&file);
     let status = cmd.current_dir(parent).status().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
     if !status.success() {
@@ -302,6 +413,63 @@ mod tests {
         // Packing again replaces the old package.
         layout("night_garden", Platform::Linux, &d.join("game"), None, &out).unwrap();
         assert!(!out.join("night_garden-linux/assets").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A minimal PE header: the subsystem field flips from console to
+    /// windowed; anything else is refused untouched.
+    #[test]
+    fn windows_executables_become_windowed_programs() {
+        let mut pe = vec![0u8; 0x200];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x98..0x9a].copy_from_slice(&0x20bu16.to_le_bytes());
+        pe[0x98 + 68..0x98 + 70].copy_from_slice(&3u16.to_le_bytes());
+        windowed(&mut pe).unwrap();
+        assert_eq!(&pe[0x98 + 68..0x98 + 70], &2u16.to_le_bytes());
+        assert!(windowed(&mut b"#!/bin/sh".to_vec()).is_err());
+        assert!(windowed(&mut b"MZ".to_vec()).is_err());
+        // A real one, if the Windows examples are built.
+        let real =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/x86_64-pc-windows-gnu/release/examples/hello.exe");
+        if let Ok(mut exe) = std::fs::read(real) {
+            let before = exe.clone();
+            windowed(&mut exe).unwrap();
+            let changed: Vec<usize> = (0..exe.len()).filter(|&i| exe[i] != before[i]).collect();
+            assert_eq!(changed.len(), 1, "only the subsystem's low byte");
+            assert_eq!((before[changed[0]], exe[changed[0]]), (3, 2));
+        }
+    }
+
+    /// The `.zip` opens in other tools' readers, every file whole.
+    #[test]
+    fn zips_open_elsewhere() {
+        let d = scratch("zip");
+        let pkg = d.join("game-windows");
+        std::fs::create_dir_all(pkg.join("assets/art")).unwrap();
+        std::fs::write(pkg.join("game.exe"), vec![7u8; 100_000]).unwrap();
+        std::fs::write(pkg.join("assets/art/ünï.txt"), "text ".repeat(500)).unwrap();
+        std::fs::write(pkg.join("empty"), b"").unwrap();
+        let zip = d.join("game-windows.zip");
+        zip_dir(&pkg, &zip).unwrap();
+        assert!(std::fs::metadata(&zip).unwrap().len() < 20_000, "deflated");
+        let check = r#"
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+assert z.testzip() is None
+names = sorted(z.namelist())
+assert names == ["game-windows/assets/art/ünï.txt", "game-windows/empty", "game-windows/game.exe"], names
+assert z.read("game-windows/game.exe") == bytes([7]) * 100000
+assert z.read("game-windows/assets/art/ünï.txt") == b"text " * 500
+"#;
+        match Command::new("python3").args(["-I", "-c", check]).arg(&zip).status() {
+            Ok(s) => assert!(s.success(), "python's zipfile refused it"),
+            Err(_) => eprintln!("(no python3: zip not checked by another reader)"),
+        }
+        if let Ok(o) = Command::new("unzip").arg("-t").arg(&zip).output() {
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

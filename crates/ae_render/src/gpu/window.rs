@@ -59,6 +59,8 @@ struct Gfx {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    /// Vsync off while presents are throttled (a hidden window).
+    vsync: super::vsync::VsyncFallback,
     renderer: GpuRenderer,
     /// Everything submitted up to the last frame (the grid and any 3D
     /// drawn on this device): the next frame waits for it.
@@ -66,6 +68,13 @@ struct Gfx {
 }
 
 impl Gfx {
+    /// Configure the surface again with vsync on or off (None: as it is).
+    fn set_vsync(&mut self, on: Option<bool>) {
+        let Some(on) = on else { return };
+        self.config.present_mode = if on { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+        self.surface.configure(&self.device, &self.config);
+    }
+
     /// Keep at most about one frame of GPU work queued ahead. Without
     /// this, a GPU slower than the loop lets work pile up in the driver,
     /// which then stalls at random: frames reach the screen unevenly while
@@ -327,6 +336,7 @@ impl App {
             device,
             queue,
             config,
+            vsync: super::vsync::VsyncFallback::new(self.opts.vsync),
             renderer,
             last_frame: None,
         });
@@ -373,7 +383,13 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => self.events.push(Event::Quit),
             WindowEvent::RedrawRequested => self.can_present = true,
             WindowEvent::Resized(size) => self.resize(size),
-            WindowEvent::Focused(f) => self.events.push(Event::Focus(f)),
+            WindowEvent::Focused(f) => {
+                if f && let Some(g) = &mut self.gfx {
+                    let on = g.vsync.focused();
+                    g.set_vsync(on);
+                }
+                self.events.push(Event::Focus(f));
+            }
             WindowEvent::ModifiersChanged(m) => {
                 let s = m.state();
                 let mut mods = Mods::empty();
@@ -563,6 +579,7 @@ impl Backend for GpuBackend {
         let Some(g) = &mut self.app.gfx else {
             return Ok(());
         };
+        let started = Instant::now();
         let frame = match g.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -579,6 +596,8 @@ impl Backend for GpuBackend {
         g.window.pre_present_notify();
         g.queue.present(frame);
         g.pace(done);
+        let on = g.vsync.presented(started.elapsed(), Instant::now());
+        g.set_vsync(on);
         self.app.can_present = false;
         g.window.request_redraw();
         Ok(())

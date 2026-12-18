@@ -816,7 +816,13 @@ Plan:
     - **New tests:** `tests/edges.rs` (degenerate input across the crates) and `tests/web_files.rs` (every loader reads through `ae_core::files`).
     - **Runs:** all 21 examples on Linux, all 20 windowed ones as Windows builds under Wine (3D included) plus a packaged `.zip`, and the six 2D ones in the browser.
     - **Not met:** macOS is only type-checked, not run (no Mac here). That waits for CI or a Mac.
-    - **Open risks found for platforms:** the Windows console window; `zip` for `--archive` on Windows; a hidden window under X11 slows the loop to about 1 frame a second.
+    - **The six open risks, then fixed (2026-12-17):**
+      - a panicking height field fails only its chunks;
+      - vsync steps aside while a hidden window's presents are throttled (X11);
+      - Windows packages are windowed programs (`--console` to keep one);
+      - `ae pack` writes the `.zip` itself;
+      - `Store` keeps saves and settings in the browser's local storage;
+      - mods load from the page's files.
 
 **M13: Beyond** (pick by need after the slice ships)
 - Rendering: screen-space ambient occlusion, volumetric light and god rays expressed in glyphs, water with reflections, GPU particles (fireflies, rain, embers by the thousand), glyph transitions (dissolve, scramble, typewriter).

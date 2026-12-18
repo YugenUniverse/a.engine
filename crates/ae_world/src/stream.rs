@@ -74,7 +74,13 @@ struct Job {
 fn build(field: &dyn HeightField, weights: Option<&Weights>, job: &Job) -> Built {
     let corner = job.key.as_vec2() * job.size;
     let w = weights.map(|w| w.as_ref() as &dyn Fn(Vec3, Vec3) -> Vec4);
-    let mesh = chunk_mesh(field, corner, job.size, job.div, job.skirt, w);
+    // A height field that panics (a game's bug) fails its chunk, not the
+    // worker: otherwise the chunk stays "building" for ever, and with every
+    // worker gone the stream stops. (The panic message is still printed.)
+    let mesh = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        chunk_mesh(field, corner, job.size, job.div, job.skirt, w)
+    }))
+    .ok();
     Built { key: job.key, lod: job.lod, mesh }
 }
 
@@ -90,7 +96,8 @@ struct Inline {
 struct Built {
     key: IVec2,
     lod: usize,
-    mesh: Mesh,
+    /// None: the height field panicked building it.
+    mesh: Option<Mesh>,
 }
 
 struct Chunk {
@@ -113,6 +120,8 @@ pub struct StreamStats {
     pub unloaded: usize,
     /// Chunks with their things (trees, rocks) placed.
     pub populated: usize,
+    /// Chunks whose height field panicked (left out, not tried again).
+    pub failed: usize,
 }
 
 /// See the module.
@@ -134,6 +143,8 @@ pub struct TerrainStream {
     populate: Option<Populate>,
     chunks: HashMap<IVec2, Chunk>,
     building: HashSet<(IVec2, usize)>,
+    /// Chunks (and detail) whose build panicked.
+    failed: HashSet<(IVec2, usize)>,
     jobs: Option<Sender<Job>>,
     built: Receiver<Built>,
     /// Built but not uploaded yet (over the per-frame budget).
@@ -196,6 +207,7 @@ impl TerrainStream {
             populate: None,
             chunks: HashMap::new(),
             building: HashSet::new(),
+            failed: HashSet::new(),
             jobs: Some(jobs),
             built,
             backlog: Vec::new(),
@@ -265,11 +277,15 @@ impl TerrainStream {
                 continue;
             }
             self.building.remove(&(b.key, b.lod));
+            let Some(built) = &b.mesh else {
+                self.failed.insert((b.key, b.lod));
+                continue;
+            };
             let current = self.chunks.get(&b.key).map(|c| c.lod);
             if self.wanted(self.distance(b.key, f), current) != Some(b.lod) {
                 continue; // the focus moved on
             }
-            let mesh = gpu.upload(&b.mesh);
+            let mesh = gpu.upload(built);
             let draw = MeshDraw::new(mesh, self.material);
             let chunk = TerrainChunk { key: b.key, lod: b.lod };
             match self.chunks.get_mut(&b.key) {
@@ -312,7 +328,7 @@ impl TerrainStream {
                 let d = self.distance(key, f);
                 let current = self.chunks.get(&key).map(|c| c.lod);
                 let Some(lod) = self.wanted(d, current) else { continue };
-                if current != Some(lod) && !self.building.contains(&(key, lod)) {
+                if current != Some(lod) && !self.building.contains(&(key, lod)) && !self.failed.contains(&(key, lod)) {
                     wanted.push((d, key, lod));
                 }
             }
@@ -359,6 +375,7 @@ impl TerrainStream {
 
         stats.loaded = self.chunks.len();
         stats.building = self.building.len();
+        stats.failed = self.failed.len();
         stats.populated = self.chunks.values().filter(|c| c.content.is_some()).count();
         stats
     }

@@ -163,3 +163,39 @@ fn stream_settings_can_change_while_it_runs() {
     assert!(max > 1000.0 && max <= 1012.5, "sampled out to x = {max}");
     assert!(chunks(&mut w).iter().all(|c| c.lod == 0));
 }
+
+/// A height field that panics in places (a game's bug) costs those chunks,
+/// not the stream: the workers live on, the rest loads, it settles, and
+/// the failed chunks are counted and not built again and again.
+#[test]
+fn a_panicking_height_field_costs_its_chunks_not_the_stream() {
+    let ctx = match ae_render::gpu::headless_context() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipping stream test: {e}");
+            return;
+        }
+    };
+    let mut g = Gpu3D::with_context(&ctx).unwrap();
+    let field: Arc<dyn HeightField> = Arc::new(|x: f32, _z: f32| {
+        if x > 20.0 {
+            panic!("no ground out here");
+        }
+        0.0
+    });
+    let mut stream = TerrainStream::new(field, 16.0, Material::default());
+    stream.lods = vec![ChunkLod { within: 60.0, div: 2 }];
+    stream.uploads_per_frame = 100;
+    let mut w = World::new();
+    settle(&mut stream, &mut w, &mut g, Vec3::ZERO);
+    let s = stream.update(&mut w, &mut g, Vec3::ZERO);
+    assert!(s.failed > 0, "{s:?}");
+    assert!(s.loaded > 0 && s.building == 0, "{s:?}");
+    // Every chunk west of the bad ground loaded.
+    assert!(chunks(&mut w).iter().filter(|c| c.key.x < 0).count() >= 8);
+    // Not tried again: still the same failures a while later.
+    for _ in 0..20 {
+        stream.update(&mut w, &mut g, Vec3::ZERO);
+    }
+    assert_eq!(stream.update(&mut w, &mut g, Vec3::ZERO).failed, s.failed);
+}

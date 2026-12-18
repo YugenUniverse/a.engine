@@ -42,6 +42,7 @@ dependencies = [
  "ae_render",
  "gilrs",
  "web-time",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -72,6 +73,7 @@ dependencies = [
  "ae_font",
  "ae_io",
  "ae_raster",
+ "flate2",
 ]
 
 [[package]]
@@ -117,6 +119,7 @@ dependencies = [
  "ae_core",
  "ron",
  "serde",
+ "web-sys",
  "web-time",
 ]
 

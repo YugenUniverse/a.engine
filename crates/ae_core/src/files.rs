@@ -34,6 +34,42 @@ pub fn exists(path: impl AsRef<Path>) -> bool {
     return web::has(path.as_ref());
 }
 
+/// What a folder holds: each name, and whether it is a folder, sorted by
+/// name (nothing if there's no such folder). In the browser, from the
+/// paths of the page's files.
+pub fn list(dir: impl AsRef<Path>) -> Vec<(String, bool)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut out: Vec<(String, bool)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path().is_dir())))
+        .collect();
+    #[cfg(target_arch = "wasm32")]
+    let mut out = under(&normalize(dir.as_ref()), web::keys());
+    out.sort();
+    out
+}
+
+/// The names directly under `dir` (a normalized path), given every file's
+/// key: a name with more after it is a folder.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn under(dir: &str, keys: Vec<String>) -> Vec<(String, bool)> {
+    let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for k in &keys {
+        let Some(rest) = k.strip_prefix(&prefix) else { continue };
+        let entry = match rest.split_once('/') {
+            Some((folder, _)) => (folder.to_string(), true),
+            None => (rest.to_string(), false),
+        };
+        if !entry.0.is_empty() && !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
 /// The key a path has in the page's table: `/` separators, no `./`,
 /// `a/../` folded away.
 pub fn normalize(path: &Path) -> String {
@@ -76,6 +112,12 @@ mod web {
         Ok(Uint8Array::new(&bytes).to_vec())
     }
 
+    /// Every file's key.
+    pub(super) fn keys() -> Vec<String> {
+        let Some(files) = files() else { return Vec::new() };
+        files.keys().into_iter().flatten().filter_map(|k| k.as_string()).collect()
+    }
+
     /// Whether the page has the file (without copying it out).
     pub(super) fn has(path: &Path) -> bool {
         files().is_some_and(|f| f.has(&super::normalize(path).as_str().into()))
@@ -91,6 +133,27 @@ mod tests {
         assert_eq!(normalize(Path::new("./assets/models/../art/a.aeg")), "assets/art/a.aeg");
         assert_eq!(normalize(Path::new("assets\\sounds\\x.ogg")), "assets/sounds/x.ogg");
         assert_eq!(normalize(Path::new("../up/x")), "../up/x");
+    }
+
+    #[test]
+    fn folders_from_the_pages_file_paths() {
+        let keys = [
+            "assets/mods/b/x.rhai",
+            "assets/mods/a/prefabs/p.ron",
+            "assets/mods/a/y.rhai",
+            "assets/mods/readme.txt",
+            "assets/modsx/z",
+        ];
+        let mut got = under("assets/mods", keys.iter().map(|k| k.to_string()).collect());
+        got.sort();
+        let want = [("a", true), ("b", true), ("readme.txt", false)].map(|(n, d)| (n.to_string(), d));
+        assert_eq!(got, want);
+        assert_eq!(under("assets/mods/a", keys.iter().map(|k| k.to_string()).collect()).len(), 2);
+        assert!(under("nowhere", keys.iter().map(|k| k.to_string()).collect()).is_empty());
+        // And the disk here.
+        let here = list(env!("CARGO_MANIFEST_DIR"));
+        assert!(here.contains(&("src".to_string(), true)) && here.contains(&("Cargo.toml".to_string(), false)));
+        assert!(list("/no/such/folder").is_empty());
     }
 
     #[test]

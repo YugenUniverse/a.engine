@@ -31,8 +31,12 @@ rustup target add x86_64-pc-windows-gnu
 cargo run --release -p ae_cli -- pack my_game --target x86_64-pc-windows-gnu --archive
 ```
 
-Windows gets a `.zip`. macOS (`aarch64-apple-darwin`,
-`x86_64-apple-darwin`) gets a `My_game.app` with the assets inside it.
+Building for Windows from Linux needs the MinGW linker (on Arch,
+`mingw-w64-gcc`). Windows gets a `.zip`, and the executable is made a
+windowed program, so no console window opens beside the game. Started
+from a terminal it still writes there (and `--term` plays in it);
+`--console` keeps the console window. macOS (`aarch64-apple-darwin`,
+`x86_64-apple-darwin`) gets a `My Game.app` with the assets inside it.
 Building for macOS from Linux needs a macOS linker, so build those on a
 Mac or in CI.
 
@@ -55,7 +59,7 @@ WebGPU support. A 3D game says so on the page instead of failing quietly.
 
 Code that differs in the browser: threads run inline (the same results,
 one core), files come from the pack, and sound starts after the first
-click. Not there yet: saves and settings (a `Store` in the browser has no
-folder, like `Store::nowhere`: loads find nothing, saves report an
-error) and mods (`load_mods` finds no folders). Errors show at the
-bottom of the page as well as in the browser's console.
+click. Saves and settings (`Store`) go to the browser's local storage,
+kept per site as long as the player keeps the site's data; mods load
+from the pack like any other files. Errors show at the bottom of the
+page as well as in the browser's console.

@@ -13,3 +13,4 @@ ae_core = { path = "../../crates/ae_core" }
 ae_font = { path = "../../crates/ae_font" }
 ae_raster = { path = "../../crates/ae_raster" }
 ae_io = { path = "../../crates/ae_io" }
+flate2 = "1.1.11"

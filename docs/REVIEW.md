@@ -1083,7 +1083,7 @@ The first pass's 44 named tests all still exist and pass.
 - **ae_core:** `files::exists` in the browser copied the whole file to answer yes or no; it now uses `Map::has`.
 - **ae_editor:** its 66 undocumented public items now have docs, and it has `#![warn(missing_docs)]` like the engine crates.
 
-### Risks (open)
+### Risks (open at first; all six fixed on 2026-12-17, below)
 
 - **Mods aren't in the browser.** `Scripts::load_mods` lists folders, and a page has none. Mods there need a file list in the page.
 - **Saves aren't in the browser.** A `Store` there has no folder, the same as `Store::nowhere`. Saves report an error; the guide says so. Browser storage would be the way.
@@ -1130,9 +1130,39 @@ The first pass's 44 named tests all still exist and pass.
   - `cargo doc --workspace --no-deps`: no warnings;
   - `mdbook build docs/book`: builds.
 
+### The open risks, fixed (2026-12-17)
+
+1. **A panicking `HeightField` lost a stream worker** (first pass risk 8), and its chunk stayed "building" for ever.
+   - Fix: the worker catches the panic. The chunk is counted as failed (`StreamStats::failed`), left out and not built again; the rest loads.
+   - Test: `a_panicking_height_field_costs_its_chunks_not_the_stream` (the stream settles, the failures stay counted, not retried).
+2. **A hidden window under X11 slowed the loop to about 1 frame a second.**
+   - Xwayland doesn't say the window is hidden: `Occluded` only ever came as `false`.
+   - Fix: when a vsynced present blocks over 250 ms, vsync goes off (a present then never waits; under a compositor nothing tears). It comes back when the window gets focus, or on a retry 5 s later, the wait doubling up to 60 s while it is still throttled (`ae_render::gpu::vsync`).
+   - Tests: `steps_aside_while_throttled_and_comes_back`, `leaves_a_window_without_vsync_alone`.
+   - Run hidden through Xwayland: 120 frames at about 7 ms a frame, where each present took 1000 ms. Under Wine: about 2 ms. Wayland unchanged.
+3. **A packaged Windows game opened a console window.**
+   - Fix: `ae pack` marks the executable a windowed program (the PE header's subsystem, 3 to 2: `windowed`); `--console` keeps the console. Development builds keep theirs.
+   - On Windows, `run` attaches to the console of the terminal it was started from (errors, a headless run's text, the profile go there), and opens one for `--term` when there's none.
+   - Test: `windows_executables_become_windowed_programs` (a made header, and the real `hello.exe`: one byte changes, 3 to 2).
+   - The packaged crypt runs under Wine, windowed and headless. The console attach itself needs real Windows to try (Wine hands a terminal to every program).
+4. **`--archive` for Windows needed `zip`.**
+   - Fix: `ae pack` writes the `.zip` itself (deflated, UTF-8 names, `zip_dir`).
+   - Test: `zips_open_elsewhere` (Python's `zipfile` and `unzip -t` read every file back whole). The crypt's package zip tests clean too.
+5. **Saves and settings weren't in the browser.**
+   - Fix: `Store` keeps its files through one small layer: the disk natively (as before), the browser's local storage on the web, keyed by the same paths (`aengine/<game>/...`). Loads no longer read through the page's asset files.
+   - ui_gallery now keeps its settings and theme (test: `settings_are_kept_between_runs`).
+   - In headless Chrome, driven over the debugging protocol: the volume raised by keys was kept in local storage and showed 70% after a reload (the default is 50%).
+6. **Mods weren't in the browser.**
+   - Fix: `ae_core::files::list` lists a folder: the disk, or in the browser the page's file paths. `load_mods` uses it.
+   - Tests: `folders_from_the_pages_file_paths`, and the mods test as before. No 2D example uses mods, so this has no browser run of its own.
+
+`tests/web_files.rs` now passes code built only off the web (a `cfg(not(target_arch = "wasm32"))` just above): `Store`'s disk backend has a browser twin. The old loaders it caught had no such twin.
+
+After these: 520 tests pass, 0 fail. Clippy is clean natively, for the web build, for Windows and for both macOS targets. The docs build clean, and all 20 windowed examples run again on Linux.
+
 ### In sum
 
 The second pass is complete for every crate, the tools, the examples and the build, with no open bug.
 - **New:** 5 bugs found and fixed, plus 6 risks and cleanups.
-- **Open:** 6 risks remain. 4 of them are about the browser or Windows, 1 about X11.
+- **Open:** none. The 6 risks found here were fixed after the pass, above.
 - **Platforms:** the examples run on Linux, on Windows (under Wine) and the 2D ones in the browser. The one condition not met here is macOS, which is only type-checked.

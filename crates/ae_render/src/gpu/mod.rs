@@ -11,6 +11,7 @@
 //! shows through cells with a transparent background. Cells blend over it
 //! with their background alpha, and glyphs stay on top.
 
+mod vsync;
 mod window;
 
 use std::borrow::Cow;

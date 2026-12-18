@@ -33,9 +33,13 @@ fn loaders_read_through_ae_core_files() {
         }
         let text = std::fs::read_to_string(&f).unwrap();
         let code = text.split("#[cfg(test)]").next().unwrap_or("");
-        for (n, line) in code.lines().enumerate() {
+        let lines: Vec<&str> = code.lines().collect();
+        for (n, line) in lines.iter().enumerate() {
             let line = line.trim_start();
-            if !line.starts_with("//") && DIRECT.iter().any(|d| line.contains(d)) {
+            // Code built only off the web (a disk backend with a browser
+            // twin) may read the disk: the cfg sits just above it.
+            let native = lines[n.saturating_sub(3)..n].iter().any(|l| l.contains("cfg(not(target_arch = \"wasm32\"))"));
+            if !line.starts_with("//") && !native && DIRECT.iter().any(|d| line.contains(d)) {
                 found.push(format!("{}:{}: {line}", f.display(), n + 1));
             }
         }

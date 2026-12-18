@@ -284,20 +284,19 @@ impl Scripts {
     /// its `prefabs/*.ron` added (by file name). Mods load in name order.
     /// Returns the mods found.
     pub fn load_mods(&mut self, dir: impl AsRef<Path>) -> Vec<String> {
-        let sorted = |d: &Path| {
-            let mut v: Vec<PathBuf> = std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.path()).collect();
-            v.sort();
-            v
+        // (Through `ae_core::files`: in the browser, the page's files.)
+        let sorted = |d: &Path| -> Vec<(PathBuf, bool)> {
+            ae_core::files::list(d).into_iter().map(|(n, folder)| (d.join(n), folder)).collect()
         };
         let mut mods = Vec::new();
-        for m in sorted(dir.as_ref()).into_iter().filter(|p| p.is_dir()) {
+        for (m, _) in sorted(dir.as_ref()).into_iter().filter(|(_, folder)| *folder) {
             mods.push(m.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string()));
-            for f in sorted(&m) {
+            for (f, _) in sorted(&m) {
                 if f.extension().is_some_and(|e| e == "rhai") {
                     self.world_script(f.to_string_lossy());
                 }
             }
-            for f in sorted(&m.join("prefabs")) {
+            for (f, _) in sorted(&m.join("prefabs")) {
                 if f.extension().is_some_and(|e| e == "ron") {
                     match self.registry.load_file(&f) {
                         Ok(p) => {

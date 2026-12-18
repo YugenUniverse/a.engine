@@ -495,6 +495,24 @@ fn choose_kind(config: &Config) -> BackendKind {
     }
 }
 
+/// Windows: a packaged game is a windowed program (`ae pack` makes it
+/// one), with no console of its own, so no console window opens beside
+/// it. Started from a terminal it writes there (errors, a headless run's
+/// text, the profile); asked for the terminal backend with none, it
+/// opens one. (A console build, as `cargo run` makes, already has its
+/// console: then this does nothing.)
+#[cfg(windows)]
+fn console(kind: BackendKind) {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole};
+    // SAFETY: plain calls with no pointers; failing just leaves things as
+    // they were.
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 && kind == BackendKind::Terminal {
+            AllocConsole();
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// True if a window could plausibly be opened.
 fn has_display() -> bool {
@@ -576,6 +594,8 @@ pub fn run<G: Game + 'static>(mut config: Config, game: G) -> io::Result<()> {
         config.max_frames = Some(n);
     }
     let kind = choose_kind(&config);
+    #[cfg(windows)]
+    console(kind);
     let mut backend = make_backend(&config, kind)?;
     let last = run_with(&config, game, backend.as_mut())?;
     // A window shows its own picture (with the 3D backdrop).
