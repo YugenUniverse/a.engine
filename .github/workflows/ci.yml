@@ -32,7 +32,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -63,7 +63,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - if: runner.os == 'Linux'
         uses: ./.github/actions/linux-deps
@@ -74,12 +74,28 @@ jobs:
           echo "AE_REQUIRE_GPU=1" >> "$GITHUB_ENV"
           echo "WGPU_BACKEND=vulkan" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
+      # Each step's output is kept for the failure report below.
       - name: Tests
-        run: cargo test --workspace --lib --bins --tests --no-fail-fast
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --lib --bins --tests --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/tests.log"
       - name: Examples' tests
-        run: cargo test --examples --no-fail-fast
+        if: success() || failure()
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --examples --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/examples.log"
       - name: Doc tests
-        run: cargo test --workspace --doc --no-fail-fast
+        if: success() || failure()
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --doc --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/doc.log"
+      - name: Report failures
+        if: failure()
+        shell: bash
+        run: python3 .github/scripts/failures.py "$RUNNER_TEMP/tests.log" "$RUNNER_TEMP/examples.log" "$RUNNER_TEMP/doc.log"
 
   package:
     strategy:
@@ -88,7 +104,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - if: runner.os == 'Linux'
         uses: ./.github/actions/linux-deps
@@ -119,7 +135,7 @@ jobs:
   web:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
