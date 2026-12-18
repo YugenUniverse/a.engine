@@ -23,6 +23,9 @@
 pub use ae_ai as ai;
 pub use ae_app as app;
 pub use ae_asset as asset;
+/// The path of a file under the game's `assets` folder, in development
+/// and when packaged (see [`ae_asset::paths`]).
+pub use ae_asset::asset_path;
 pub use ae_audio as audio;
 pub use ae_core as core;
 pub use ae_font as font;
@@ -40,9 +43,6 @@ pub use ae_script as script;
 pub use ae_story as story;
 pub use ae_ui as ui;
 pub use ae_world as world;
-/// The path of a file under the game's `assets` folder, in development
-/// and when packaged (see [`ae_asset::paths`]).
-pub use ae_asset::asset_path;
 
 pub use ae_app::{BackendKind, Config, Ctx, FontSpec, Game, PostFx, run, run_with};
 

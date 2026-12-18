@@ -571,8 +571,13 @@ pub struct Gpu3D {
 }
 
 impl Gpu3D {
-    /// Create a renderer with its own GPU device.
+    /// Create a renderer with its own GPU device. (With `AE_REQUIRE_GPU`
+    /// set, failing to panics: see [`ae_render::gpu::headless_context`].)
     pub fn new() -> Result<Self, String> {
+        Self::new_any().map_err(ae_render::gpu::required)
+    }
+
+    fn new_any() -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,

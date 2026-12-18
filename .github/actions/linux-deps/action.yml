@@ -1,0 +1,14 @@
+name: Linux build dependencies
+description: Room on the disk, and the system libraries the engine links (sound, input, windows).
+runs:
+  using: composite
+  steps:
+    - name: Make room
+      shell: bash
+      # The debug build of every crate, test and example is ~10 GB.
+      run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+    - name: Libraries
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev

@@ -600,7 +600,23 @@ pub fn render_offscreen(grid: &Grid, font: &FontSpec, scale: u32, fx: PostFx) ->
 }
 
 /// A GPU device without a window (tests, tools, offline renders).
+///
+/// GPU tests skip themselves when this fails. With `AE_REQUIRE_GPU` set
+/// (CI does), it panics instead, so a machine that should have a GPU
+/// can't pass by skipping them.
 pub fn headless_context() -> Result<GpuContext, String> {
+    headless_context_any().map_err(required)
+}
+
+/// `e`, unless `AE_REQUIRE_GPU` is set: then a panic with it.
+pub fn required(e: String) -> String {
+    if std::env::var_os("AE_REQUIRE_GPU").is_some() {
+        panic!("AE_REQUIRE_GPU is set, but: {e}");
+    }
+    e
+}
+
+fn headless_context_any() -> Result<GpuContext, String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         .map_err(|e| format!("no GPU adapter: {e}"))?;

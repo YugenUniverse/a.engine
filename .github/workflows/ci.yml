@@ -1,0 +1,145 @@
+# Builds and tests the engine on every platform it ships for.
+#
+# - lint: format, clippy (native and the web build), docs, the book.
+# - test: every test on Linux (GPU tests on Mesa's software Vulkan, and
+#   required to run), Windows and macOS (GPU tests run where the runner
+#   has an adapter and skip where it hasn't).
+# - package: `ae pack` on each system, the package run from another
+#   folder; the archives are kept as build artifacts.
+# - web: `ae web` for the 2D examples; the pages are kept as artifacts.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Smaller builds: no incremental state, no debug info (CI disks are small).
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  # No sound card on the runners.
+  AE_AUDIO: "off"
+  AE_NO_GAMEPAD: 1
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+      - uses: ./.github/actions/linux-deps
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        # ae_gpu3d's lib.rs is laid out by hand and is never rustfmt'ed.
+        run: git ls-files '*.rs' | grep -v '^crates/ae_gpu3d/src/lib.rs$' | xargs rustfmt --check --edition 2024
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (web)
+        run: cargo clippy --target wasm32-unknown-unknown --examples -- -D warnings
+      - name: Docs
+        run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mdbook
+      - name: Book
+        run: mdbook build docs/book
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-deps
+      - if: runner.os == 'Linux'
+        name: Software GPU (lavapipe), required
+        run: |
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+          echo "AE_REQUIRE_GPU=1" >> "$GITHUB_ENV"
+          echo "WGPU_BACKEND=vulkan" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --workspace --lib --bins --tests --no-fail-fast
+      - name: Examples' tests
+        run: cargo test --examples --no-fail-fast
+      - name: Doc tests
+        run: cargo test --workspace --doc --no-fail-fast
+
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-deps
+      - uses: Swatinem/rust-cache@v2
+      - name: Pack the crypt
+        shell: bash
+        run: cargo run --release -p ae_cli -- pack crypt --example --archive --out "$RUNNER_TEMP/dist"
+      - name: Run the package from another folder
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          case "$RUNNER_OS" in
+            Linux)   exe=dist/crypt-linux/crypt ;;
+            Windows) exe=dist/crypt-windows/crypt.exe ;;
+            macOS)   exe="dist/crypt-macos/Crypt.app/Contents/MacOS/crypt" ;;
+          esac
+          AE_HEADLESS=30 "$exe" > run.txt
+          cat run.txt
+          test -s run.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crypt-${{ runner.os }}
+          path: |
+            ${{ runner.temp }}/dist/*.zip
+            ${{ runner.temp }}/dist/*.tar.gz
+          if-no-files-found: error
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: wasm-bindgen (the version in Cargo.lock)
+        shell: bash
+        run: |
+          v=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
+          echo "wasm-bindgen $v"
+          echo "WB_VERSION=$v" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ env.WB_VERSION }}
+      - name: Build the 2D examples for the web
+        run: |
+          for e in hello colors rogue_demo ui_gallery; do
+            cargo run --release -p ae_cli -- web "$e" --example --out "$RUNNER_TEMP/web"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web
+          path: ${{ runner.temp }}/web
+          if-no-files-found: error
