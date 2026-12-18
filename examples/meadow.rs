@@ -858,6 +858,7 @@ mod tests {
                 Ok(c) => c,
                 Err(e) => return eprintln!("skipping meadow benchmark: {e}"),
             };
+            eprintln!("on {}", ctx.adapter);
             let mut m = Meadow::new();
             m.scene = Some(Scene::new(Gpu3D::with_context(&ctx).unwrap()).unwrap());
             (m.budget, m.scale, m.grass_on) = (k, Some(res), grass);

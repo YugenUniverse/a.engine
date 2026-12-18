@@ -544,6 +544,9 @@ pub struct Gpu3D {
     sprite_frame_buf: wgpu::Buffer,
     sprite_frame_cap: usize,
     sprite_draws: Vec<SpriteDraw>,
+    /// The lighting pass's dispatches: one per draw, or one for a sprite
+    /// field's whole span of chunks in view (its draws read inside it).
+    sprite_lights: Vec<SpriteDraw>,
     /// Window layer size (the G-buffer is `size`, smaller with `render_scale`).
     out_size: (u32, u32),
     /// Sprite lighting pass: one light per sprite per frame (compute).
@@ -578,7 +581,7 @@ impl Gpu3D {
     }
 
     fn new_any() -> Result<Self, String> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let instance = ae_render::gpu::headless_instance();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
@@ -981,6 +984,7 @@ impl Gpu3D {
             sprite_frame_buf,
             sprite_frame_cap: 1,
             sprite_draws: Vec::new(),
+            sprite_lights: Vec::new(),
             render_scale: 1.0,
             painted_scale: 1.0,
             painted_pass,
@@ -1304,6 +1308,7 @@ impl Gpu3D {
         self.sprite_styles.clear();
         self.sprite_frame.clear();
         self.sprite_draws.clear();
+        self.sprite_lights.clear();
         self.sprite_lit_total = 0;
         if let Some(skin) = &mut self.skin_pass {
             skin.clear();
@@ -1357,10 +1362,28 @@ impl Gpu3D {
         true
     }
 
+    /// Draw `count` sprites from `source` in the last style pushed, lit by
+    /// their own dispatch.
     fn push_sprite_draw(&mut self, source: SpriteSource, count: u32) {
+        let lit = self.push_sprite_light(source, count);
+        self.push_sprite_draw_lit(source, count, lit);
+    }
+
+    /// Light `count` sprites from `source` in the last style pushed (its
+    /// `first` and `lit` must match): returns their first light slot.
+    fn push_sprite_light(&mut self, source: SpriteSource, count: u32) -> u32 {
         let style = self.sprite_styles.len() as u32 - 1;
-        self.sprite_draws.push(SpriteDraw { source, style, count, lit: self.sprite_lit_total });
+        let lit = self.sprite_lit_total;
+        self.sprite_lights.push(SpriteDraw { source, style, count, lit });
         self.sprite_lit_total += count;
+        lit
+    }
+
+    /// Draw `count` sprites from `source` in the last style pushed, their
+    /// light already at slot `lit` (see [`Gpu3D::push_sprite_light`]).
+    fn push_sprite_draw_lit(&mut self, source: SpriteSource, count: u32, lit: u32) {
+        let style = self.sprite_styles.len() as u32 - 1;
+        self.sprite_draws.push(SpriteDraw { source, style, count, lit });
     }
 
     /// Sizes letters for `GlyphMapping::Object` this frame (`proportion`:
@@ -1927,10 +1950,10 @@ impl Gpu3D {
 
     /// Light every sprite of the frame once (they need the shadow map).
     fn encode_sprite_light(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        if self.sprite_draws.is_empty() {
+        if self.sprite_lights.is_empty() {
             return;
         }
-        for d in &self.sprite_draws {
+        for d in &self.sprite_lights {
             let (key, input) = match d.source {
                 SpriteSource::Batch { batch, .. } => match self.sprite_batches.get(batch.0 as usize) {
                     Some(Some((buf, _))) => (Some(batch.0), buf),
@@ -1964,7 +1987,7 @@ impl Gpu3D {
         pass.set_pipeline(&self.pipe_sprite_light);
         pass.set_bind_group(0, &self.light_globals_bind, &[]);
         pass.set_bind_group(2, self.env_bind(), &[]);
-        for d in &self.sprite_draws {
+        for d in &self.sprite_lights {
             let key = match d.source {
                 SpriteSource::Batch { batch, .. } => Some(batch.0),
                 SpriteSource::Frame { .. } => None,

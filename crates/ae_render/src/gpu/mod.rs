@@ -616,8 +616,18 @@ pub fn required(e: String) -> String {
     e
 }
 
+/// A windowless GPU instance, made one thread at a time: the Vulkan
+/// loader crashes when threads make instances at once (tests run in
+/// parallel: about one run in three segfaulted). Not one shared instance:
+/// its GL backend's context can't be used from two threads.
+pub fn headless_instance() -> wgpu::Instance {
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env())
+}
+
 fn headless_context_any() -> Result<GpuContext, String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let instance = headless_instance();
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         .map_err(|e| format!("no GPU adapter: {e}"))?;
     let (device, queue, compute) = request_device(&adapter)?;

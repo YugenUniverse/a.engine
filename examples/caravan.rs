@@ -1658,6 +1658,7 @@ mod bench {
                 return None;
             }
         };
+        eprintln!("on {}", ctx.adapter);
         let mut c = Caravan::new();
         let r = Gpu3D::with_context(&ctx).unwrap();
         let scene = c.build(r).unwrap();

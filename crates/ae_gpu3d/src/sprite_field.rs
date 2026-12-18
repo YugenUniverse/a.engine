@@ -113,16 +113,30 @@ impl Gpu3D {
         let view_proj = self.camera.view_proj(self.aspect());
         let eye = self.camera.position;
         let lod = style.lod.as_ref();
+        let mut sent = Vec::new();
         for c in &field.chunks {
             if !in_view(&view_proj, c.lo, c.hi) {
                 continue;
             }
             let d = eye.clamp(c.lo, c.hi).distance(eye);
             let n = field.sent(c, lod, d);
-            if n > 0 && self.push_sprite_style(style, c.first, n) {
-                self.stats.sprites += n as usize;
-                self.push_sprite_draw(SpriteSource::Batch { batch: field.batch, first: c.first }, n);
+            if n > 0 {
+                sent.push((c.first, n));
             }
+        }
+        let (Some(&(from, _)), Some(&(last, n))) = (sent.first(), sent.last()) else { return };
+        // One lighting dispatch for the span of chunks sent (a dispatch per
+        // 2 m chunk cost 1.6 ms at 1080p, mostly in the dispatches): the
+        // sprites between them not drawn are lit for nothing, the cheaper
+        // part (the GPU drops the thinned ones before lighting).
+        let span = last + n - from;
+        if !self.push_sprite_style(style, from, span) {
+            return;
+        }
+        let lit = self.push_sprite_light(SpriteSource::Batch { batch: field.batch, first: from }, span);
+        for (first, n) in sent {
+            self.stats.sprites += n as usize;
+            self.push_sprite_draw_lit(SpriteSource::Batch { batch: field.batch, first }, n, lit + first - from);
         }
     }
 }
