@@ -11,7 +11,7 @@
 //!
 //! Mouse: drag to orbit, wheel to zoom (from the whole field down to single
 //! glyphs). w: wind (calm / breeze / gale) · x: a second, crossing wind ·
-//! g: grass on/off · k: grass budget (40k / 20k / 80k blades a frame, or
+//! g: grass on/off · k: sprite budget (40k / 20k / 80k blades and flowers a frame, or
 //! off: all the level of detail keeps) · l: firefly and ember lights on/off · e: shockwave from
 //! the walker · p: throw a stone into the pond · r: render scale (auto by
 //! default: fewer pixels when frames run slow, to hold 60 fps; or fixed
@@ -24,8 +24,8 @@
 //! terminal it says so and quits.
 
 use aengine::gpu3d::{
-    Bloom, DynamicScale, Facing, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId,
-    SpriteBatch, SpriteBudget, SpriteField, SpriteLod, SpriteStyle, WaterLayer, Wind,
+    Bloom, Budgeted, DynamicScale, Facing, FieldLayers, FieldPush, GlyphSprite, Gpu3D, GrassLayer, GroundField, MeshId,
+    SpriteBudget, SpriteField, SpriteLod, SpriteStyle, WaterLayer, Wind, cover_texture,
 };
 use aengine::prelude::*;
 use aengine::raster::glam::{Mat4, Vec2, Vec3};
@@ -36,6 +36,8 @@ use aengine::raster::{
 
 const GRASS: usize = 90_000;
 const FIELD: f32 = 14.0;
+/// The bare ground's color (under the grass it takes the grass's).
+const GROUND: Vec3 = Vec3::new(0.16, 0.26, 0.12);
 /// The campfire, and a bonfire on the far shore of the pond (its light
 /// falls across the water toward the camera, where water mirrors it).
 const FIRES: [Vec3; 2] = [Vec3::new(-1.6, 0.0, 1.2), Vec3::new(-9.2, 0.0, -4.7)];
@@ -50,9 +52,14 @@ const SCALES: [f32; 3] = [1.0, 0.75, 0.5];
 /// detail keeps, however many that is).
 const BUDGETS: [Option<u32>; 4] = [Some(40_000), Some(20_000), Some(80_000), None];
 /// The grass's own level of detail: every blade within 7 m, then thinning
-/// with the square of the distance (even blades per screen pixel), none
-/// past 18 m. The budget scales the share it keeps.
-const GRASS_LOD: SpriteLod = SpriteLod { full: 7.0, far: 18.0, widen: 2.0 };
+/// with the square of the distance (even blades per screen pixel), out to
+/// the field's far side (40 m: no line where the blades stop). The budget
+/// scales the share it keeps, so the far blades cost no more in all.
+const GRASS_LOD: SpriteLod = SpriteLod { full: 7.0, far: 40.0, widen: 2.0 };
+/// Flowers: all within 7 m, none past 30 m, barely wider when thinned
+/// (a widened speck reads as a blot). In the grass's budget at weight 1.5:
+/// pale specks carry the field's look, so they thin later than blades.
+const FLOWER_LOD: SpriteLod = SpriteLod { full: 7.0, far: 30.0, widen: 1.2 };
 
 /// A stone the walker throws into the pond.
 struct Stone {
@@ -71,7 +78,8 @@ struct Scene {
     stones: Vec<MeshId>,
     moon: MeshId,
     grass: SpriteField,
-    flowers: SpriteBatch,
+    flowers: SpriteField,
+    ground_cover: TextureId,
     grass_set: GlyphSetId,
     flower_set: GlyphSetId,
     spark_set: GlyphSetId,
@@ -196,8 +204,18 @@ impl Scene {
             pillar: r.upload(&Mesh::cylinder(0.8, 3.6, 32)),
             stones: (0..5).map(|k| r.upload(&Mesh::rock(0.17, k))).collect(),
             moon: r.upload(&Mesh::sphere(1.0, 32, 20)),
+            // The ground takes the grass's color where it grows: far off,
+            // past the last blades, the field still reads as grass.
+            ground_cover: r.add_texture(&cover_texture(
+                &grass,
+                Vec2::splat(-FIELD),
+                Vec2::splat(FIELD),
+                (112, 112),
+                GROUND,
+                80.0,
+            )),
             grass: r.upload_sprite_field(&grass, 2.0),
-            flowers: r.upload_sprites(&flowers),
+            flowers: r.upload_sprite_field(&flowers, 2.0),
             r,
             grass_set,
             flower_set,
@@ -240,7 +258,8 @@ impl Meadow {
             grass_sent: 0,
             dt: 1.0 / 60.0,
             scale: None,
-            auto: DynamicScale::new(60.0),
+            // Fewer blades (down to 40% of the budget) before fewer pixels.
+            auto: DynamicScale::new(60.0).with_detail_min(0.4),
             bloom: true,
             fog: true,
             paused: false,
@@ -590,7 +609,11 @@ impl Meadow {
                 field_lit: true,
                 painted: true,
                 glyphs: Some(sg(sc.soil, 0.12).colors(Vec3::splat(1.3), Vec3::splat(0.35))),
-                ..Material::color(Vec3::new(0.16, 0.26, 0.12))
+                texture: Some(sc.ground_cover),
+                // Brighter than the cover's own color: painted ground is
+                // dimmed under grass, and where blades thin out it should
+                // still read as grass, not as gaps.
+                ..Material::color(Vec3::splat(1.6))
             },
         );
         // The pond: dark water whose surface and normals come from the
@@ -658,23 +681,28 @@ impl Meadow {
 
         self.grass_sent = 0;
         if self.grass_on {
-            // A fixed number of blades, shared by distance (see
+            // A fixed number of blades and flowers, shared by distance (see
             // `SpriteBudget`); the camera and fit are set above.
-            let lod = match BUDGETS[self.budget] {
+            let [grass_lod, flower_lod] = match BUDGETS[self.budget] {
                 Some(total) => {
-                    self.grass_budget.total = total;
-                    r.plan_sprite_budget(&mut self.grass_budget, &[(&sc.grass, GRASS_LOD, 1.0)], self.dt)[0]
+                    // Automatic resolution spends less of it first when slow.
+                    let detail = if self.scale.is_none() { self.auto.detail() } else { 1.0 };
+                    self.grass_budget.total = (total as f32 * detail) as u32;
+                    let parts =
+                        [(Budgeted::Field(&sc.grass), GRASS_LOD, 1.0), (Budgeted::Field(&sc.flowers), FLOWER_LOD, 1.5)];
+                    let lods = r.plan_sprite_budget(&mut self.grass_budget, &parts, self.dt);
+                    [lods[0], lods[1]]
                 }
-                None => GRASS_LOD,
+                None => [GRASS_LOD, FLOWER_LOD],
             };
-            let grass = SpriteStyle { lod: Some(lod), ..SpriteStyle::grass(sc.grass_set, 3) };
+            let grass = SpriteStyle { lod: Some(grass_lod), ..SpriteStyle::grass(sc.grass_set, 3) };
             let before = r.stats.sprites;
             r.draw_sprite_field(&sc.grass, &grass);
-            self.grass_sent = r.stats.sprites - before;
             let flowers =
                 // Pale specks that read on the dark (as the reference's `* o`).
-                SpriteStyle { wind: 0.7, fade: Some((7.0, 16.0)), field: true, unlit: true, ..SpriteStyle::new(sc.flower_set) };
-            r.draw_sprite_batch(sc.flowers, &flowers);
+                SpriteStyle { wind: 0.7, lod: Some(flower_lod), field: true, unlit: true, ..SpriteStyle::new(sc.flower_set) };
+            r.draw_sprite_field(&sc.flowers, &flowers);
+            self.grass_sent = r.stats.sprites - before;
         }
 
         // Embers: rise, drift with the wind, cool from yellow to red. The

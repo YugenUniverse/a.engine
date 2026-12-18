@@ -10,13 +10,16 @@
 //! - [`LightSource`]: a light carried by the entity;
 //! - [`FieldPusher`]: pushes the ground field (grass, water) where it goes.
 //!
-//! [`Hidden`] hides an entity and everything under it.
+//! [`Hidden`] hides an entity and everything under it. With a
+//! [`SpriteBudgetRes`], the fields and particle systems in view share a
+//! fixed number of sprites a frame.
 
 use std::sync::Arc;
 
 use ae_asset::{FiredEvent, Model, Player};
 use ae_gpu3d::{
-    AsciiSprite, Facing, FieldPush, Gpu3D, GpuModel, MeshId, ParticleEmitter, Particles, SpriteField, SpriteStyle,
+    AsciiSprite, Budgeted, Facing, FieldPush, Gpu3D, GpuModel, MeshId, ParticleEmitter, Particles, SpriteBudget,
+    SpriteField, SpriteStyle,
 };
 use ae_raster::glam::{Mat4, Vec2, Vec3};
 use ae_raster::{Light, Material, SurfaceGlyphs};
@@ -321,6 +324,32 @@ pub struct SpriteFieldDraw {
     pub style: SpriteStyle,
 }
 
+/// One [`SpriteBudget`] for the world: [`draw_world`] shares it between
+/// every visible [`SpriteFieldDraw`] and [`ParticleSource`] whose style
+/// has a level of detail ([`SpriteStyle::lod`], the shape of its share:
+/// full up to `full`, thinning with the square of the distance, none
+/// past `far`). Those without one are drawn whole, outside the budget.
+/// [`BudgetWeight`] sets an entity's weight (default 1).
+#[derive(Resource, Clone, Debug)]
+pub struct SpriteBudgetRes {
+    /// The budget (its `total` can change any frame; the share eases).
+    pub budget: SpriteBudget,
+    last: Option<f32>,
+}
+
+impl SpriteBudgetRes {
+    /// A budget of `total` sprites a frame.
+    pub fn new(total: u32) -> Self {
+        Self { budget: SpriteBudget::new(total), last: None }
+    }
+}
+
+/// How much a field's or particle system's share of the
+/// [`SpriteBudgetRes`] counts (2 = twice the density of weight 1 at the
+/// same distance; flowers and fire over plain grass).
+#[derive(Component, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BudgetWeight(pub f32);
+
 /// Pushes the ground field (`Gpu3D::field`: grass, water, soft ground)
 /// where the entity is, every frame: the push's `at` is an xz offset in
 /// the entity's frame.
@@ -346,6 +375,8 @@ pub struct WorldDraws {
     pub particles: usize,
     /// Sprite fields.
     pub fields: usize,
+    /// Sprites the budget planned (0 without a [`SpriteBudgetRes`]).
+    pub budgeted: u32,
     /// Lights.
     pub lights: usize,
     /// Field pushes.
@@ -387,8 +418,11 @@ pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
     // Everything an entity may draw, in one lookup per entity (the query
     // kept between frames).
     let mut parts = groups.parts.take().unwrap_or_else(|| world.query::<Drawn>());
+    // Fields and particles are drawn after the budget's plan, below.
+    let mut fields: Vec<(Arc<SpriteField>, SpriteStyle, f32)> = Vec::new();
     for &e in &visible {
-        let Ok((global, patch, mesh_draw, model_draw, animator, ascii, field, pusher, light)) = parts.get(world, e)
+        let Ok((global, patch, mesh_draw, model_draw, animator, ascii, field, pusher, light, weight)) =
+            parts.get(world, e)
         else {
             continue;
         };
@@ -427,8 +461,7 @@ pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
             out.ascii += 1;
         }
         if let Some(d) = field {
-            g.draw_sprite_field(&d.field, &d.style);
-            out.fields += 1;
+            fields.push((d.field.clone(), d.style, weight.map_or(1.0, |w| w.0)));
         }
         if let Some(FieldPusher(push)) = pusher {
             let at = global.transform_point(Vec3::new(push.at.x, 0.0, push.at.y));
@@ -448,8 +481,10 @@ pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
     drop(gather);
     groups.parts = Some(parts);
     // Particles last: bursts are consumed (a mutable borrow per entity).
+    let mut systems: Vec<(Particles, SpriteStyle, f32)> = Vec::new();
     for &e in &visible {
         let Some(global) = world.get::<GlobalTransform>(e).copied() else { continue };
+        let weight = world.get::<BudgetWeight>(e).map_or(1.0, |w| w.0);
         let Some(mut src) = world.get_mut::<ParticleSource>(e) else { continue };
         let mut emitter = src.emitter;
         emitter.pos = global.transform_point(emitter.pos);
@@ -458,7 +493,41 @@ pub fn draw_world(world: &mut World, g: &mut Gpu3D) -> WorldDraws {
         if std::mem::take(&mut src.burst) {
             g.burst_particles(src.system);
         }
-        g.draw_particles(src.system, &src.style);
+        systems.push((src.system, src.style, weight));
+    }
+    if let Some(mut res) = world.get_resource_mut::<SpriteBudgetRes>() {
+        let res = &mut *res;
+        let dt = res.last.map_or(0.0, |l| (g.time - l).clamp(0.0, 0.25));
+        res.last = Some(g.time);
+        let mut plan: Vec<(Budgeted, ae_gpu3d::SpriteLod, f32)> = Vec::new();
+        let mut whose = Vec::new();
+        for (k, (f, s, w)) in fields.iter().enumerate() {
+            if let Some(lod) = s.lod {
+                plan.push((Budgeted::Field(f), lod, *w));
+                whose.push((true, k));
+            }
+        }
+        for (k, (p, s, w)) in systems.iter().enumerate() {
+            if let Some(lod) = s.lod {
+                plan.push((Budgeted::Particles(*p), lod, *w));
+                whose.push((false, k));
+            }
+        }
+        if !plan.is_empty() {
+            let lods = g.plan_sprite_budget(&mut res.budget, &plan, dt);
+            out.budgeted = res.budget.planned();
+            drop(plan);
+            for ((field, k), lod) in whose.into_iter().zip(lods) {
+                if field { fields[k].1.lod = Some(lod) } else { systems[k].1.lod = Some(lod) }
+            }
+        }
+    }
+    for (f, style, _) in &fields {
+        g.draw_sprite_field(f, style);
+        out.fields += 1;
+    }
+    for (p, style, _) in &systems {
+        g.draw_particles(*p, style);
         out.particles += 1;
     }
     let _s = ae_profile::span("instanced");
@@ -480,6 +549,7 @@ type Drawn = (
     Option<&'static SpriteFieldDraw>,
     Option<&'static FieldPusher>,
     Option<&'static LightSource>,
+    Option<&'static BudgetWeight>,
 );
 
 /// `draw_world`'s instances by (mesh, material), in first-seen order.

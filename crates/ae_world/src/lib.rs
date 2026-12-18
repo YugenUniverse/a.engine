@@ -76,8 +76,8 @@ pub mod prelude {
     };
     pub use crate::ground::{OnGround, Terrain, TerrainPatch};
     pub use crate::render::{
-        AnimationEvent, Animator, AsciiSpriteDraw, Environment, FieldPusher, Hidden, LightSource, MeshDraw, ModelDraw,
-        ParticleSource, SpriteFieldDraw, draw_world,
+        AnimationEvent, Animator, AsciiSpriteDraw, BudgetWeight, Environment, FieldPusher, Hidden, LightSource,
+        MeshDraw, ModelDraw, ParticleSource, SpriteBudgetRes, SpriteFieldDraw, draw_world,
     };
     pub use crate::scene::{Prefab, SceneRegistry};
     pub use crate::spatial::{Indexed, SpatialIndex};

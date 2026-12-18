@@ -45,9 +45,9 @@ use aengine::raster::{
     SurfaceGlyphs, Texture, Vertex, smooth_band,
 };
 use aengine::world::prelude::{
-    AnimationEvent, Animator, AsciiSpriteDraw, ChildOf, Component, Entity, FieldPusher, GlobalTransform, Hidden,
-    Interpolated, LightSource, MeshDraw, MessageReader, ModelDraw, ParticleSource, Query, Res, ResMut, Resource, Sim,
-    SpriteFieldDraw, Time, Transform, With, bevy_ecs, draw_world,
+    AnimationEvent, Animator, AsciiSpriteDraw, BudgetWeight, ChildOf, Component, Entity, FieldPusher, GlobalTransform,
+    Hidden, Interpolated, LightSource, MeshDraw, MessageReader, ModelDraw, ParticleSource, Query, Res, ResMut,
+    Resource, Sim, SpriteBudgetRes, SpriteFieldDraw, Time, Transform, With, bevy_ecs, draw_world,
 };
 use aengine::world::prelude::{Children, IntoScheduleConfigs, OnGround, Terrain, Without, World};
 use aengine::world::render::WorldDraws;
@@ -179,6 +179,16 @@ fn saved_roots(w: &mut World) -> Vec<Entity> {
 /// The hook and the lantern it carries (for hiding them).
 #[derive(Component)]
 struct Lantern;
+
+/// Sprites a frame for the grass and the fires (see `SpriteBudgetRes`).
+/// (The default view kept ~96k without it; zoomed out over the whole
+/// land, far more.)
+const SPRITES: u32 = 90_000;
+
+/// The campfire's particles: glowing, thinned with distance in the budget.
+fn fire_style(set: aengine::raster::GlyphSetId) -> SpriteStyle {
+    SpriteStyle { lod: Some(SpriteLod { full: 12.0, far: 150.0, widen: 1.0 }), ..SpriteStyle::glow(set) }
+}
 
 /// Footstep dust: one-shot particle systems used in turn.
 #[derive(Resource)]
@@ -548,7 +558,8 @@ impl Caravan {
             grass: true,
             bloom: true,
             fog: true,
-            auto: DynamicScale::new(60.0),
+            // Fewer blades (down to half the budget) before fewer pixels.
+            auto: DynamicScale::new(60.0).with_detail_min(0.5),
             resolution: None,
             shadows: true,
             field: true,
@@ -696,6 +707,9 @@ impl Caravan {
         // soil frays into rock glyph by glyph); the texture varies them cell
         // by cell (dry, damp, pebbles).
         w.insert_resource(Terrain::new(land));
+        // The grass and the fires share a steady number of sprites a frame
+        // (the fire's at twice the weight: it's what the eye goes to).
+        w.insert_resource(SpriteBudgetRes::new(SPRITES));
         let terrain_layers = Splat::new(&[
             SplatLayer::new(soil, Vec3::new(0.24, 0.23, 0.14)).gain(3.0),
             SplatLayer::new(dirt, Vec3::new(0.36, 0.3, 0.2)).gain(2.6),
@@ -902,13 +916,15 @@ impl Caravan {
         }
         w.spawn((
             Transform::from_xyz(0.0, 0.05, 0.0),
-            ParticleSource::add(&mut r, ParticleEmitter::flame(Vec3::ZERO), SpriteStyle::glow(flame_set)),
+            ParticleSource::add(&mut r, ParticleEmitter::flame(Vec3::ZERO), fire_style(flame_set)),
+            BudgetWeight(2.0),
             ChildOf(camp),
         ));
         let embers = ParticleEmitter { count: 200, ..ParticleEmitter::embers(Vec3::ZERO) };
         w.spawn((
             Transform::from_xyz(0.0, 0.3, 0.0),
-            ParticleSource::add(&mut r, embers, SpriteStyle::glow(cooling)),
+            ParticleSource::add(&mut r, embers, fire_style(cooling)),
+            BudgetWeight(2.0),
             ChildOf(camp),
         ));
         let fire_light = Vec3::new(2.4, 1.1, 0.4);
@@ -1373,6 +1389,10 @@ impl Game for Caravan {
             };
         }
         self.auto.update(ctx.dt());
+        let detail = if self.resolution.is_none() { self.auto.detail() } else { 1.0 };
+        if let Some(mut b) = self.sim.world.get_resource_mut::<SpriteBudgetRes>() {
+            b.budget.total = (SPRITES as f32 * detail) as u32;
+        }
         for e in ctx.events() {
             let Event::Mouse(m) = e else { continue };
             match m.kind {
@@ -1437,13 +1457,14 @@ impl Game for Caravan {
         };
         let status = format!(
             " caravan · [#fff]{}[/] fps at [#8cf]{resolution}[/] · {} entities: {} meshes, {} models, {} particle systems, \
-             {} lights · {clock} ",
+             {} lights, {}k sprites · {clock} ",
             ctx.fps().round(),
             self.sim.world.entities().len(),
             drawn.meshes,
             drawn.models,
             drawn.particles,
             drawn.lights,
+            drawn.budgeted / 1000,
         );
         let status = match &self.notice {
             Some(n) => format!("{status}· [#fc8]{n}[/] "),
@@ -1733,8 +1754,9 @@ mod bench {
     #[ignore]
     fn where_the_frame_goes() {
         type Change = fn(&mut Caravan);
-        let variants: [(&str, Change); 14] = [
+        let variants: [(&str, Change); 15] = [
             ("everything", |_| {}),
+            ("half the sprites", |c| c.sim.world.resource_mut::<SpriteBudgetRes>().budget.total = SPRITES / 2),
             ("at 75%", |c| c.resolution = Some(1)),
             ("no grass", |c| hide_all::<SpriteFieldDraw>(c)),
             ("no particles", |c| hide_all::<ParticleSource>(c)),

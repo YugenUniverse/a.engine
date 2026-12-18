@@ -17,7 +17,7 @@ use ae_raster::glam::Vec3;
 use bytemuck::{Pod, Zeroable};
 
 use crate::sprites::SpriteSource;
-use crate::{GlyphSprite, Gpu3D, SpriteBatch, SpriteStyle};
+use crate::{GlyphSprite, Gpu3D, SpriteBatch, SpriteLod, SpriteStyle};
 
 /// Where particles are born.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -441,16 +441,38 @@ impl Gpu3D {
     }
 
     /// Step a system (by the time since it was last drawn: `Gpu3D::time`)
-    /// and draw it. Systems not drawn are frozen.
+    /// and draw it. Systems not drawn are frozen. With a
+    /// [`SpriteStyle::lod`], only the share it keeps at the emitter's
+    /// distance is drawn (all are still stepped), the same particles each
+    /// frame: how a [`crate::SpriteBudget`] thins particles.
     pub fn draw_particles(&mut self, id: Particles, style: &SpriteStyle) {
         let Some(s) = self.particle_pass.as_mut().and_then(|p| p.systems.get_mut(id.0 as usize)?.as_mut()) else {
             return;
         };
         s.stepped = true;
-        let (batch, count) = (s.batch, s.count);
-        if self.push_sprite_style(style, 0, count) {
+        let (batch, count, at) = (s.batch, s.count, s.emitter.pos);
+        // A level of detail draws the first of the particles (their slots
+        // stay put, so the same ones stay drawn), not a thinning by place:
+        // particles move, and a share by place would flicker.
+        let count = match style.lod {
+            Some(lod) => particles_kept(count, &lod, at.distance(self.camera.position)),
+            None => count,
+        };
+        let style = SpriteStyle { lod: None, ..*style };
+        if count > 0 && self.push_sprite_style(&style, 0, count) {
             self.stats.sprites += count as usize;
             self.push_sprite_draw(SpriteSource::Batch { batch, first: 0 }, count);
         }
     }
+
+    /// A particle system's emitter position and particle count.
+    pub(crate) fn particle_source(&self, id: Particles) -> Option<(Vec3, u32)> {
+        let s = self.particle_pass.as_ref()?.systems.get(id.0 as usize)?.as_ref()?;
+        Some((s.emitter.pos, s.count))
+    }
+}
+
+/// How many of `count` particles `lod` keeps with the emitter `d` away.
+pub(crate) fn particles_kept(count: u32, lod: &SpriteLod, d: f32) -> u32 {
+    ((count as f32 * lod.keep(d)).ceil() as u32).min(count)
 }

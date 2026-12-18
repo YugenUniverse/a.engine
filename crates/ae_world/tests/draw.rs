@@ -1,5 +1,5 @@
 use ae_core::Rect;
-use ae_gpu3d::Gpu3D;
+use ae_gpu3d::{GlyphSprite, Gpu3D, ParticleEmitter, SpriteLod, SpriteStyle};
 use ae_raster::glam::{Quat, Vec3};
 use ae_raster::{Camera3D, Light, Material, Mesh};
 use ae_render::gpu::{headless_context, read_texture};
@@ -164,4 +164,71 @@ fn characters_sprites_particles_and_fields_as_components() {
 
 fn glam_xz(x: f32, z: f32) -> ae_raster::glam::Vec2 {
     ae_raster::glam::Vec2::new(x, z)
+}
+
+#[test]
+fn the_world_shares_one_sprite_budget_between_fields_and_fires() {
+    let ctx = match headless_context() {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipping sprite budget test: {e}"),
+    };
+    let mut g = Gpu3D::with_context(&ctx).unwrap();
+    g.camera = Camera3D::looking_at(Vec3::new(0.0, 5.0, 18.0), Vec3::ZERO, 60.0);
+    g.fit_pixels(Rect::new(0, 0, 80, 30), SIZE);
+    let set = g.add_glyph_set_ordered("\\|/", 0.0).unwrap();
+    let blades: Vec<GlyphSprite> = (0..60_000u32)
+        .map(|i| {
+            let (a, b) = ((i as f32 * 0.618_034).fract(), (i as f32 * 0.754_878).fract());
+            GlyphSprite::new(Vec3::new(a * 40.0 - 20.0, 0.0, b * 40.0 - 20.0), 0.2, Vec3::ONE)
+        })
+        .collect();
+    let field = std::sync::Arc::new(g.upload_sprite_field(&blades, 2.0));
+    let lod = SpriteLod { full: 5.0, far: 40.0, widen: 2.0 };
+
+    let mut sim = Sim::new();
+    let w = &mut sim.world;
+    w.spawn(SpriteFieldDraw {
+        field: field.clone(),
+        style: SpriteStyle { lod: Some(lod), ..SpriteStyle::grass(set, 3) },
+    });
+    let fire = ParticleEmitter { count: 1_000, ..ParticleEmitter::embers(Vec3::ZERO) };
+    let budgeted = SpriteStyle { lod: Some(lod), ..SpriteStyle::glow(set) };
+    let plain = ParticleSource::add(&mut g, fire, budgeted);
+    w.spawn((Transform::from_xyz(-2.0, 0.0, 4.0), plain));
+    let weighty = ParticleSource::add(&mut g, fire, budgeted);
+    let weighty = w.spawn((Transform::from_xyz(2.0, 0.0, 4.0), weighty, BudgetWeight(4.0))).id();
+    // Outside the budget (no level of detail): always whole.
+    let whole = ParticleSource::add(&mut g, ParticleEmitter { count: 300, ..fire }, SpriteStyle::glow(set));
+    w.spawn((Transform::from_xyz(0.0, 0.0, -4.0), whole));
+
+    // Without the budget everything with a level of detail is drawn by it.
+    let draw = |sim: &mut Sim, g: &mut Gpu3D| {
+        sim.frame(1.0 / 60.0);
+        g.time = sim.time().elapsed() as f32;
+        g.begin(Vec3::ZERO);
+        g.stats.sprites = 0;
+        let out = draw_world(&mut sim.world, g);
+        (out, g.stats.sprites)
+    };
+    let (out, free) = draw(&mut sim, &mut g);
+    assert_eq!((out.fields, out.particles, out.budgeted), (1, 3, 0));
+
+    sim.world.insert_resource(SpriteBudgetRes::new(2_000));
+    let mut last = (out, free);
+    for _ in 0..90 {
+        last = draw(&mut sim, &mut g);
+    }
+    let (out, sent) = last;
+    assert!(free > 3_000, "the scene is over the budget without it: {free}");
+    assert!(out.budgeted <= 2_000 && out.budgeted > 1_900, "{}", out.budgeted);
+    assert_eq!(sent, out.budgeted as usize + 300, "the plan, plus the system outside it");
+    // The weight is read: with the fire at weight 1 it asks for less, so
+    // the factor on every share rises.
+    let weighted = sim.world.resource::<SpriteBudgetRes>().budget.scale();
+    sim.world.entity_mut(weighty).remove::<BudgetWeight>();
+    for _ in 0..90 {
+        draw(&mut sim, &mut g);
+    }
+    let even = sim.world.resource::<SpriteBudgetRes>().budget.scale();
+    assert!(even > weighted * 1.02, "{weighted} -> {even}");
 }

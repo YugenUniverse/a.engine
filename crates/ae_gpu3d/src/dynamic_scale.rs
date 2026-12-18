@@ -2,9 +2,16 @@
 //! scene holds its frame rate where it gets heavy (close to glyph-covered
 //! walls, a crowd, a big fire) and looks its sharpest elsewhere.
 //!
-//! Detail that is cheap to lose goes first: the painted ground under the
-//! grass strokes drops to a lower resolution ([`Gpu3D::painted_scale`])
-//! before the whole picture does, and comes back last.
+//! Detail that is cheap to lose goes first, and comes back last:
+//! - the game's sprite detail ([`DynamicScale::detail`]: the share of a
+//!   [`SpriteBudget`](crate::SpriteBudget) to spend), for games that set
+//!   [`DynamicScale::detail_min`] below 1: fewer far blades and specks,
+//!   where nobody is looking. Only while it pays: a step that saves no
+//!   time (sprites that cost pixels, not count) is taken back, and detail
+//!   is left alone for a while;
+//! - then the painted ground under the grass strokes, at a lower
+//!   resolution ([`Gpu3D::painted_scale`]);
+//! - then the whole picture's resolution, which blurs everything.
 //!
 //! [`Gpu3D::render_scale`]: crate::Gpu3D::render_scale
 //! [`Gpu3D::painted_scale`]: crate::Gpu3D::painted_scale
@@ -34,10 +41,25 @@ pub struct DynamicScale {
     /// reached in one step before the render scale goes down (1: leave
     /// the painted ground alone).
     pub painted_min: f32,
+    /// The lowest [`DynamicScale::detail`], reached in steps before
+    /// anything else goes down (1, the default: no detail steps, for
+    /// games that don't scale a budget by it).
+    pub detail_min: f32,
     scale: f32,
     painted: f32,
+    detail: f32,
+    /// The smoothed frame time before the last detail step down and the
+    /// clock then (to see whether it paid), and the clock before which
+    /// detail isn't tried.
+    detail_before: Option<(f32, f32)>,
+    detail_retry: f32,
+    clock: f32,
     /// Smoothed frame time.
     avg: f32,
+    /// The last frame times (a ring) and how many are in: a detail step
+    /// is judged by their plain mean, without the smoothing's lag.
+    recent: [f32; 8],
+    recent_n: usize,
     /// Seconds since the scale last changed.
     since: f32,
     /// Seconds of room needed before stepping up again (longer right
@@ -47,13 +69,32 @@ pub struct DynamicScale {
     /// (the scene can't afford it there), so a steady heavy view settles
     /// instead of hitching every few seconds.
     backoff: f32,
-    /// The last change was a step up.
-    tried_up: bool,
+    /// What the last change raised, if it was a step up.
+    last_up: Option<Stage>,
+    /// A picture scale that just failed to hold, and the clock then: room
+    /// below it goes to the detail first, for a while.
+    ceiling: Option<(f32, f32)>,
+}
+
+/// What a step changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Detail,
+    Painted,
+    Picture,
 }
 
 impl DynamicScale {
     /// How much the scale changes in one step.
     pub const STEP: f32 = 0.05;
+    /// How much the detail changes in one step.
+    pub const DETAIL_STEP: f32 = 0.125;
+    /// A detail step pays when it saves this share of the target frame.
+    const PAYS: f32 = 0.02;
+    /// Seconds detail is left alone after a step that didn't pay.
+    const DETAIL_RETRY: f32 = 30.0;
+    /// Seconds a picture scale that failed to hold caps the picture.
+    const CEILING: f32 = 60.0;
     /// Step down when frames average this much over the target.
     const SLOW: f32 = 1.1;
     /// Room to step up: frames within this of the target (with vsync,
@@ -69,14 +110,27 @@ impl DynamicScale {
             min: 0.5,
             max: 1.0,
             painted_min: 0.5,
+            detail_min: 1.0,
             scale: 0.75,
             painted: 1.0,
+            detail: 1.0,
+            detail_before: None,
+            detail_retry: 0.0,
+            clock: 0.0,
             avg: target,
+            recent: [0.0; 8],
+            recent_n: 0,
             since: 0.0,
             wait: 1.5,
             backoff: 4.0,
-            tried_up: false,
+            last_up: None,
+            ceiling: None,
         }
+    }
+
+    /// With sprite detail steps down to `min` (see [`DynamicScale::detail`]).
+    pub fn with_detail_min(self, min: f32) -> Self {
+        Self { detail_min: min, ..self }
     }
 
     /// The render scale to use now.
@@ -88,6 +142,13 @@ impl DynamicScale {
     /// ([`Gpu3D::painted_scale`](crate::Gpu3D::painted_scale)).
     pub fn painted(&self) -> f32 {
         self.painted
+    }
+
+    /// The share of its sprite budget the game should spend now (1 = all;
+    /// down to [`DynamicScale::detail_min`]): multiply the budget's total
+    /// by it.
+    pub fn detail(&self) -> f32 {
+        self.detail
     }
 
     /// Sets the renderer's render scale and painted scale (call after
@@ -107,40 +168,95 @@ impl DynamicScale {
             self.since = 0.0;
         }
         self.avg += (dt - self.avg) * 0.15;
+        self.recent[self.recent_n % 8] = dt;
+        self.recent_n += 1;
+        let last = &self.recent[..self.recent_n.min(8)];
+        let mean = last.iter().sum::<f32>() / last.len() as f32;
+        let spread = last.iter().fold(0.0f32, |m, t| m.max(*t)) - last.iter().fold(f32::MAX, |m, t| m.min(*t));
+        // Frames steady enough to tell what a step did (not mid-change).
+        let steady = self.recent_n >= 8 && spread < mean * 0.1;
         self.since += dt;
+        self.clock += dt;
         let snap = |s: f32| (s / Self::STEP).round() * Self::STEP;
         let painted_min = self.painted_min.clamp(0.1, 1.0);
-        let can_drop = self.scale > self.min || self.painted > painted_min;
-        let can_raise = self.scale < self.max || self.painted < 1.0;
+        let detail_min = self.detail_min.clamp(0.05, 1.0);
+        if self.detail < detail_min {
+            self.detail = detail_min;
+        }
+        let detail_on = self.clock >= self.detail_retry;
+        let can_drop = self.scale > self.min || self.painted > painted_min || (detail_on && self.detail > detail_min);
+        let can_raise = self.scale < self.max || self.painted < 1.0 || self.detail < 1.0;
         if self.avg > self.target * Self::SLOW && self.since > 0.25 && can_drop {
-            // Too slow: a step down (the painted ground first), then give
-            // it a moment to show.
-            if self.tried_up && self.since < 3.0 {
-                self.backoff = (self.backoff * 2.0).min(60.0);
+            // Too slow: a step down, then give it a moment to show. A step
+            // up that failed at once is taken back itself (and backs off).
+            let failed_up = self.last_up.filter(|_| self.since < 3.0);
+            if failed_up.is_some() {
+                self.backoff = (self.backoff * 2.0).min(30.0);
             }
-            if self.painted > painted_min {
-                self.painted = painted_min;
-            } else {
-                self.scale = snap(self.scale - Self::STEP).max(self.min);
+            // Did the last detail step save time? If not, take that step
+            // back (it costs nothing; the ones before it paid) and leave
+            // the detail alone for a while.
+            // (Judged only right after it: later, the scene has changed.)
+            if let Some((before, at)) = self.detail_before.take()
+                && self.clock - at < 2.0
+                && mean > before - self.target * Self::PAYS
+            {
+                self.detail = (self.detail + Self::DETAIL_STEP).min(1.0);
+                self.detail_retry = self.clock + Self::DETAIL_RETRY;
+            }
+            match failed_up {
+                Some(Stage::Picture) => {
+                    self.ceiling = Some((self.scale, self.clock));
+                    self.scale = snap(self.scale - Self::STEP).max(self.min);
+                }
+                Some(Stage::Painted) => self.painted = painted_min,
+                Some(Stage::Detail) => self.detail = (self.detail - Self::DETAIL_STEP).max(detail_min),
+                // Otherwise the cheapest first: the detail, the painted
+                // ground, then the picture.
+                None if self.clock >= self.detail_retry && self.detail > detail_min => {
+                    self.detail_before = steady.then_some((mean, self.clock));
+                    self.detail = (self.detail - Self::DETAIL_STEP).max(detail_min);
+                }
+                None if self.painted > painted_min => self.painted = painted_min,
+                None => self.scale = snap(self.scale - Self::STEP).max(self.min),
             }
             self.since = 0.0;
             self.wait = self.backoff;
-            self.tried_up = false;
+            self.last_up = None;
         } else if self.avg < self.target * Self::ROOM && self.since > self.wait && can_raise {
             // A step up that holds for a while: the scene got lighter, so
             // be quick to try again.
-            if self.tried_up {
+            // (A detail step that held says nothing of the picture's.)
+            if matches!(self.last_up, Some(Stage::Picture | Stage::Painted)) {
                 self.backoff = 4.0;
             }
-            // The whole picture first, the painted ground last.
-            if self.scale < self.max {
-                self.scale = snap(self.scale + Self::STEP).min(self.max);
+            self.detail_before = None;
+            // The whole picture first, then the painted ground, the
+            // sprite detail last; but right under a picture scale that
+            // just failed to hold, the room goes to the detail first (no
+            // hitch, and the scene can't afford those pixels).
+            let capped = self
+                .ceiling
+                .is_some_and(|(c, at)| self.clock - at < Self::CEILING && snap(self.scale + Self::STEP) >= c - 1e-4);
+            let stage = if self.scale < self.max && !capped {
+                Stage::Picture
+            } else if self.painted < 1.0 && !capped {
+                Stage::Painted
+            } else if self.detail < 1.0 {
+                Stage::Detail
+            } else if self.painted < 1.0 {
+                Stage::Painted
             } else {
-                self.painted = 1.0;
+                Stage::Picture
+            };
+            match stage {
+                Stage::Picture => self.scale = snap(self.scale + Self::STEP).min(self.max),
+                Stage::Painted => self.painted = 1.0,
+                Stage::Detail => self.detail = (self.detail + Self::DETAIL_STEP).min(1.0),
             }
             self.since = 0.0;
             self.wait = 1.5;
-            self.tried_up = true;
+            self.last_up = Some(stage);
         }
         self.scale
     }
@@ -229,6 +345,96 @@ mod tests {
         let mut off = DynamicScale { painted_min: 1.0, ..DynamicScale::new(60.0) };
         run(&mut off, 6.0, 0.040, vsync);
         assert_eq!(off.painted(), 1.0);
+    }
+
+    #[test]
+    fn sprite_detail_goes_before_anything_else_and_comes_back_last() {
+        let mut auto = DynamicScale { scale: 1.0, detail_min: 0.5, ..DynamicScale::new(60.0) };
+        let vsync = 1.0 / 60.0;
+        // Sprites cost 6 ms at full detail, the rest 13 ms: fewer sprites
+        // are enough, so neither the ground nor the picture moves.
+        let cost = |a: &DynamicScale| (0.013 * a.scale() * a.scale() + 0.006 * a.detail()).max(vsync);
+        let mut t = 0.0;
+        while t < 5.0 {
+            let dt = cost(&auto);
+            auto.update(dt);
+            t += dt;
+        }
+        assert!(auto.detail() < 1.0, "{}", auto.detail());
+        assert_eq!((auto.painted(), auto.scale()), (1.0, 1.0));
+        // Much heavier: detail is at its floor, then the ground and the picture go.
+        let heavy = |a: &DynamicScale| (0.034 * a.scale() * a.scale() + 0.006 * a.detail()).max(vsync);
+        let mut t = 0.0;
+        while t < 8.0 {
+            let dt = heavy(&auto);
+            auto.update(dt);
+            t += dt;
+        }
+        assert!(auto.scale() < 1.0 && auto.painted() == 0.5 && auto.detail() == 0.5);
+        // Light again. The heavy view had just found 70% too much (it
+        // probed and fell back to 65%), so the detail, which costs no
+        // hitch, comes back first; then the ground and the picture, to full.
+        let mut order = vec![];
+        let mut t = 0.0;
+        while t < 90.0 {
+            auto.update(vsync);
+            t += vsync;
+            let now = (auto.scale(), auto.painted(), auto.detail());
+            if order.last() != Some(&now) {
+                order.push(now);
+            }
+        }
+        assert_eq!(order.last(), Some(&(1.0, 1.0, 1.0)));
+        assert!(order.iter().all(|&(s, _, d)| s <= 0.7 || d == 1.0), "{order:?}");
+        // Off by default: the detail stays whole.
+        let mut off = DynamicScale::new(60.0);
+        run(&mut off, 6.0, 0.040, vsync);
+        assert_eq!(off.detail(), 1.0);
+    }
+
+    #[test]
+    fn detail_that_saves_nothing_is_taken_back() {
+        let mut auto = DynamicScale::new(60.0).with_detail_min(0.4);
+        auto.scale = 1.0;
+        let vsync = 1.0 / 60.0;
+        // Sprites cost pixels here, not count: detail changes nothing.
+        run(&mut auto, 8.0, 0.025, vsync);
+        assert_eq!(auto.detail(), 1.0, "taken back");
+        assert!(auto.scale() < 1.0, "the resolution went instead: {}", auto.scale());
+        // And it isn't spent again at once.
+        let mut lowest = 1.0f32;
+        for _ in 0..100 {
+            run(&mut auto, 0.1, 0.025, vsync);
+            lowest = lowest.min(auto.detail());
+        }
+        assert_eq!(lowest, 1.0);
+    }
+
+    #[test]
+    fn room_the_picture_cant_use_buys_the_detail_back() {
+        let mut auto = DynamicScale::new(60.0).with_detail_min(0.5);
+        let vsync = 1.0 / 60.0;
+        // A heavy start (sprites a share of it): everything goes down.
+        let heavy = |a: &DynamicScale| (0.05 * a.scale() * a.scale() + 0.01 * a.detail()).max(vsync);
+        let mut t = 0.0;
+        while t < 6.0 {
+            let dt = heavy(&auto);
+            auto.update(dt);
+            t += dt;
+        }
+        assert_eq!(auto.detail(), 0.5);
+        // Then a scene where 85% of the pixels fit with all the sprites
+        // (15.9 ms + 2 ms of sprites) but 90% doesn't (17.8 + 2): the
+        // detail comes back, the picture stays near 85%.
+        let cost = |a: &DynamicScale| (0.022 * a.scale() * a.scale() + 0.002 * a.detail()).max(vsync);
+        let mut t = 0.0;
+        while t < 120.0 {
+            let dt = cost(&auto);
+            auto.update(dt);
+            t += dt;
+        }
+        assert_eq!(auto.detail(), 1.0, "the sprites are back (at {})", auto.scale());
+        assert!(auto.scale() >= 0.8, "{}", auto.scale());
     }
 
     #[test]

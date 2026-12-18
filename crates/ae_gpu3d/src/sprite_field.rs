@@ -9,8 +9,9 @@
 
 use ae_raster::glam::{Mat4, Vec2, Vec3, Vec4};
 
+use crate::particles::particles_kept;
 use crate::sprites::{SpriteSource, sprite_rank};
-use crate::{GlyphSprite, Gpu3D, SpriteBatch, SpriteLod, SpriteStyle};
+use crate::{GlyphSprite, Gpu3D, Particles, SpriteBatch, SpriteLod, SpriteStyle};
 
 /// A sprite field living on the GPU (see [`Gpu3D::upload_sprite_field`]).
 #[derive(Clone, Debug)]
@@ -127,8 +128,8 @@ impl Gpu3D {
 }
 
 /// A fixed number of sprites a frame, shared between fields (grass,
-/// moss, flowers) by how much of the screen they cover, how near they
-/// are and how much they matter. Each field keeps its own [`SpriteLod`]
+/// moss, flowers) and particle systems (see [`Budgeted`]) by how much of
+/// the screen they cover, how near they are and how much they matter. Each field keeps its own [`SpriteLod`]
 /// shape (the share kept falls with the square of the distance, so the
 /// sprites per screen pixel stay even); the budget scales every field's
 /// share by one factor, found each frame so the total sent meets
@@ -172,45 +173,76 @@ impl SpriteBudget {
     }
 }
 
-/// `lod` with its share scaled by `s` (keep ∝ full²).
+/// What a [`SpriteBudget`] shares out.
+#[derive(Clone, Copy, Debug)]
+pub enum Budgeted<'a> {
+    /// A sprite field: each chunk in view keeps the sprites its distance
+    /// keeps, by their stable rank.
+    Field(&'a SpriteField),
+    /// A particle system: the first of its particles, by the emitter's
+    /// distance (see [`Gpu3D::draw_particles`]). Counted in view or not.
+    Particles(Particles),
+}
+
+/// `lod` with its share scaled by `s` (keep ∝ full²). Cut below its own
+/// share, the kept sprites may widen further (up to twice the field's own
+/// cap), so a field the budget thins still covers its ground: fewer,
+/// wider blades rather than gaps.
 fn scaled(lod: SpriteLod, s: f32) -> SpriteLod {
-    SpriteLod { full: lod.full * s.max(0.0).sqrt(), ..lod }
+    let k = s.max(0.0).sqrt();
+    let more = (1.0 / k.max(1e-3)).clamp(1.0, 2.0);
+    SpriteLod { full: lod.full * k, widen: lod.widen * more, ..lod }
 }
 
 impl Gpu3D {
-    /// Plan this frame's share of `budget` between `fields` (field, its
-    /// own level of detail, weight): returns the level of detail to draw
-    /// each with (in [`SpriteStyle::lod`]). Uses the current camera: set
-    /// it (and [`Gpu3D::fit_pixels`] or `fit_hybrid`) first. `dt` is the
-    /// frame's seconds, for easing.
+    /// Plan this frame's share of `budget` between `parts` (a field or a
+    /// particle system, its own level of detail, its weight): returns the
+    /// level of detail to draw each with (in [`SpriteStyle::lod`]). Uses
+    /// the current camera: set it (and [`Gpu3D::fit_pixels`] or
+    /// `fit_hybrid`) first. `dt` is the frame's seconds, for easing.
     pub fn plan_sprite_budget(
         &self,
         budget: &mut SpriteBudget,
-        fields: &[(&SpriteField, SpriteLod, f32)],
+        parts: &[(Budgeted, SpriteLod, f32)],
         dt: f32,
     ) -> Vec<SpriteLod> {
         let _s = ae_profile::span("sprite budget");
         let view_proj = self.camera.view_proj(self.aspect());
         let eye = self.camera.position;
-        // The chunks in view and their nearest distances, once.
-        let seen: Vec<Vec<(Chunk, f32)>> = fields
+        // A field's chunks in view and their nearest distances, once; a
+        // particle system's emitter distance and count.
+        enum Seen<'a> {
+            Field(&'a SpriteField, Vec<(Chunk, f32)>),
+            Particles(f32, u32),
+        }
+        let seen: Vec<Seen> = parts
             .iter()
-            .map(|(f, _, _)| {
-                f.chunks
-                    .iter()
-                    .filter(|c| in_view(&view_proj, c.lo, c.hi))
-                    .map(|c| (*c, eye.clamp(c.lo, c.hi).distance(eye)))
-                    .collect()
+            .map(|(p, _, _)| match p {
+                Budgeted::Field(f) => Seen::Field(
+                    f,
+                    f.chunks
+                        .iter()
+                        .filter(|c| in_view(&view_proj, c.lo, c.hi))
+                        .map(|c| (*c, eye.clamp(c.lo, c.hi).distance(eye)))
+                        .collect(),
+                ),
+                Budgeted::Particles(id) => match self.particle_source(*id) {
+                    Some((at, n)) => Seen::Particles(at.distance(eye), n),
+                    None => Seen::Particles(0.0, 0),
+                },
             })
             .collect();
         let count = |log_s: f32| -> u64 {
             let s = log_s.exp2();
-            fields
+            parts
                 .iter()
                 .zip(&seen)
-                .map(|((f, lod, w), cs)| {
+                .map(|((_, lod, w), seen)| {
                     let lod = scaled(*lod, s * w.max(0.0));
-                    cs.iter().map(|(c, d)| f.sent(c, Some(&lod), *d) as u64).sum::<u64>()
+                    match seen {
+                        Seen::Field(f, cs) => cs.iter().map(|(c, d)| f.sent(c, Some(&lod), *d) as u64).sum::<u64>(),
+                        Seen::Particles(d, n) => particles_kept(*n, &lod, *d) as u64,
+                    }
                 })
                 .sum()
         };
@@ -244,8 +276,63 @@ impl Gpu3D {
         budget.log_scale = Some(now);
         budget.planned = count(now).min(u32::MAX as u64) as u32;
         let s = now.exp2();
-        fields.iter().map(|(_, lod, w)| scaled(*lod, s * w.max(0.0))).collect()
+        parts.iter().map(|(_, lod, w)| scaled(*lod, s * w.max(0.0))).collect()
     }
+}
+
+/// The ground under a field, seen from above: each texel is `base` mixed
+/// toward the average color of the sprites over it, by how dense they
+/// are there (all the way at `full` sprites a square metre or more), then
+/// softened over its neighbours. Covers `lo..hi` in world x and z the way
+/// a plane's UVs do (u along x, v along z).
+///
+/// Put it on the ground as its material's texture (with the color white,
+/// or a tint): near the camera it's the ground between the blades, and
+/// far off, where a [`SpriteLod`] has thinned them out, the ground keeps
+/// the field's color and its surface glyphs draw it, so the field doesn't
+/// end where its sprites do. Bare patches (paths, clearings) stay `base`.
+pub fn cover_texture(
+    sprites: &[GlyphSprite],
+    lo: Vec2,
+    hi: Vec2,
+    size: (usize, usize),
+    base: Vec3,
+    full: f32,
+) -> ae_raster::Texture {
+    let (w, h) = (size.0.max(1), size.1.max(1));
+    let span = (hi - lo).max(Vec2::splat(1e-6));
+    // Per texel: summed color, count.
+    let mut sum = vec![(Vec3::ZERO, 0.0f32); w * h];
+    for s in sprites {
+        let uv = (Vec2::new(s.pos.x, s.pos.z) - lo) / span;
+        if !(0.0..1.0).contains(&uv.x) || !(0.0..1.0).contains(&uv.y) {
+            continue;
+        }
+        let (x, y) = ((uv.x * w as f32) as usize, (uv.y * h as f32) as usize);
+        let t = &mut sum[y.min(h - 1) * w + x.min(w - 1)];
+        t.0 += s.color;
+        t.1 += 1.0;
+    }
+    // Softened over 3×3 texels: single blades don't speckle it.
+    let at = |x: i64, y: i64| sum[(y.clamp(0, h as i64 - 1) as usize) * w + x.clamp(0, w as i64 - 1) as usize];
+    let texel_area = (span.x / w as f32) * (span.y / h as f32);
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for y in 0..h as i64 {
+        for x in 0..w as i64 {
+            let (mut c, mut n) = (Vec3::ZERO, 0.0);
+            for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (0, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                let t = at(x + dx, y + dy);
+                c += t.0;
+                n += t.1;
+            }
+            let avg = if n > 0.0 { c / n } else { base };
+            let density = (n / 9.0 / (texel_area * full.max(1e-6))).min(1.0);
+            let color = base.lerp(avg, density).clamp(Vec3::ZERO, Vec3::ONE) * 255.0;
+            rgba.extend([color.x, color.y, color.z].map(|v| v.round() as u8));
+            rgba.push(255);
+        }
+    }
+    ae_raster::Texture::new(w, h, rgba)
 }
 
 /// Whether a box may be in view: not wholly outside one clip plane.
@@ -317,7 +404,7 @@ mod tests {
         ] {
             r.camera = ae_raster::Camera3D::looking_at(eye, look, 60.0);
             let mut budget = SpriteBudget::new(30_000);
-            let lods = r.plan_sprite_budget(&mut budget, &[(&field, lod, 1.0)], 1.0 / 60.0);
+            let lods = r.plan_sprite_budget(&mut budget, &[(Budgeted::Field(&field), lod, 1.0)], 1.0 / 60.0);
             let p = budget.planned();
             assert!(p <= 30_000 && p > 29_000, "{p} sprites from {eye}");
             // What the draw sends is what was planned.
@@ -335,18 +422,120 @@ mod tests {
         let (a, b) = (meadow(&mut r, 100_000, 2), meadow(&mut r, 100_000, 3));
         let lod = SpriteLod { full: 6.0, far: 40.0, widen: 2.0 };
         let mut budget = SpriteBudget::new(20_000);
-        let lods = r.plan_sprite_budget(&mut budget, &[(&a, lod, 1.0), (&b, lod, 2.0)], 1.0 / 60.0);
+        let lods = r.plan_sprite_budget(
+            &mut budget,
+            &[(Budgeted::Field(&a), lod, 1.0), (Budgeted::Field(&b), lod, 2.0)],
+            1.0 / 60.0,
+        );
         assert!(lods[1].full > lods[0].full * 1.3, "the weightier field keeps more: {lods:?}");
         // The view gets heavier at once; the share eases down to it.
         let before = budget.scale();
         budget.total = 5_000;
-        r.plan_sprite_budget(&mut budget, &[(&a, lod, 1.0), (&b, lod, 2.0)], 1.0 / 60.0);
+        r.plan_sprite_budget(
+            &mut budget,
+            &[(Budgeted::Field(&a), lod, 1.0), (Budgeted::Field(&b), lod, 2.0)],
+            1.0 / 60.0,
+        );
         let eased = budget.scale();
         assert!(eased < before && budget.planned() > 5_000, "eases, not jumps");
         for _ in 0..120 {
-            r.plan_sprite_budget(&mut budget, &[(&a, lod, 1.0), (&b, lod, 2.0)], 1.0 / 60.0);
+            r.plan_sprite_budget(
+                &mut budget,
+                &[(Budgeted::Field(&a), lod, 1.0), (Budgeted::Field(&b), lod, 2.0)],
+                1.0 / 60.0,
+            );
         }
         assert!(budget.planned() <= 5_300, "settled near the total: {}", budget.planned());
+    }
+
+    #[test]
+    fn particles_share_the_budget_and_draw_what_was_planned() {
+        let Some(mut r) = gpu() else { return };
+        r.fit_pixels(ae_core::Rect::new(0, 0, 160, 50), (1280, 800));
+        r.camera = ae_raster::Camera3D::looking_at(Vec3::new(0.0, 6.0, 20.0), Vec3::ZERO, 60.0);
+        let field = meadow(&mut r, 100_000, 4);
+        let set = r.add_glyph_set_ordered("*.", 0.0).unwrap();
+        let near = r.add_particles(&crate::ParticleEmitter {
+            count: 2_000,
+            ..crate::ParticleEmitter::embers(Vec3::new(0.0, 0.0, 15.0))
+        });
+        let far = r.add_particles(&crate::ParticleEmitter {
+            count: 2_000,
+            ..crate::ParticleEmitter::embers(Vec3::new(0.0, 0.0, -30.0))
+        });
+        let lod = SpriteLod { full: 6.0, far: 80.0, widen: 2.0 };
+        let parts = [
+            (Budgeted::Field(&field), lod, 1.0),
+            (Budgeted::Particles(near), lod, 1.0),
+            (Budgeted::Particles(far), lod, 1.0),
+        ];
+        let mut budget = SpriteBudget::new(12_000);
+        let lods = r.plan_sprite_budget(&mut budget, &parts, 1.0 / 60.0);
+        let planned = budget.planned();
+        assert!(planned <= 12_000 && planned > 11_500, "{planned}");
+        r.stats.sprites = 0;
+        r.draw_sprite_field(&field, &SpriteStyle { lod: Some(lods[0]), ..SpriteStyle::new(set) });
+        let blades = r.stats.sprites;
+        r.draw_particles(near, &SpriteStyle { lod: Some(lods[1]), ..SpriteStyle::glow(set) });
+        let near_sent = r.stats.sprites - blades;
+        r.draw_particles(far, &SpriteStyle { lod: Some(lods[2]), ..SpriteStyle::glow(set) });
+        let far_sent = r.stats.sprites - blades - near_sent;
+        assert_eq!(r.stats.sprites, planned as usize, "the draws send the plan");
+        assert!(near_sent > far_sent && far_sent > 0, "the nearer fire keeps more: {near_sent} {far_sent}");
+        // Without a level of detail, all of them.
+        r.stats.sprites = 0;
+        r.draw_particles(far, &SpriteStyle::glow(set));
+        assert_eq!(r.stats.sprites, 2_000);
+    }
+
+    #[test]
+    fn orbiting_changes_the_kept_set_only_a_little_a_frame() {
+        let Some(mut r) = gpu() else { return };
+        r.fit_pixels(ae_core::Rect::new(0, 0, 160, 50), (1280, 800));
+        let field = meadow(&mut r, 200_000, 5);
+        let lod = SpriteLod { full: 6.0, far: 40.0, widen: 2.0 };
+        let mut budget = SpriteBudget::new(30_000);
+        let mut last: Option<(f32, u32)> = None;
+        let (mut worst_scale, mut worst_count) = (0.0f32, 0.0f32);
+        // Ten seconds at 60 fps: around the field, in and out, up and down.
+        for f in 0..600 {
+            let t = f as f32 / 60.0;
+            let (a, reach) = (t * 0.6, 12.0 + 10.0 * (t * 0.4).sin());
+            let eye = Vec3::new(a.cos() * reach, 2.0 + 6.0 * (t * 0.3).sin().abs(), a.sin() * reach);
+            r.camera = ae_raster::Camera3D::looking_at(eye, Vec3::ZERO, 60.0);
+            r.plan_sprite_budget(&mut budget, &[(Budgeted::Field(&field), lod, 1.0)], 1.0 / 60.0);
+            let now = (budget.scale(), budget.planned());
+            if let Some((s, n)) = last.filter(|_| f > 30) {
+                worst_scale = worst_scale.max((now.0 / s).log2().abs());
+                worst_count = worst_count.max((now.1 as f32 - n as f32).abs() / n.max(1) as f32);
+            }
+            last = Some(now);
+        }
+        // The share moves by under 2% a frame (a pop would be a jump); the
+        // count, which also follows what comes into view, by under 5%.
+        assert!(worst_scale < 0.03, "the share jumped: {worst_scale} (log2) in a frame");
+        assert!(worst_count < 0.05, "the count jumped: {:.1}% in a frame", worst_count * 100.0);
+    }
+
+    #[test]
+    fn the_cover_takes_the_fields_color_where_it_is_dense() {
+        let base = Vec3::new(0.1, 0.1, 0.1);
+        let green = Vec3::new(0.2, 0.6, 0.3);
+        // Dense on the left half (x < 0, 100 a square metre), bare on the right.
+        let mut blades = Vec::new();
+        for i in 0..20_000 {
+            let (a, b) = ((i as f32 * 0.618_034).fract(), (i as f32 * 0.754_878).fract());
+            blades.push(GlyphSprite::new(Vec3::new(-10.0 + a * 10.0, 0.0, -10.0 + b * 20.0), 0.2, green));
+        }
+        let t = cover_texture(&blades, Vec2::splat(-10.0), Vec2::splat(10.0), (20, 20), base, 50.0);
+        let px = |x: f32| t.sample(Vec2::new(x, 0.5)).truncate();
+        assert!(px(0.2).distance(green) < 0.02, "dense: the field's color, {}", px(0.2));
+        assert!(px(0.8).distance(base) < 0.02, "bare: the ground's, {}", px(0.8));
+        // Thin (a tenth as dense as `full`): a tenth of the way.
+        let thin: Vec<GlyphSprite> = blades.iter().step_by(20).copied().collect();
+        let t = cover_texture(&thin, Vec2::splat(-10.0), Vec2::splat(10.0), (20, 20), base, 50.0);
+        let c = t.sample(Vec2::new(0.25, 0.5)).truncate();
+        assert!(c.distance(base.lerp(green, 0.1)) < 0.03, "{c}");
     }
 
     #[test]
