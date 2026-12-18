@@ -308,14 +308,7 @@ impl App {
         let adapter_name = format!("{} ({:?})", ai.name, ai.backend);
 
         let caps = surface.get_capabilities(&adapter);
-        // Prefer a non-sRGB format: grid colors are already sRGB bytes.
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| !f.has_srgb_suffix())
-            .or_else(|| caps.formats.first().copied())
-            .ok_or("surface has no formats")?;
+        let format = surface_format(&caps.formats).ok_or("surface has no formats")?;
         let size = window.inner_size();
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
@@ -795,4 +788,33 @@ pub fn log_error(e: &str) {
     };
     let old = note.text_content().unwrap_or_default();
     note.set_text_content(Some(&format!("{old}{}error: {e}", if old.is_empty() { "" } else { "\n" })));
+}
+
+/// The window's format: 8-bit and not sRGB (grid colors are already sRGB
+/// bytes), BGRA or RGBA, before any other; else any non-sRGB one, else the
+/// first. (Vulkan on Mesa lists 10- and 16-bit formats too: twice the
+/// bytes a frame for nothing, and the screenshot reads 8-bit pixels.)
+fn surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    use wgpu::TextureFormat::{Bgra8Unorm, Rgba8Unorm};
+    let has = |f: wgpu::TextureFormat| formats.contains(&f).then_some(f);
+    has(Bgra8Unorm)
+        .or_else(|| has(Rgba8Unorm))
+        .or_else(|| formats.iter().copied().find(|f| !f.has_srgb_suffix()))
+        .or_else(|| formats.first().copied())
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::surface_format;
+    use wgpu::TextureFormat as F;
+
+    #[test]
+    fn the_window_takes_plain_8_bit_first() {
+        let listed = [F::Rgb10a2Unorm, F::Rgba16Float, F::Bgra8UnormSrgb, F::Bgra8Unorm];
+        assert_eq!(surface_format(&listed), Some(F::Bgra8Unorm));
+        assert_eq!(surface_format(&[F::Rgba8UnormSrgb, F::Rgba8Unorm]), Some(F::Rgba8Unorm));
+        assert_eq!(surface_format(&[F::Bgra8UnormSrgb, F::Rgb10a2Unorm]), Some(F::Rgb10a2Unorm));
+        assert_eq!(surface_format(&[F::Bgra8UnormSrgb]), Some(F::Bgra8UnormSrgb));
+        assert_eq!(surface_format(&[]), None);
+    }
 }

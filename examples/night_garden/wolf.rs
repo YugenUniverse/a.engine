@@ -1,5 +1,5 @@
-//! The shade-wolf: a creature of the fog (`ae_asset::Quadruped`, coat dark
-//! as the night, eyes like coals) that prowls the meadow below the ruin,
+//! The shade-wolf: a creature of the fog (the fox's sculpted body grown to
+//! a wolf's size, coat dark as the night, eyes like coals) that prowls the meadow below the ruin,
 //! hunts the figure once it sees or hears it, and fights in a rhythm the
 //! player can read: it closes in, crouches (its eyes flare), lunges and
 //! bites, stands a moment winded (the opening), backs off and comes again.
@@ -9,9 +9,11 @@ use std::f32::consts::TAU;
 
 use aengine::ai::Fsm;
 use aengine::asset::humanoid::clips;
-use aengine::asset::{Model, Play, Player, Quadruped};
+use aengine::asset::{Animation, Channel, ChannelValues, Interpolation, Model, Play, Player, Pose};
 use aengine::prelude::*;
-use aengine::raster::glam::{Vec2, Vec3};
+use aengine::raster::glam::{Quat, Vec2, Vec3};
+
+use crate::{FoxBones, aim_bone, pose_world, turn_bone};
 use aengine::world::bevy_ecs::entity::Entity;
 
 /// Blows it takes.
@@ -41,20 +43,198 @@ const ROAM: f32 = 3.5;
 /// It falls, then lies this long before coming apart (s).
 pub const FADE: f32 = 2.2;
 
-/// The wolf as it's drawn: a dark coat, faint cold sheen, coal eyes.
+/// The fox's model units to the wolf's metres: about 1.7 m nose to tail
+/// and 0.85 m to the ear tips (the fox is drawn at 0.0065).
+pub const WOLF_SCALE: f32 = 0.011;
+/// Its legs against the fox's (whole legs, so a little thicker too), and
+/// its tail.
+const LEGS: f32 = 1.15;
+const TAIL: f32 = 0.72;
+
+/// The wolf's body: the fox's (assets/models/fox), drawn at
+/// [`WOLF_SCALE`], its coat tinted dark at the draw. Its clips in the order
+/// `humanoid::clips` names them: the fox's Survey (idle), Walk and Run,
+/// then its own, posed on the fox's bones: the lunge and bite, the flinch
+/// from a blow, the fall onto its side. Its head bone is named `head`.
 pub fn shade_wolf() -> Model {
-    let mut m = Quadruped {
-        fur: Vec3::new(0.1, 0.11, 0.16),
-        belly: Vec3::new(0.16, 0.17, 0.22),
-        skin: Vec3::new(0.08, 0.07, 0.09),
-        eyes: Vec3::new(1.0, 0.35, 0.1),
-        ..Quadruped::wolf()
+    let mut m = Model::load(aengine::asset_path!("models/fox/fox.glb")).expect("the fox model (assets/models/fox)");
+    let b = FoxBones::find(&m).expect("the fox's bones");
+    let clip = |m: &Model, name: &str| m.animations.iter().find(|a| a.name == name).cloned().unwrap_or_default();
+    let (idle, walk, run) = (clip(&m, "Survey"), clip(&m, "Walk"), clip(&m, "Run"));
+    let attack = bake(&m, "Attack", 0.75, |m, t| {
+        // Gathered low (from the crouch), the spring (the run's reach,
+        // front up), the snap of the jaws at the top, the landing.
+        let mut pose = run.pose(m, (t / 0.75 * 0.55 + 0.25) * run.duration);
+        let up = bump(t, 0.12, 0.3, 0.45) - 0.6 * bump(t, 0.0, 0.05, 0.15) - 0.5 * bump(t, 0.4, 0.55, 0.75);
+        turn_bone(m, &mut pose, b.hip, Quat::from_rotation_x(-0.35 * up));
+        let snap = bump(t, 0.3, 0.36, 0.48);
+        turn_bone(m, &mut pose, b.neck, Quat::from_rotation_x(0.5 * snap - 0.25 * up));
+        turn_bone(m, &mut pose, b.head, Quat::from_rotation_x(0.35 * snap));
+        tail(m, &b, &mut pose, 0.6);
+        pose
+    });
+    let hit = bake(&m, "Hit", 0.45, |m, t| {
+        // Head thrown up and back, the front lifted off the blow.
+        let mut pose = idle.pose(m, 0.0);
+        let k = bump(t, 0.0, 0.08, 0.45);
+        turn_bone(m, &mut pose, b.hip, Quat::from_rotation_x(-0.3 * k));
+        turn_bone(m, &mut pose, b.neck, Quat::from_rotation_x(-0.6 * k));
+        turn_bone(m, &mut pose, b.head, Quat::from_rotation_x(-0.3 * k));
+        tail(m, &b, &mut pose, 1.0);
+        pose
+    });
+    let fall = bake(&m, "Fall", 0.9, |m, t| {
+        // Over onto its side, legs gone slack, the head down.
+        let mut pose = idle.pose(m, 0.0);
+        let k = ease((t / 0.7).min(1.0));
+        let ground = paws_low(m, &b, &pose);
+        turn_bone(m, &mut pose, b.root, Quat::from_rotation_z(1.45 * k));
+        for a in &b.arms {
+            aim_bone(m, &mut pose, a[0], Vec3::new(-0.9, -0.1, 0.45), 0.6 * k);
+        }
+        for l in &b.legs {
+            aim_bone(m, &mut pose, l[1], Vec3::new(-0.9, 0.0, -0.4), 0.5 * k);
+        }
+        turn_bone(m, &mut pose, b.neck, Quat::from_rotation_x(0.35 * k));
+        tail(m, &b, &mut pose, 1.0);
+        // Down onto the ground: its lowest part where the paws stood.
+        let low = lowest(m, &pose);
+        pose.locals[b.root].translation.y -= (low - ground) * k.max(0.0);
+        pose
+    });
+    m.animations = vec![idle, walk, run, attack, hit, fall];
+    // A wolf, not a fox: longer legs, a shorter, leaner brush. Then up so
+    // its paws stand where the fox's did.
+    let ground = paws_low(&m, &b, &m.animations[0].pose(&m, 0.0));
+    for i in [b.arms[0][0], b.arms[1][0], b.legs[0][0], b.legs[1][0]] {
+        m.nodes[i].transform.scale *= LEGS;
     }
-    .build();
+    m.nodes[b.tail[0]].transform.scale *= TAIL;
+    let lifted = paws_low(&m, &b, &m.animations[0].pose(&m, 0.0));
+    if let Some(top) = m.nodes.iter().position(|n| n.name == "_rootJoint") {
+        m.nodes[top].transform.translation.y += ground - lifted;
+    }
+    let head = b.head;
+    m.nodes[head].name = "head".into();
     // (Its paws land on the walk and run: heard.)
     m.mark_footsteps(clips::WALK);
     m.mark_footsteps(clips::RUN);
     m
+}
+
+/// The wolf crouching to spring, by `k` (0..1): chest and head low, the
+/// front legs folded under it, the tail down. Drawn on top of its clip.
+pub fn crouch_pose(model: &Model, pose: &mut Pose, k: f32) {
+    let Some(b) = FoxBones::find(model) else { return };
+    if k <= 0.0 {
+        return;
+    }
+    let ground = paws_low(model, &b, pose);
+    turn_bone(model, pose, b.hip, Quat::from_rotation_x(0.22 * k));
+    for a in &b.arms {
+        aim_bone(model, pose, a[0], Vec3::new(0.0, -0.55, 0.85), 0.7 * k);
+        aim_bone(model, pose, a[1], Vec3::new(0.0, -0.95, -0.3), 0.7 * k);
+    }
+    for l in &b.legs {
+        aim_bone(model, pose, l[1], Vec3::new(0.0, -0.75, -0.65), 0.5 * k);
+    }
+    turn_bone(model, pose, b.neck, Quat::from_rotation_x(0.35 * k));
+    turn_bone(model, pose, b.head, Quat::from_rotation_x(-0.25 * k));
+    tail(model, &b, pose, k);
+    let drop = paws_low(model, &b, pose) - ground;
+    pose.locals[b.root].translation.y -= drop;
+}
+
+/// Where its eyes are on its head (the head bone's own space): just above
+/// and behind the middle of the muzzle, either side. Read from the skin:
+/// the part of the mesh the head bone carries.
+pub fn eye_spots(model: &Model) -> [Vec3; 2] {
+    let fallback = [Vec3::new(0.0, 8.0, -6.0), Vec3::new(0.0, 8.0, 6.0)];
+    let Some(node) = model.nodes.iter().find(|n| n.skin.is_some() && n.mesh.is_some()) else { return fallback };
+    let skin = &model.skins[node.skin.unwrap()];
+    let Some(head) = model.node("head") else { return fallback };
+    let Some(j) = skin.joints.iter().position(|&n| n == head) else { return fallback };
+    let bind = skin.inverse_bind[j];
+    let mut pts = Vec::new();
+    for p in &model.meshes[node.mesh.unwrap()].primitives {
+        let Some(w) = &p.skin else { continue };
+        for (v, w) in p.mesh.vertices.iter().zip(w) {
+            let k: f32 = (0..4).filter(|&i| w.joints[i] as usize == j).map(|i| w.weights[i]).sum();
+            if k > 0.8 {
+                pts.push(v.pos);
+            }
+        }
+    }
+    if pts.is_empty() {
+        return fallback;
+    }
+    // (Bind space: +z ahead, +y up, as the model faces.)
+    let (lo, hi) = pts.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), p| (a.min(*p), b.max(*p)));
+    let (mid, size) = ((lo + hi) * 0.5, hi - lo);
+    // Aim at the eye's place, then take the nearest point of the skin
+    // there, a little out from it (so the glow sits on the face).
+    let eye = |side: f32| {
+        let aim = Vec3::new(mid.x + side * size.x * 0.3, lo.y + size.y * 0.62, hi.z - size.z * 0.36);
+        let on = pts.iter().copied().min_by(|a, b| a.distance(aim).total_cmp(&b.distance(aim))).unwrap_or(aim);
+        let out = Vec3::new(side * 0.6, 0.3, 0.75).normalize() * size.x * 0.06;
+        bind.transform_point3(on + out)
+    };
+    [eye(-1.0), eye(1.0)]
+}
+
+/// The tail let down and back by `k`.
+fn tail(model: &Model, b: &FoxBones, pose: &mut Pose, k: f32) {
+    aim_bone(model, pose, b.tail[0], Vec3::new(0.0, -0.55, -0.83), 0.6 * k);
+    aim_bone(model, pose, b.tail[1], Vec3::new(0.0, -0.75, -0.66), 0.5 * k);
+}
+
+/// The lowest paw's height (model space).
+fn paws_low(model: &Model, b: &FoxBones, pose: &Pose) -> f32 {
+    let w = pose_world(model, pose);
+    let y = |i: usize| w[i].transform_point3(Vec3::ZERO).y;
+    b.arms.iter().map(|a| y(a[2])).chain(b.legs.iter().map(|l| y(l[3]))).fold(f32::INFINITY, f32::min)
+}
+
+/// The lowest point of the skinned body (model space).
+fn lowest(model: &Model, pose: &Pose) -> f32 {
+    let Some(node) = model.nodes.iter().find(|n| n.skin.is_some() && n.mesh.is_some()) else { return 0.0 };
+    let joints = pose.skin_matrices(model, node.skin.unwrap());
+    let mut low = f32::MAX;
+    for p in &model.meshes[node.mesh.unwrap()].primitives {
+        low = low.min(aengine::asset::skin_mesh(p, &joints).vertices.iter().map(|v| v.pos.y).fold(f32::MAX, f32::min));
+    }
+    low
+}
+
+/// 0 before `a`, up to 1 at `b`, back to 0 at `c` (smooth).
+fn bump(t: f32, a: f32, b: f32, c: f32) -> f32 {
+    if t <= a || t >= c {
+        0.0
+    } else if t < b {
+        ease((t - a) / (b - a))
+    } else {
+        ease((c - t) / (c - b))
+    }
+}
+
+fn ease(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// A clip `duration` long from poses (`pose_at(model, t)`), keyed every
+/// 1/30 s: every node's rotation and translation.
+fn bake(model: &Model, name: &str, duration: f32, pose_at: impl Fn(&Model, f32) -> Pose) -> Animation {
+    let keys = (duration * 30.0).ceil() as usize + 1;
+    let times: Vec<f32> = (0..keys).map(|i| (i as f32 / (keys - 1) as f32) * duration).collect();
+    let poses: Vec<Pose> = times.iter().map(|&t| pose_at(model, t)).collect();
+    let mut channels = Vec::new();
+    for node in 0..model.nodes.len() {
+        let channel = |values| Channel { node, interpolation: Interpolation::Linear, times: times.clone(), values };
+        channels.push(channel(ChannelValues::Rotation(poses.iter().map(|p| p.locals[node].rotation).collect())));
+        channels.push(channel(ChannelValues::Translation(poses.iter().map(|p| p.locals[node].translation).collect())));
+    }
+    Animation { name: name.into(), channels, duration, events: Vec::new() }
 }
 
 /// What it's doing.
@@ -127,7 +307,7 @@ pub struct Wolf {
 
 impl Wolf {
     pub fn new(entity: Entity, model: &Model, den: Vec3) -> Self {
-        let speed = |c: usize| model.stride(c).speed.max(0.1);
+        let speed = |c: usize| (model.stride(c).speed * WOLF_SCALE).max(0.1);
         let mut player = Player::new();
         player.play(model, 0, clips::IDLE, Play::default());
         Self {

@@ -49,7 +49,7 @@ use std::f32::consts::{PI, TAU};
 use aengine::story::Conversation;
 use screens::Screen;
 use wolf::WolfDo;
-use wolf::{WOLF_HP, Wolf, shade_wolf};
+use wolf::{WOLF_HP, WOLF_SCALE, Wolf, crouch_pose, eye_spots, shade_wolf};
 
 use aengine::ai::{Curve, Fsm, Noise, Noticeable, Perception, Senses, Utility, add_perception, consider};
 use aengine::app::actions::{Binding, InputMap};
@@ -1255,6 +1255,8 @@ struct Garden {
     /// The shade-wolf once it's out (and its body, built once).
     wolf: Option<Wolf>,
     wolf_model: Model,
+    /// Its eyes on its head (the head bone's space).
+    wolf_eyes: [Vec3; 2],
     quest: Quest,
     /// Talking with Wren: the conversation, its box, the box's own UI
     /// (warm colours) and layer.
@@ -1442,6 +1444,7 @@ impl Scene {
 
 impl Garden {
     fn new() -> Self {
+        let wolf_model = shade_wolf();
         let land = Heightmap::from_fn(Vec2::new(0.0, -6.0), 120.0, 481, land);
         let start = land.ground(TRAIL[0].x, TRAIL[0].y);
         // The opening shot: the whole valley from high up, gliding in.
@@ -1505,7 +1508,8 @@ impl Garden {
             keeper,
             posts,
             wolf: None,
-            wolf_model: shade_wolf(),
+            wolf_eyes: eye_spots(&wolf_model),
+            wolf_model,
             quest: Quest::Unasked,
             talk: None,
             speech: aengine::ui::Speech::new(),
@@ -2782,38 +2786,48 @@ impl Garden {
             };
             draw_lantern(r, sc.cube, lamp, &glass);
         }
-        // The shade-wolf: a dark coat with a faint cold sheen (so it reads
-        // on the dark meadow), white for a moment when struck; crouching
-        // low before it springs; on its side when it falls.
+        // The shade-wolf: the fox's body grown to a wolf's, its fur dark
+        // and cold (the coat's pattern kept, so the chest and legs read),
+        // a faint sheen on the dark meadow, white for a moment when struck;
+        // crouching low before it springs; on its side when it falls.
         let mut eyes = Vec::new();
         if let Some(w) = &self.wolf {
             let at = self.sim.world.get::<GlobalTransform>(w.entity).map_or(Vec3::ZERO, |g| g.translation());
             let model = &self.wolf_model;
-            let pose = w.player.pose(model);
+            let mut pose = w.player.pose(model);
+            // (Crouching over its standing clip, not its others.)
+            if w.player.current(0).map(|(c, _)| c) == Some(clips::IDLE) {
+                crouch_pose(model, &mut pose, w.crouch());
+            }
             // (Struck, its Hit clip recoils it; slain, its Fall clip lays
             // it on its side.)
-            let place = Mat4::from_translation(at - Vec3::Y * 0.08 * w.crouch())
-                * Mat4::from_rotation_y(w.facing.x.atan2(w.facing.z));
+            let place = Mat4::from_translation(at)
+                * Mat4::from_rotation_y(w.facing.x.atan2(w.facing.z))
+                * Mat4::from_scale(Vec3::splat(WOLF_SCALE));
             let flash = w.flash / 0.15;
             r.draw_model_posed(&sc.wolf, model, &pose, place, |m| Material {
-                emissive: Vec3::new(0.03, 0.035, 0.06) + Vec3::splat(2.5 * flash),
+                color: m.color * Vec3::new(0.42, 0.46, 0.62),
+                emissive: Vec3::new(0.02, 0.025, 0.045) + Vec3::splat(2.5 * flash),
                 specular: 0.15,
-                figure: true,
+                // (As the fox: in letters, lit letters by its shape and
+                // coat, not a character's even pale ones, which made its
+                // body one flat band.)
+                figure: !self.letters,
                 ..*m
             });
             // Coal eyes, flaring as it crouches (gone dark when it falls).
             if w.alive() {
                 let head = place * pose.world(model)[model.node("head").unwrap_or(0)];
                 let burn = 1.2 + 3.0 * w.crouch();
-                for side in [-1.0, 1.0] {
-                    let p = head.transform_point3(Vec3::new(0.055 * side, 0.05, 0.13));
+                for spot in self.wolf_eyes {
+                    let p = head.transform_point3(spot);
                     eyes.push(GlyphSprite {
                         glyph: 0,
                         ..GlyphSprite::new(p, 0.05 + 0.03 * w.crouch(), Vec3::new(2.6, 0.55, 0.12) * burn)
                     });
                 }
                 if w.crouch() > 0.0 {
-                    let p = head.transform_point3(Vec3::new(0.0, 0.05, 0.2));
+                    let p = head.transform_point3((self.wolf_eyes[0] + self.wolf_eyes[1]) * 0.5);
                     r.lights.push(Light::Point { pos: p, color: Vec3::new(1.5, 0.3, 0.05) * w.crouch(), range: 2.0 });
                 }
             }
@@ -3925,6 +3939,13 @@ mod tests {
             }
             let p = POSTS[0];
             g.camera.orbit.target = g.land.ground(p.x, p.y) + Vec3::Y * 1.3;
+        }
+        // `NG_WOLF_CLIP=c:t`: the wolf in clip c, t seconds in.
+        if let Ok(v) = std::env::var("NG_WOLF_CLIP") {
+            let (c, t) = v.split_once(':').unwrap();
+            let w = g.wolf.as_mut().unwrap();
+            w.player.play(&g.wolf_model, 0, c.parse().unwrap(), Play::default().once());
+            w.player.update(&g.wolf_model, t.parse().unwrap());
         }
         // `NG_WOLF`: look at the wolf itself.
         if std::env::var("NG_WOLF").is_ok() {

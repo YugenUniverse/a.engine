@@ -665,6 +665,9 @@ pub fn render_offscreen_on(
 /// for the GPU: for tests and screenshots, not for every frame.
 pub fn read_texture(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Result<Image, String> {
     let (w, h) = (texture.width(), texture.height());
+    if texture.format().block_copy_size(None) != Some(4) {
+        return Err(format!("can't read {:?} back: 8-bit RGBA or BGRA only", texture.format()));
+    }
     let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("ae readback"),
