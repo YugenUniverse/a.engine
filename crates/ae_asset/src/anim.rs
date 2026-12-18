@@ -28,6 +28,11 @@ impl Pose {
     /// Mix toward `other` by `t` (0 = this pose, 1 = the other).
     pub fn blend(&mut self, other: &Pose, t: f32) {
         let t = t.clamp(0.0, 1.0);
+        // Exactly itself at 0 (the rotation's renormalizing could move
+        // its last bits), as `blend_masked` is.
+        if t <= 0.0 {
+            return;
+        }
         for (a, b) in self.locals.iter_mut().zip(&other.locals) {
             a.translation = a.translation.lerp(b.translation, t);
             a.rotation = nlerp(a.rotation, b.rotation, t);

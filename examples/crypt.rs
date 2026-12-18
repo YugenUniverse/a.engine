@@ -2037,6 +2037,13 @@ mod tests {
         let mut c = Crypt::new(7);
         c.art_root = root.clone();
         c.watch_art();
+        // The first load is on a worker: let it finish before the save, or
+        // it may read the saved file itself (no change to see then).
+        let start = std::time::Instant::now();
+        while c.art_watch.as_ref().is_some_and(|(a, h)| a.get(*h).is_none()) && start.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            c.watch_art();
+        }
         let goblin_idle = |c: &mut Crypt| {
             let w = &mut c.sim.world;
             let (_, sprite) = w.query::<(&Monster, &GridSprite)>().iter(w).find(|(m, _)| m.name == "goblin").unwrap();

@@ -121,9 +121,20 @@ fn package_name(name: &str) -> Result<String, String> {
     Ok(p)
 }
 
+/// A path for a `Cargo.toml`: without Windows' `\\?\` prefix (which
+/// `canonicalize` adds there, and Cargo can't take), and with `/` for
+/// `\` (backslashes are escapes in a TOML string).
+fn toml_path(path: &Path) -> String {
+    let s = path.display().to_string();
+    let s = match s.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => s.strip_prefix(r"\\?\").map_or(s.clone(), str::to_string),
+    };
+    s.replace('\\', "/")
+}
+
 fn manifest(package: &str, engine: &Path) -> String {
-    // TOML strings: a Windows path's backslashes are escapes in "…".
-    let path = engine.display().to_string().replace('\\', "/");
+    let path = toml_path(engine);
     format!(
         r#"[package]
 name = "{package}"
@@ -168,6 +179,15 @@ mod tests {
     }
 
     #[test]
+    fn windows_paths_suit_a_manifest() {
+        let p = |s: &str| toml_path(Path::new(s));
+        assert_eq!(p(r"\\?\C:\Users\me\a.engine"), "C:/Users/me/a.engine");
+        assert_eq!(p(r"\\?\UNC\server\share\a.engine"), "//server/share/a.engine");
+        assert_eq!(p(r"C:\games\a.engine"), "C:/games/a.engine");
+        assert_eq!(p("/home/me/a.engine"), "/home/me/a.engine");
+    }
+
+    #[test]
     fn makes_a_project() {
         let tmp = std::env::temp_dir().join(format!("ae_new_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -176,7 +196,7 @@ mod tests {
             make("My Game", t.name, &engine(), &dir).unwrap();
             let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
             assert!(manifest.contains("name = \"my_game\""), "{manifest}");
-            assert!(manifest.contains(&format!("aengine = {{ path = \"{}\" }}", engine().display())));
+            assert!(manifest.contains(&format!("aengine = {{ path = \"{}\" }}", toml_path(&engine()))), "{manifest}");
             let main = std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
             assert!(main.starts_with("//! My Game: started from"), "{main}");
             assert!(main.contains("fn main()") && !main.contains("Tutorial step"), "{}", t.name);
