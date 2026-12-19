@@ -73,6 +73,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
           echo "AE_REQUIRE_GPU=1" >> "$GITHUB_ENV"
           echo "WGPU_BACKEND=vulkan" >> "$GITHUB_ENV"
+          # One test at a time: Ubuntu's lavapipe segfaults now and then
+          # when test threads make and drop devices at once (2 runs in 4,
+          # a different test binary each time; never with newer Mesa or on
+          # the other platforms). lavapipe spreads each test over the cores.
+          echo "RUST_TEST_THREADS=1" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
       # Each step's output is kept for the failure report below.
       # As run locally: libraries, programs, tests and doc tests (and the

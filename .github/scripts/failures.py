@@ -19,8 +19,15 @@ def escape_title(text):
     return escape(text).replace(":", "%3A").replace(",", "%2C")
 
 
+# Cargo's colors (CI sets CARGO_TERM_COLOR=always): "error:" comes split
+# by escape codes, and was never matched.
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
 def failures(log):
-    """(title, details) for each failed test, else for each compile error."""
+    """(title, details) for each failed test, each test binary that
+    crashed (no test of its own failed: a signal, an abort), else for each
+    compile error."""
     lines = log.splitlines()
     found = []
     for i, line in enumerate(lines):
@@ -32,6 +39,13 @@ def failures(log):
                     break
                 body.append(rest)
             found.append((m.group(1), "\n".join(body[:40]).strip()))
+    for i, line in enumerate(lines):
+        m = re.search(r"process didn't exit successfully: `([^`]*)`(.*)", line)
+        if m and "(exit status: 101)" not in m.group(2):
+            binary = m.group(1).split()[0].rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+            # What it printed last, before cargo's report.
+            before = [l for l in lines[max(0, i - 30) : i] if l.strip()]
+            found.append((f"{binary} crashed {m.group(2).strip()}", "\n".join(before[-20:] + [line])))
     if found:
         return found
     for i, line in enumerate(lines):
@@ -44,7 +58,7 @@ def main():
     shown = 0
     for path in sys.argv[1:]:
         try:
-            log = open(path, encoding="utf-8", errors="replace").read()
+            log = ANSI.sub("", open(path, encoding="utf-8", errors="replace").read())
         except OSError:
             continue
         found = failures(log)
