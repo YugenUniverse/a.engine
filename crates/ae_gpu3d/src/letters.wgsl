@@ -8,6 +8,10 @@ struct Params {
     // Character code of each glyph layer (4 per entry), from `first`.
     chars: array<vec4<u32>, 64>,
     info: vec4<u32>,           // x = first atlas layer, y = glyph count
+    // Characters below 256 straight to their glyph: index + 1 (0: none),
+    // 16 bits each. Searching the set at every corner of every cell cost
+    // ~4 ms at 1080p up close (Lanterns at the fire).
+    direct: array<vec4<u32>, 32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Params;
@@ -51,7 +55,13 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32, c: VsIn)
     o.fg = unpack(c.fg);
     o.tint = unpack(c.tint);
     o.layer = -1;
-    if ((c.flags & 1u) != 0u) {
+    if ((c.flags & 1u) != 0u && c.glyph < 256u) {
+        let word = c.glyph / 2u;
+        let k = (u.direct[word / 4u][word % 4u] >> (16u * (c.glyph % 2u))) & 0xffffu;
+        if (k > 0u) {
+            o.layer = i32(u.info.x + k - 1u);
+        }
+    } else if ((c.flags & 1u) != 0u) {
         for (var i = 0u; i < u.info.y; i = i + 1u) {
             if (u.chars[i / 4u][i % 4u] == c.glyph) {
                 o.layer = i32(u.info.x + i);

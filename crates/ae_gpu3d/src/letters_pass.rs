@@ -16,6 +16,36 @@ struct Params {
     grid: [f32; 4],
     chars: [[u32; 4]; MAX_LETTERS / 4],
     info: [u32; 4],
+    /// Characters below 256 straight to their glyph: index + 1 (0: not in
+    /// the set), 16 bits each.
+    direct: [[u32; 4]; 32],
+}
+
+/// Characters below 256 to their glyph, as the shader reads it: index + 1
+/// (0: not in the set) in 16 bits, two to a word. The first glyph of a
+/// character wins, as in the search it replaces.
+fn direct_table(chars: &[char]) -> [[u32; 4]; 32] {
+    let mut t = [[0u32; 4]; 32];
+    for (i, &c) in chars.iter().take(MAX_LETTERS).enumerate() {
+        let code = c as usize;
+        let (word, shift) = (code / 2, 16 * (code % 2));
+        if code < 256 && (t[word / 4][word % 4] >> shift) & 0xffff == 0 {
+            t[word / 4][word % 4] |= (i as u32 + 1) << shift;
+        }
+    }
+    t
+}
+
+/// What the shader finds for `c` in a [`direct_table`].
+#[cfg(test)]
+fn direct_lookup(t: &[[u32; 4]; 32], c: char) -> Option<u32> {
+    let code = c as usize;
+    if code >= 256 {
+        return None;
+    }
+    let word = code / 2;
+    let k = (t[word / 4][word % 4] >> (16 * (code % 2))) & 0xffff;
+    (k > 0).then(|| k - 1)
 }
 
 pub struct LettersPass {
@@ -152,6 +182,7 @@ impl LettersPass {
             grid: [cols as f32, rows as f32, size.0 as f32, size.1 as f32],
             chars: [[u32::MAX; 4]; MAX_LETTERS / 4],
             info: [first, chars.len().min(MAX_LETTERS) as u32, 0, 0],
+            direct: direct_table(chars),
         };
         for (i, &c) in chars.iter().take(MAX_LETTERS).enumerate() {
             p.chars[i / 4][i % 4] = c as u32;
@@ -184,5 +215,23 @@ impl LettersPass {
         pass.set_bind_group(1, glyphs, &[]);
         pass.set_vertex_buffer(0, cells.slice(..(n as u64 * std::mem::size_of::<CellOut>() as u64)));
         pass.draw(0..6, 0..n);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_direct_table_finds_what_the_search_did() {
+        let chars: Vec<char> = " .:-=+*#%@aAé|a".chars().chain(['→']).collect();
+        let t = direct_table(&chars);
+        for c in (0u8..=255).map(char::from).chain(['→']) {
+            let search = chars.iter().position(|&x| x == c).map(|i| i as u32);
+            let want = if (c as u32) < 256 { search } else { None };
+            assert_eq!(direct_lookup(&t, c), want, "{c:?}");
+        }
+        // A repeated character keeps its first glyph.
+        assert_eq!(direct_lookup(&t, 'a'), Some(10));
     }
 }
