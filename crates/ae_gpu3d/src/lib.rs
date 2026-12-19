@@ -355,6 +355,10 @@ struct DrawCmd {
     painted: bool,
     /// Needs the rich scene shader ([`MaterialRaw::rich`]).
     rich: bool,
+    /// How near the camera its nearest instance comes (its bounding
+    /// sphere; seen from inside, its far wall): the main passes draw near
+    /// to far.
+    near: f32,
 }
 
 /// Which draws a main pass issues.
@@ -1488,10 +1492,15 @@ impl Gpu3D {
         let first = self.instances.len() as u32;
         let letters = material.glyphs.filter(|g| g.mapping == GlyphMapping::Object).map(|g| self.letter_sizer(g.size));
         let (lo, hi) = ((bounds.0 + bounds.1) * 0.5, (bounds.1 - bounds.0).length() * 0.5);
+        let eye = self.camera.position;
+        let mut near = f32::MAX;
         for m in models {
             let n = Mat3::from_mat4(*m).inverse().transpose();
             let c = |v: Vec3| [v.x, v.y, v.z, 0.0];
             let scale = m.x_axis.length().max(m.y_axis.length()).max(m.z_axis.length());
+            // From outside, the nearest point of its bounding sphere; from
+            // inside (the sky around the camera), the nearest of its far wall.
+            near = near.min((m.transform_point3(lo).distance(eye) - hi * scale).abs());
             self.instances.push(InstanceRaw {
                 model: m.to_cols_array_2d(),
                 normal: [c(n.x_axis), c(n.y_axis), c(n.z_axis)],
@@ -1513,12 +1522,19 @@ impl Gpu3D {
             // their own size.
             painted: material.painted || material.glyphs.is_some_and(|g| g.mapping == GlyphMapping::Object),
             rich,
+            near,
         });
         self.cull_scratch = visible;
     }
 
     fn upload_frame(&mut self) {
         let _s = ae_profile::span("gpu3d upload");
+        // Near to far, painted surfaces last (in the letters pass only their
+        // depth, and the ground lies behind most else): what is hidden is
+        // then mostly refused by the depth test before it is shaded. All
+        // opaque, so the order changes no pixel. Lanterns at the fire: the
+        // solids 11.6 → 10.1 ms with the ground last alone.
+        self.draws.sort_unstable_by(|a, b| a.painted.cmp(&b.painted).then(a.near.total_cmp(&b.near)));
         self.upload_sprites_frame();
         if let Some(skin) = &mut self.skin_pass {
             skin.upload(&self.device, &self.queue);

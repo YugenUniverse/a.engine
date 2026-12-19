@@ -271,6 +271,17 @@ impl Meadow {
             rng: Rng::new(99),
             t: 0.0,
         }
+        .still()
+    }
+
+    /// `MEADOW_STILL=<seconds>`: time stopped there, at full resolution
+    /// and detail, so two renders (`AE_SNAPSHOT`) can be compared.
+    fn still(mut self) -> Self {
+        if let Some(t) = std::env::var("MEADOW_STILL").ok().and_then(|v| v.parse().ok()) {
+            let full = SCALES.iter().position(|&s| s == 1.0);
+            (self.t, self.paused, self.scale) = (t, true, full);
+        }
+        self
     }
 }
 

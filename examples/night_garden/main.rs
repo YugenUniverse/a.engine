@@ -4011,6 +4011,70 @@ mod tests {
         img.save_png(&format!("{dir}/ng_shot.png")).unwrap();
     }
 
+    /// Frame time headless at 1080p, at full resolution, every lantern lit:
+    /// `fire` circles the ruin's fire up close (letters fill the screen),
+    /// `iso` the isometric view over the garden (`AE_BENCH_ONLY` picks one):
+    /// `cargo test --release --example night_garden frame_time -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn frame_time() {
+        let only = std::env::var("AE_BENCH_ONLY").unwrap_or_default();
+        for name in ["fire", "iso"] {
+            if !only.is_empty() && !name.contains(only.as_str()) {
+                continue;
+            }
+            let ctx = match aengine::render::gpu::headless_context() {
+                Ok(c) => c,
+                Err(e) => return eprintln!("skipping Lanterns benchmark: {e}"),
+            };
+            eprintln!("on {}", ctx.adapter);
+            let mut g = Garden::new();
+            g.scene = Some(Scene::new(Gpu3D::with_context(&ctx).unwrap(), &g.land, g.models()).unwrap());
+            for _ in 0..30 {
+                g.advance(1.0 / 60.0, Vec3::ZERO);
+            }
+            (g.lit, g.scale, g.paused, g.lift, g.trail) = ([1.0; 4], Some(0), true, 0.0, false);
+            let fire = g.land.ground(RUIN.x, RUIN.y);
+            g.camera.orbit.target = fire + Vec3::Y * 0.6;
+            g.camera.orbit.pitch = -0.2;
+            g.camera.clear = f32::INFINITY;
+            if name == "iso" {
+                g.view = View::Isometric;
+                g.iso.goal_height = 14.0;
+                g.iso.track(g.figure.pos);
+                g.iso.snap();
+            }
+            let view = Rect::new(0, 0, 240, 68);
+            let frames = 300;
+            let mut start = std::time::Instant::now();
+            aengine::profile::set_enabled(true);
+            for f in 0..frames + 10 {
+                if f == 10 {
+                    g.scene.as_ref().unwrap().r.wait();
+                    g.scene.as_mut().unwrap().r.flush_timings();
+                    aengine::profile::clear();
+                    start = std::time::Instant::now();
+                }
+                aengine::profile::frame();
+                g.t += 1.0 / 60.0;
+                // Round the fire, in close and back out.
+                g.camera.orbit.yaw = f as f32 * 0.02;
+                g.camera.orbit.distance = 4.0 + 2.0 * (f as f32 * 0.03).sin();
+                let _ = g.render(&mut Grid::new(view.w, view.h), view, (1920, 1080));
+                if f == frames + 9 {
+                    eprintln!("  last frame: {:?}", g.scene.as_ref().unwrap().r.stats);
+                }
+            }
+            g.scene.as_ref().unwrap().r.wait();
+            let ms = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+            g.scene.as_mut().unwrap().r.flush_timings();
+            aengine::profile::frame();
+            let report = aengine::profile::report(frames + 1);
+            aengine::profile::set_enabled(false);
+            eprintln!("{name:<5} {ms:5.1} ms ({:3.0} fps)\n  {}", 1000.0 / ms, report.gpu_line());
+        }
+    }
+
     /// Letters in motion: how much of the picture changes from frame to
     /// frame in letters, against the painted look in the same motion (what
     /// the motion itself changes): standing, a slow pan, walking with the
