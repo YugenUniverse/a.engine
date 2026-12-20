@@ -1166,3 +1166,63 @@ The second pass is complete for every crate, the tools, the examples and the bui
 - **New:** 5 bugs found and fixed, plus 6 risks and cleanups.
 - **Open:** none. The 6 risks found here were fixed after the pass, above.
 - **Platforms:** the examples run on Linux, on Windows (under Wine) and the 2D ones in the browser. The one condition not met here is macOS, which is only type-checked.
+
+## The third pass (2026-12-20)
+
+**What was read.** Everything changed after the second pass (`27dbc4c`), about 8.7k lines added and 5.5k removed across 48 files. Read whole:
+- CI and its failure reporter;
+- `ae_render`: `PostFx::fade`, `GridLayer`, the surface format, `headless_instance`;
+- `ae_app`: scripted input (`Script`) and `AE_FIXED_STEP`;
+- `ae_asset`: the folk APIs (`posed_meshes`, `hide_under`, `stand_on`, `wear`, `add_animations_from`) and `stride` over every skinned mesh;
+- `ae_raster`: `Mesh::lods`;
+- `ae_gpu3d`:
+  - the sprite budget with particles in it;
+  - one lighting dispatch per field;
+  - `cover_texture`;
+  - `DynamicScale`'s detail stage;
+  - the fine letters' direct glyph table;
+  - levels of detail in the draws;
+- `ae_world`: `SpriteBudgetRes`;
+- `ae_cli`: `toml_path`, `pack --name`.
+
+The splits (`ae_gpu3d`, Lanterns) were checked for moved code: each item's doc before and after the split, and Lanterns' snapshots, compared.
+
+### Bugs (fixed)
+
+1. **`Model::wear` dropped a piece's rigid parts at the model's feet** (ae_asset). Every mesh node of the piece became a root with no transform. That is right for a skinned mesh, which its joints place. A rigid one, though (a helmet on the head bone, a buckle), lost both its bone and its place. It now hangs on the model's node named like its parent, where it sat on it; with no such node, it stays where it stood in the piece.
+   - Test: `rigid_parts_are_worn_on_their_bones`. Before the fix it would fail: the helmet was at the origin, not on the head, and didn't follow the head when posed.
+   - Lanterns' folk are all skinned, so the game looks the same.
+
+### Cleanups (fixed)
+
+- **ae_gpu3d:** the fine letters' "ASCII art in front covers the letters" check (`front.a < -1e8` in `letters.wgsl`) could never be true. Its `front` is the sprites pass: sprites and painted surfaces, all at positive depths. Occluder depths are written only in the letters' own solid pass, and art in front is in the grid, drawn over this layer anyway. Removed. A Lanterns frame is pixel-identical before and after.
+- **Docs on the wrong item:** five doc comments were left above another item when earlier edits moved or removed theirs, so one item had two subjects:
+  - the trail, the physics world and the hero (Lanterns);
+  - a removed node-turning helper (`folk.rs`);
+  - an older line on `model_viewer`'s `placement`.
+
+  Each is back on its item, or gone with it. They predate the split.
+
+### Checked and fine
+
+- **Indices from files:** `hide_under`, `Surface`, `posed_meshes` and `lods` index vertices by a mesh's indices; the glTF loader rejects out-of-range indices.
+- **Clip order:** `folk` lays the clips out in `humanoid::clips`' order. TURN and LOOK, which the pack lacks, play walking and idle.
+- **Scripted input:**
+  - taps release a frame later only where the backend reports releases;
+  - `-` alone is the minus key;
+  - shots are numbered per frame;
+  - a headless backend plays the script itself, so nothing is pressed twice.
+- **`PostFx::fade`:** with every other effect off, a fade still keeps the post pass running (`is_none` compares the whole struct).
+- **The direct glyph table:** it gives what the search gave, for every character under 256 and for one above (`the_direct_table_finds_what_the_search_did`).
+- **The sprite budget:** the draws send what the plan counted, fields and particles together (`particles_share_the_budget_and_draw_what_was_planned`).
+- **Panicking calls:** each new `unwrap` and `expect` outside tests is an invariant (targets made by `fit`, a layer made just above).
+
+### Runs
+
+- `cargo test --workspace`: 535 passed, 0 failed (8 ignored). Lanterns: 23 passed (3 ignored: benchmarks and snapshots).
+- Clippy, native and for the web build: clean. `cargo doc` with `-D warnings`: clean. Format: clean, `ae_gpu3d/src/lib.rs` aside (laid out by hand).
+- Lanterns played through by script in the window for the new GIF and trailer.
+
+### In sum
+
+1 bug and 2 cleanups found, all fixed. No open bug or risk.

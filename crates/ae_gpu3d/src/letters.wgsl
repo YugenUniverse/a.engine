@@ -80,11 +80,10 @@ fn fs(i: VsOut) -> @location(0) vec4<f32> {
     let uv = (i.pos.xy - u.place.xy) / u.place.zw;
     let front = textureSampleLevel(front_tex, front_samp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
     let f = front.rgb;
-    // Bright light in front (fire, sparks) covers the letters; so does ASCII
-    // art drawn in front (its occluder depth is marked past 1e8, see
-    // `fs_occluder`): art hides what is behind it where it is drawn.
-    var cover = smoothstep(0.05, 0.35, max(max(f.r, f.g), f.b));
-    if (front.a < -1e8) { cover = 1.0; }
+    // Bright light in front (fire, sparks) covers the letters. (`front` is
+    // the sprites pass: sprites and painted surfaces, all at positive
+    // depths. ASCII art in front is in the grid, drawn over this layer.)
+    let cover = smoothstep(0.05, 0.35, max(max(f.r, f.g), f.b));
     var ink = 0.0;
     if (i.layer >= 0) {
         ink = textureSample(glyph_tex, glyph_samp, i.uv, i.layer).r;

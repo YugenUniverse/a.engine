@@ -124,8 +124,6 @@ const ALERT_RANGE: f32 = 10.0;
 /// The body's clips (the order `folk` puts them in).
 const IDLE_CLIP: usize = 0;
 const WALK: usize = 1;
-/// The trail (xz): up from the meadow, in through the gap, round the fire,
-/// out and back down.
 /// A signpost beside the trail's first bend, facing back down to the meadow.
 const SIGN: Vec2 = Vec2::new(7.2, 2.7);
 const SIGN_BOARD: [&str; 4] = ["╔══════════════╗", "║  old ruin  ↑ ║", "║  meadow    ↓ ║", "╚══════════════╝"];
@@ -152,6 +150,8 @@ fn art(rows: &[&str], fg: Rgba, bg: Rgba, eyes: Option<(char, Rgba)>) -> Grid {
     g
 }
 
+/// The trail (xz): up from the meadow, in through the gap, round the fire,
+/// out and back down.
 const TRAIL: [Vec2; 13] = [
     Vec2::new(4.0, 8.0),
     Vec2::new(6.0, 3.0),
@@ -179,9 +179,6 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// The physics world: the hill, the ruin's solid stones (pillars,
-/// lintels, the fallen pillar, the paving), the fire and the signpost as
-/// fixed scenery, the rubble as loose blocks, and the walker.
 /// Where the fox waits by the fire (from the fire).
 const FOX_SPOT: Vec3 = Vec3::new(0.95, 0.0, 0.7);
 /// Further than this from where it's going the fox runs (m).
@@ -320,7 +317,6 @@ struct Keeper {
     rest: f32,
 }
 
-/// The figure in a fight.
 /// The ending card (see `Garden::fade`): seconds up, and seconds since it
 /// began to fade out.
 struct Card {
@@ -328,6 +324,7 @@ struct Card {
     out: Option<f32>,
 }
 
+/// The figure in a fight.
 struct Hero {
     hp: i32,
     /// Seconds into a swing of the lantern, and whether it has landed.

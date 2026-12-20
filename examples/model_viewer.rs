@@ -282,7 +282,6 @@ impl Viewer {
         }
     }
 
-    /// Where the model stands and which way it faces.
     /// Where fox `k` stands and which way it faces: the leader on the
     /// path, the rest behind it in three lanes.
     fn placement(&self, k: usize) -> (Vec3, Vec3) {

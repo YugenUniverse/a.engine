@@ -420,10 +420,13 @@ impl Model {
     /// the same bone names): its meshes, materials and textures join this
     /// model's, bending with this model's bones of the same names, so one
     /// pose moves both. Bones the piece has and this model lacks hold it
-    /// to the first node. Returns how many meshes came over.
+    /// to the first node. A rigid (unskinned) part of the piece, a helmet
+    /// on the head bone, rides on this model's node named like its parent,
+    /// where it sat on it; with no such node it stays where it stood in
+    /// the piece. Returns how many meshes came over.
     pub fn wear(&mut self, piece: &Model) -> usize {
-        let by_name: std::collections::HashMap<&str, usize> =
-            self.nodes.iter().enumerate().map(|(i, n)| (n.name.as_str(), i)).collect();
+        let by_name: std::collections::HashMap<String, usize> =
+            self.nodes.iter().enumerate().map(|(i, n)| (n.name.clone(), i)).collect();
         let (tex0, mat0, mesh0, skin0) =
             (self.textures.len(), self.materials.len(), self.meshes.len(), self.skins.len());
         self.textures.extend(piece.textures.iter().cloned());
@@ -453,14 +456,34 @@ impl Model {
             })
             .collect();
         self.skins.extend(skins);
+        let piece_world = piece.world_transforms();
         let mut added = 0;
-        for n in piece.nodes.iter().filter(|n| n.mesh.is_some()) {
-            self.roots.push(self.nodes.len());
+        for (i, n) in piece.nodes.iter().enumerate().filter(|(_, n)| n.mesh.is_some()) {
+            // A skinned mesh goes where its joints put it: its node's place
+            // doesn't count. A rigid one keeps its place on its parent.
+            let on = match n.skin {
+                Some(_) => None,
+                None => n.parent.and_then(|p| by_name.get(piece.nodes.get(p)?.name.as_str()).copied()),
+            };
+            let transform = match (n.skin, on) {
+                (Some(_), _) => Transform::default(),
+                (None, Some(_)) => n.transform,
+                (None, None) => {
+                    let (scale, rotation, translation) =
+                        piece_world.get(i).copied().unwrap_or(Mat4::IDENTITY).to_scale_rotation_translation();
+                    Transform { translation, rotation, scale }
+                }
+            };
+            let at = self.nodes.len();
+            match on {
+                Some(p) => self.nodes[p].children.push(at),
+                None => self.roots.push(at),
+            }
             self.nodes.push(Node {
                 name: n.name.clone(),
-                parent: None,
+                parent: on,
                 children: Vec::new(),
-                transform: Transform::default(),
+                transform,
                 mesh: n.mesh.map(|m| m + mesh0),
                 skin: n.skin.map(|s| s + skin0),
             });
@@ -900,6 +923,47 @@ mod tests {
         assert!(st.ground.abs() < 0.03, "{st:?}");
         // (The clothes' legs swing with the body's walk.)
         assert!((low(&a) - low(&b)).abs() > 1.0, "{} {}", low(&a), low(&b));
+    }
+
+    /// A rigid piece rides on the bone named like its parent; one on no
+    /// bone stays where it stood.
+    #[test]
+    fn rigid_parts_are_worn_on_their_bones() {
+        let node = |name: &str, parent: Option<usize>, children: Vec<usize>, y: f32, mesh: Option<usize>| Node {
+            name: name.into(),
+            parent,
+            children,
+            transform: Transform { translation: Vec3::new(0.0, y, 0.0), ..Default::default() },
+            mesh,
+            skin: None,
+        };
+        let mut body = Model {
+            nodes: vec![node("hips", None, vec![1], 1.0, None), node("head", Some(0), vec![], 0.6, None)],
+            roots: vec![0],
+            ..Default::default()
+        };
+        let piece = Model {
+            meshes: vec![ModelMesh::default(), ModelMesh::default()],
+            nodes: vec![
+                // The piece's own head stands lower (another body): the
+                // helmet keeps its place on it, 0.1 over the joint.
+                node("head", None, vec![1], 1.2, None),
+                node("helmet", Some(0), vec![], 0.1, Some(0)),
+                node("crate", None, vec![], 0.3, Some(1)),
+            ],
+            roots: vec![0, 2],
+            ..Default::default()
+        };
+        assert_eq!(body.wear(&piece), 2);
+        let world = body.world_transforms();
+        let at = |name: &str| world[body.node(name).unwrap()].transform_point3(Vec3::ZERO);
+        assert!(at("helmet").abs_diff_eq(Vec3::new(0.0, 1.7, 0.0), 1e-5), "{}", at("helmet"));
+        assert!(at("crate").abs_diff_eq(Vec3::new(0.0, 0.3, 0.0), 1e-5), "{}", at("crate"));
+        // Posed, the helmet follows the head.
+        let mut pose = crate::Pose::rest(&body);
+        pose.locals[body.node("head").unwrap()].translation.x = 0.5;
+        let posed = pose.world(&body)[body.node("helmet").unwrap()].transform_point3(Vec3::ZERO);
+        assert!(posed.abs_diff_eq(Vec3::new(0.5, 1.7, 0.0), 1e-5), "{posed}");
     }
 
     #[test]

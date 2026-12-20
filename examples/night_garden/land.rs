@@ -109,6 +109,9 @@ pub(crate) struct World3 {
     pub(crate) posts: Vec<Entity>,
 }
 
+/// The physics world: the hill, the ruin's solid stones (pillars,
+/// lintels, the fallen pillar, the paving), the fire and the signpost as
+/// fixed scenery, the rubble as loose blocks, and the walker.
 pub(crate) fn build_world(land: &Heightmap, start: Vec3) -> World3 {
     let mut sim = Sim::new();
     add_physics(&mut sim);

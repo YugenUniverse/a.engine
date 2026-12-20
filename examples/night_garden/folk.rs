@@ -3,7 +3,6 @@
 
 use super::*;
 
-/// Turn node `i` by `q` in model space (about its own joint).
 /// A recolouring of a texture's colours (`folk`).
 pub(crate) type Dye = fn(Vec3) -> Vec3;
 

@@ -896,6 +896,9 @@ Plan:
       - `ae pack` writes the `.zip` itself;
       - `Store` keeps saves and settings in the browser's local storage;
       - mods load from the page's files.
+  - [x] **Third pass (2026-12-20)**, over what came after the second: CI, the sprite budget and particles in it, the grass lit per field, the direct glyph table, scripted input and `AE_FIXED_STEP`, `PostFx::fade` and `GridLayer`, the folk APIs (`wear`, `stand_on`, `hide_under`, `add_animations_from`, `posed_meshes`), levels of detail, and the module splits. Recorded in `REVIEW.md`.
+    - **Fixed:** `Model::wear` put a piece's rigid (unskinned) parts at the model's feet; they now ride on the bone named like their parent (test `rigid_parts_are_worn_on_their_bones`). The fine letters' dead "art in front" check is gone. Five doc comments left on the wrong item by earlier edits are back on theirs.
+    - **Runs:** 535 tests pass; clippy (native and web), docs and format clean; Lanterns' frame pixel-identical before and after.
 
 **M13: Beyond** (pick by need after the slice ships)
 - Rendering: screen-space ambient occlusion, volumetric light and god rays expressed in glyphs, water with reflections, GPU particles (fireflies, rain, embers by the thousand), glyph transitions (dissolve, scramble, typewriter).
