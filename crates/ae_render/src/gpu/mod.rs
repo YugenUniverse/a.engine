@@ -94,13 +94,21 @@ pub struct PostFx {
     pub curvature: f32,
     /// Darken the corners, 0..=1.
     pub vignette: f32,
+    /// Darken everything toward black, 0..=1 (fades in and out: the whole
+    /// picture, the backdrop and 3D too).
+    pub fade: f32,
 }
 
 impl PostFx {
     /// No effect at all.
-    pub const NONE: PostFx = PostFx { scanlines: 0.0, curvature: 0.0, vignette: 0.0 };
+    pub const NONE: PostFx = PostFx { scanlines: 0.0, curvature: 0.0, vignette: 0.0, fade: 0.0 };
     /// A tasteful CRT look.
-    pub const CRT: PostFx = PostFx { scanlines: 0.5, curvature: 0.35, vignette: 0.6 };
+    pub const CRT: PostFx = PostFx { scanlines: 0.5, curvature: 0.35, vignette: 0.6, fade: 0.0 };
+
+    /// These effects, faded `fade` of the way to black.
+    pub fn faded(self, fade: f32) -> PostFx {
+        PostFx { fade: fade.clamp(0.0, 1.0), ..self }
+    }
 
     /// Whether every effect is off (the pass is skipped).
     pub fn is_none(&self) -> bool {
@@ -492,7 +500,7 @@ impl GpuRenderer {
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         let post = PostUniform {
             fx: [fx.scanlines, fx.curvature, fx.vignette, time],
-            src: [size.0 as f32, size.1 as f32, if self.target_srgb { 1.0 } else { 0.0 }, 0.0],
+            src: [size.0 as f32, size.1 as f32, if self.target_srgb { 1.0 } else { 0.0 }, fx.fade],
         };
         queue.write_buffer(&self.post_uniform, 0, bytemuck::bytes_of(&post));
         self.ensure_offscreen(device, size);
@@ -669,6 +677,47 @@ pub fn render_offscreen_on(
     r.render(device, queue, &mut enc, grid, &view, vp, fx, 0.0);
     queue.submit([enc.finish()]);
     read_texture(device, queue, &target)
+}
+
+/// A grid drawn with a font of its own into a [`Layer`], on the GPU (no
+/// read back): text or art finer (or coarser) than the window's cells,
+/// shown under the grid (`ae_app`'s `Ctx::set_backdrop`: a title scene, a
+/// dense map, small print). The window's cells with a transparent
+/// background let it through.
+pub struct GridLayer {
+    renderer: GpuRenderer,
+    target: Option<(wgpu::Texture, Layer)>,
+}
+
+impl GridLayer {
+    /// A grid layer drawing in `font`.
+    pub fn new(gpu: &GpuContext, font: &FontSpec) -> Result<Self, String> {
+        let atlas = Atlas::new(font.load().map_err(|e| e.to_string())?);
+        Ok(Self { renderer: GpuRenderer::new(&gpu.device, Layer::FORMAT, atlas), target: None })
+    }
+
+    /// Its font's cell in pixels.
+    pub fn cell_px(&self) -> (u32, u32) {
+        self.renderer.cell_size()
+    }
+
+    /// Draw `grid` into the layer, one pixel per pixel of its font, and
+    /// return it (a backdrop is stretched over the window's grid: give it
+    /// a grid of a whole number of cells per window cell for them to line
+    /// up). Submits its own commands.
+    pub fn draw(&mut self, gpu: &GpuContext, grid: &Grid) -> Layer {
+        let px = self.renderer.grid_px(grid);
+        let px = (px.0.max(1), px.1.max(1));
+        if self.target.as_ref().is_none_or(|(_, l)| l.size != px) {
+            self.target = Some(Layer::create(&gpu.device, px));
+        }
+        let (_, layer) = self.target.as_ref().expect("made above");
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        let vp = Viewport { x: 0.0, y: 0.0, w: px.0 as f32, h: px.1 as f32 };
+        self.renderer.render(&gpu.device, &gpu.queue, &mut enc, grid, &layer.view, vp, PostFx::default(), 0.0);
+        gpu.queue.submit([enc.finish()]);
+        layer.clone()
+    }
 }
 
 /// Read an RGBA8 texture (made with `COPY_SRC`) back to the CPU. Waits

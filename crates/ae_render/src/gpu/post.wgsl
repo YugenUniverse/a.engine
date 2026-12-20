@@ -3,7 +3,7 @@
 
 struct Post {
     fx: vec4<f32>,    // x = scanlines, y = curvature, z = vignette, w = time
-    src: vec4<f32>,   // xy = source size in pixels, z = 1 if the target is sRGB
+    src: vec4<f32>,   // xy = source size in pixels, z = 1 if the target is sRGB, w = fade
 };
 
 @group(0) @binding(0) var<uniform> p: Post;
@@ -59,6 +59,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         let d = uv - 0.5;
         color = color * mix(1.0, clamp(1.0 - dot(d, d) * 2.2, 0.0, 1.0), vig);
     }
+    color = color * (1.0 - p.src.w);
     if (p.src.z > 0.5) {
         color = to_linear(color);
     }

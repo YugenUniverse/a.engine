@@ -48,8 +48,9 @@ pub use ae_render::{GpuContext, Layer};
 /// Overrides, so any game can be switched without code changes:
 /// - `--gpu` / `--term` on the command line, or `AE_BACKEND=gpu|term`;
 /// - `AE_HEADLESS=N`: run N frames without output and print the last one
-///   as text (add `AE_SNAPSHOT=out.png` to also save it as an image, and
-///   `AE_KEYS="5:Right 9:a 12:Enter"` to press keys on given frames).
+///   as text (add `AE_SNAPSHOT=out.png` to also save it as an image);
+/// - `AE_KEYS="5:Right 9:a 12:Enter"`: press keys on given frames, in any
+///   backend (see [`Script`]: held keys, screenshots on the way).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BackendKind {
     /// GPU window when a display is available, else the terminal.
@@ -438,35 +439,100 @@ fn fold(key: Key) -> Key {
     }
 }
 
-/// Feed `AE_KEYS="frame:key ..."` presses to a headless run (scripted tests).
-/// Keys: a single character, or Up Down Left Right Enter Esc Space Tab F1..F12.
+/// Scripted input, `AE_KEYS="frame:item ..."`: for tests, demos and
+/// recorded play-throughs, in any backend. An item is
+/// - `key`: pressed on that frame (and released on the next, where the
+///   backend reports releases);
+/// - `+key` / `-key`: pressed and held / released (walking);
+/// - `shot`: the frame saved as an image, at `AE_SNAPSHOT`'s path with
+///   the frame's number added (`out.png` → `out-0120.png`; windows only).
+///
+/// Keys: a single character, or Up Down Left Right Enter Esc Space Tab
+/// F1..F12.
+#[derive(Clone, Debug, Default)]
+pub struct Script {
+    /// Events and the frame each comes on.
+    pub events: Vec<(usize, Event)>,
+    /// Frames to save.
+    pub shots: Vec<usize>,
+}
+
+impl Script {
+    /// Read a script (`releases`: whether the backend reports key
+    /// releases, so a tap ends a frame later).
+    pub fn parse(spec: &str, releases: bool) -> Script {
+        let mut s = Script::default();
+        for item in spec.split_whitespace() {
+            let Some((frame, name)) = item.split_once(':') else {
+                continue;
+            };
+            let Ok(frame) = frame.parse::<usize>() else { continue };
+            if name == "shot" {
+                s.shots.push(frame);
+                continue;
+            }
+            let (hold, name) = match name.strip_prefix('+').or(name.strip_prefix('-').filter(|n| !n.is_empty())) {
+                Some(rest) => (Some(name.starts_with('+')), rest),
+                None => (None, name),
+            };
+            let Some(key) = key_named(name) else { continue };
+            match hold {
+                Some(true) => s.events.push((frame, Event::press(key))),
+                Some(false) => s.events.push((frame, Event::release(key))),
+                None => {
+                    s.events.push((frame, Event::press(key)));
+                    if releases {
+                        s.events.push((frame + 1, Event::release(key)));
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    /// The events due on `frame`, into `out`.
+    pub fn due(&self, frame: usize, out: &mut Vec<Event>) {
+        out.extend(self.events.iter().filter(|(at, _)| *at == frame).map(|(_, e)| e.clone()));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.events.is_empty() && self.shots.is_empty()
+    }
+}
+
+/// `out.png` with frame 120 → `out-0120.png`.
+fn numbered(path: &str, frame: usize) -> String {
+    match path.rsplit_once('.') {
+        Some((stem, ext)) if !ext.contains('/') => format!("{stem}-{frame:04}.{ext}"),
+        _ => format!("{path}-{frame:04}"),
+    }
+}
+
+/// Feed `AE_KEYS` presses to a headless run (scripted tests).
 #[cfg(not(target_arch = "wasm32"))]
 fn scripted_keys(mut h: Headless) -> Headless {
     let Some(spec) = env("AE_KEYS") else { return h };
-    for item in spec.split_whitespace() {
-        let Some((frame, name)) = item.split_once(':') else {
-            continue;
-        };
-        let Ok(frame) = frame.parse() else { continue };
-        let key = match name {
-            "Up" => Key::Up,
-            "Down" => Key::Down,
-            "Left" => Key::Left,
-            "Right" => Key::Right,
-            "Enter" => Key::Enter,
-            "Esc" => Key::Escape,
-            "Space" => Key::Char(' '),
-            "Tab" => Key::Tab,
-            f if f.len() > 1 && f.starts_with('F') => match f[1..].parse() {
-                Ok(n) => Key::F(n),
-                Err(_) => continue,
-            },
-            c if c.chars().count() == 1 => Key::Char(c.chars().next().unwrap()),
-            _ => continue,
-        };
-        h = h.with_event(frame, Event::press(key));
+    for (frame, e) in Script::parse(&spec, false).events {
+        h = h.with_event(frame as u32, e);
     }
     h
+}
+
+/// A key by its name in a script.
+fn key_named(name: &str) -> Option<Key> {
+    Some(match name {
+        "Up" => Key::Up,
+        "Down" => Key::Down,
+        "Left" => Key::Left,
+        "Right" => Key::Right,
+        "Enter" => Key::Enter,
+        "Esc" => Key::Escape,
+        "Space" => Key::Char(' '),
+        "Tab" => Key::Tab,
+        f if f.len() > 1 && f.starts_with('F') => Key::F(f[1..].parse().ok()?),
+        c if c.chars().count() == 1 => Key::Char(c.chars().next()?),
+        _ => return None,
+    })
 }
 
 fn env(key: &str) -> Option<String> {
@@ -597,7 +663,12 @@ pub fn run<G: Game + 'static>(mut config: Config, game: G) -> io::Result<()> {
     #[cfg(windows)]
     console(kind);
     let mut backend = make_backend(&config, kind)?;
-    let last = run_with(&config, game, backend.as_mut())?;
+    // (A headless backend plays the script itself.)
+    let script = match (kind, env("AE_KEYS")) {
+        (BackendKind::Headless(_), _) | (_, None) => Script::default(),
+        (_, Some(spec)) => Script::parse(&spec, backend.supports_key_release()),
+    };
+    let last = run_scripted(&config, game, backend.as_mut(), &script)?;
     // A window shows its own picture (with the 3D backdrop).
     let shot = env("AE_SNAPSHOT").and_then(|path| Some((path, backend.screenshot(&last)?)));
     drop(backend); // closes the window / restores the terminal before printing
@@ -623,9 +694,15 @@ pub fn run<G: Game + 'static>(mut config: Config, game: G) -> io::Result<()> {
 /// and the heap. `AE_PROFILE=1` starts with it shown and prints the last
 /// frames summed up when the run ends.
 pub fn run_with<G: Game>(config: &Config, game: G, backend: &mut dyn Backend) -> io::Result<Grid> {
+    run_scripted(config, game, backend, &Script::default())
+}
+
+/// [`run_with`], playing `script` as it goes.
+pub fn run_scripted<G: Game>(config: &Config, game: G, backend: &mut dyn Backend, script: &Script) -> io::Result<Grid> {
     let mut runner = Runner::new(config.clone(), game, backend);
     let mut events = Vec::new();
     let mut next_frame = Instant::now();
+    let mut frame = 0;
     loop {
         ae_profile::frame();
         // Collect input until the next frame is due: a steady frame rate.
@@ -635,9 +712,21 @@ pub fn run_with<G: Game>(config: &Config, game: G, backend: &mut dyn Backend) ->
         if now > next_frame + runner.frame_time {
             next_frame = now; // fell behind (debugger, slow frame): don't try to catch up
         }
+        if !script.is_empty() {
+            script.due(frame, &mut events);
+        }
         if !runner.step(backend, &mut events)? {
             break;
         }
+        if script.shots.contains(&frame)
+            && let Some(path) = env("AE_SNAPSHOT")
+            && let Some(img) = backend.screenshot(&runner.screen)
+        {
+            let path = numbered(&path, frame);
+            img.map_err(io::Error::other)?.save_png(&path).map_err(io::Error::other)?;
+            eprintln!("a.engine: saved {path}");
+        }
+        frame += 1;
     }
     Ok(runner.finish())
 }
@@ -775,6 +864,24 @@ impl<G: Game> Runner<G> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_script_taps_holds_and_shoots() {
+        let s = Script::parse("2:Right 5:+w 9:-w 9:shot 12:F3 x:y", true);
+        let at = |f: usize| s.events.iter().filter(|(a, _)| *a == f).map(|(_, e)| e.clone()).collect::<Vec<_>>();
+        assert_eq!(at(2), [Event::press(Key::Right)]);
+        assert_eq!(at(3), [Event::release(Key::Right)], "a tap ends a frame later");
+        assert_eq!(at(5), [Event::press(Key::Char('w'))]);
+        assert!(at(6).is_empty(), "held");
+        assert_eq!(at(9), [Event::release(Key::Char('w'))]);
+        assert_eq!(at(12), [Event::press(Key::F(3))]);
+        assert_eq!(s.shots, [9]);
+        // Without releases, a tap is a press alone; `-` is the key minus.
+        let s = Script::parse("2:Right 3:-", false);
+        assert_eq!(s.events, [(2, Event::press(Key::Right)), (3, Event::press(Key::Char('-')))]);
+        assert_eq!(numbered("out/a.png", 120), "out/a-0120.png");
+        assert_eq!(numbered("shot", 7), "shot-0007");
+    }
     use ae_core::{Rgba, pt};
 
     struct Mover {

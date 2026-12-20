@@ -42,6 +42,7 @@
 
 mod screens;
 mod sound;
+mod title;
 mod wolf;
 
 use std::f32::consts::{PI, TAU};
@@ -95,6 +96,14 @@ const SCALES: [f32; 3] = [1.0, 0.75, 0.5];
 /// Camera distance of the wide, mid and close shots.
 const SHOTS: [f32; 3] = [30.0, 8.5, 2.4];
 const WALK_SPEED: f32 = 1.2;
+/// The ending: seconds the camera takes to swing out over the meadow
+/// before the first lantern lights, and to linger once the last is lit.
+const SHOW_LEAD: f32 = 2.0;
+const SHOW_TAIL: f32 = 2.5;
+/// When, in the dip to black that starts it, the ending cuts to the meadow.
+const SHOW_CUT: f32 = 0.6;
+/// The ending card: seconds it stays up unless a key is pressed.
+const CARD_HOLD: f32 = 14.0;
 /// With the wolf near, the figure hurries (runs).
 const ALERT_SPEED: f32 = 2.6;
 const ALERT_RANGE: f32 = 10.0;
@@ -144,6 +153,12 @@ const TRAIL: [Vec2; 13] = [
     Vec2::new(-5.0, 3.0),
     Vec2::new(-1.0, 9.0),
 ];
+
+/// A lantern catching: brighter (up to 4×) while it lights (`lit` 0..1),
+/// settling to 1 once lit.
+fn flare(lit: f32) -> f32 {
+    if lit < 1.0 { 1.0 + 3.0 * (lit * PI).sin() } else { 1.0 }
+}
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
@@ -695,6 +710,13 @@ struct Keeper {
 }
 
 /// The figure in a fight.
+/// The ending card (see `Garden::fade`): seconds up, and seconds since it
+/// began to fade out.
+struct Card {
+    t: f32,
+    out: Option<f32>,
+}
+
 struct Hero {
     hp: i32,
     /// Seconds into a swing of the lantern, and whether it has landed.
@@ -1296,6 +1318,25 @@ struct Garden {
     /// a swing takes it back). Off at the start: it stands where it's put.
     trail: bool,
     cinematic: bool,
+    /// The renderer's status and the look's switches across the top (F3;
+    /// `NG_DEBUG` starts with it): for working on the game, not playing it.
+    debug: bool,
+    /// Seconds since the start, running while the world is frozen (the
+    /// title's lantern swings on).
+    clock: f32,
+    /// The title's scene, drawn finer than the window's grid (its cell
+    /// size as a key, the layer, its grid), on a GPU.
+    title_layer: Option<(u32, aengine::render::GridLayer, Grid)>,
+    /// How dark the screen still is, fading in (1: black): after the title
+    /// and after waking by the fire. `was_title`: last frame was the title.
+    dark: f32,
+    was_title: bool,
+    /// The ending: seconds since the camera turned to watch the lanterns
+    /// light (`None`: not showing); the camera as it was before.
+    show: Option<f32>,
+    show_from: (f32, f32, f32),
+    /// The ending card over the screen, once the lanterns are lit.
+    card: Option<Card>,
     /// Changing view, the camera eases from the last one drawn (`drawn`,
     /// at game time `drawn_t`) instead of cutting.
     blend: aengine::raster::CameraBlend,
@@ -1351,7 +1392,14 @@ impl Scene {
         let hearth = land.ground(RUIN.x, RUIN.y) + Vec3::Y * 0.08;
         let fire = [
             r.add_particles(&ParticleEmitter::flame(hearth)),
-            r.add_particles(&ParticleEmitter { count: 220, ..ParticleEmitter::embers(hearth + Vec3::Y * 0.3) }),
+            // (Few and small: up close at the fire they drift past the
+            // camera, and large ones turn into big crosses.)
+            r.add_particles(&ParticleEmitter {
+                count: 170,
+                size: (0.05, 0.02),
+                life: (1.2, 3.0),
+                ..ParticleEmitter::embers(hearth + Vec3::Y * 0.3)
+            }),
         ];
         let dust = (0..8).map(|_| r.add_particles(&ParticleEmitter::dust(Vec3::ZERO))).collect();
         let ramp = r.add_glyph_set_weighted(" .:-=+*#%@", 1.5)?;
@@ -1558,6 +1606,14 @@ impl Garden {
             story: screens::Story::new(),
             trail: false,
             cinematic: false,
+            debug: std::env::var_os("NG_DEBUG").is_some(),
+            clock: 0.0,
+            title_layer: None,
+            dark: 0.0,
+            was_title: false,
+            show: None,
+            show_from: (0.0, 0.0, 0.0),
+            card: None,
             blend: Default::default(),
             drawn: None,
             drawn_t: 0.0,
@@ -1701,8 +1757,30 @@ impl Garden {
         let kp = &mut self.keeper;
         stand(&mut kp.player, &kp.model, kp.turn, &mut kp.rest, self.talk.is_some(), dt);
         self.keeper.player.update(&self.keeper.model, dt);
-        // The lanterns, lit one after another once Wren goes down.
-        if self.quest == Quest::Done
+        // The lanterns, lit one after another once Wren has had her say:
+        // the camera turns out over the meadow to watch (`show`), then the
+        // ending card.
+        if self.quest == Quest::Done && self.talk.is_none() && self.show.is_none() && self.lit.iter().any(|&l| l < 1.0)
+        {
+            self.show = Some(0.0);
+            self.show_from = (self.camera.orbit.yaw, self.camera.orbit.pitch, self.camera.goal_distance);
+            self.say_tr("note.lit");
+        }
+        let show = self.show.map(|s| s + dt);
+        self.show = show;
+        if show.is_some_and(|s| s > SHOW_LEAD + 4.0 / 0.8 + SHOW_TAIL) && self.lit == [1.0; 4] && self.card.is_none() {
+            self.card = Some(Card { t: 0.0, out: None });
+        }
+        // Once the card covers the screen, the camera is back behind the
+        // figure as it was (at once: nobody sees it move).
+        if self.show.is_some() && self.card.as_ref().is_some_and(|c| c.t >= 1.0) {
+            self.show = None;
+            (self.camera.orbit.yaw, self.camera.orbit.pitch) = (self.show_from.0, self.show_from.1);
+            self.camera.zoom_to(self.show_from.2);
+            self.camera.track(self.figure.pos, None);
+            self.camera.snap();
+        }
+        if show.is_some_and(|s| s > SHOW_LEAD)
             && let Some(i) = self.lit.iter().position(|&l| l < 1.0)
         {
             if self.lit[i] == 0.0 {
@@ -1804,8 +1882,25 @@ impl Garden {
         // On its own the camera swings behind the figure as it walks; by
         // hand (keys or drag) it stays where it's put.
         let moving = (speed > 0.2).then_some(self.figure.facing);
-        self.camera.turn = if auto && self.drag.is_none() { 0.25 } else { 0.0 };
-        self.camera.track(self.figure.pos, moving);
+        if let Some(s) = self.show {
+            // The ending: over the meadow from the ruin's side, looking down
+            // at the lanterns as they light. Cut to in the dark of a dip to
+            // black (`SHOW_CUT`: a swing would fly through the stones).
+            let mid = POSTS.iter().copied().sum::<Vec2>() / POSTS.len() as f32;
+            let from = (mid - RUIN).normalize();
+            if s >= SHOW_CUT {
+                (self.camera.orbit.yaw, self.camera.orbit.pitch) = (from.x.atan2(-from.y), -0.62);
+                self.camera.turn = 0.0;
+                self.camera.zoom_to(12.0);
+                self.camera.track(self.land.ground(mid.x, mid.y) + Vec3::Y, None);
+                if s - dt < SHOW_CUT {
+                    self.camera.snap();
+                }
+            }
+        } else {
+            self.camera.turn = if auto && self.drag.is_none() { 0.25 } else { 0.0 };
+            self.camera.track(self.figure.pos, moving);
+        }
         self.camera.update(dt);
         // Out of the stone: balls cast from the looked-at point back toward
         // the camera.
@@ -1907,12 +2002,56 @@ impl Garden {
         }
     }
 
+    /// The screen's fades: in from black after the title and after `woke`
+    /// (up by the fire again); down to black while the figure lies downed;
+    /// round the ending card.
+    fn fade(&mut self, ctx: &mut Ctx, woke: bool) {
+        let title = self.story.screens.has(&Screen::Title);
+        if (self.was_title && !title) || woke {
+            self.dark = 1.0;
+        }
+        self.was_title = title;
+        self.dark = (self.dark - ctx.dt().min(0.1) / 1.4).max(0.0);
+        let falling = self.hero.down.map_or(0.0, |d| smoothstep(DOWN * 0.35, DOWN, d));
+        // The ending card: down to black, the card fades in, and out to
+        // black again when it's done (then the meadow fades back in).
+        let mut card = 0.0;
+        if let Some(c) = &mut self.card {
+            c.t += ctx.dt().min(0.1);
+            card = if c.t < 1.0 { c.t } else { (2.0 - c.t).max(0.0) };
+            if c.out.is_none() && c.t > CARD_HOLD {
+                c.out = Some(0.0);
+            }
+            if let Some(o) = &mut c.out {
+                *o += ctx.dt().min(0.1);
+                card = card.max(*o);
+                if *o >= 1.0 {
+                    self.card = None;
+                    self.dark = 1.0;
+                }
+            }
+        }
+        // The ending's dip to black round its cut to the meadow.
+        let dip =
+            self.show.map_or(0.0, |s| if s < SHOW_CUT { s / SHOW_CUT } else { (1.0 - (s - SHOW_CUT) / 0.8).max(0.0) });
+        let k = self.dark.max(falling).max(card).max(dip);
+        // (Eased at both ends.)
+        let fx = ctx.post_fx().faded(k * k * (3.0 - 2.0 * k));
+        if fx != ctx.post_fx() {
+            ctx.set_post_fx(fx);
+        }
+    }
+
     /// Up again by the fire, mended; the wolf back at its den, mended too.
     fn wake(&mut self) {
         self.hero = Hero::new();
         let spot = RUIN + KEEPER_SPOT + Vec2::new(1.1, 0.6);
         let at = self.land.ground(spot.x, spot.y);
         self.teleport(at);
+        // The camera with it at once (in the dark of the fade), not flying
+        // back from where it fell.
+        self.camera.track(at, None);
+        self.camera.snap();
         if let Some(w) = &mut self.wolf {
             self.sim.world.get_mut::<Transform>(w.entity).unwrap().translation = w.den;
             *w = Wolf::new(w.entity, &self.wolf_model, w.den);
@@ -1946,7 +2085,6 @@ impl Garden {
             }
             Deed::Thanks => {
                 self.quest = Quest::Done;
-                self.say_tr("note.lit");
             }
             _ => {}
         }
@@ -2183,8 +2321,11 @@ impl Garden {
 
 impl Game for Garden {
     fn update(&mut self, ctx: &mut Ctx) {
+        self.clock += ctx.dt().min(0.1);
+        let woke = self.hero.down.is_some();
         self.play(ctx);
         self.hear(ctx);
+        self.fade(ctx, woke && self.hero.down.is_none());
     }
 
     fn draw(&mut self, ctx: &Ctx, s: &mut Grid) {
@@ -2208,7 +2349,7 @@ impl Garden {
                     Err(e) => self.error = Some(e),
                 },
                 Some(Err(e)) => self.error = Some(e),
-                None => self.error = Some("night_garden needs the GPU window (run without --term)".into()),
+                None => self.error = Some("Lanterns needs the GPU window (run without --term)".into()),
             }
         }
         // Every frame: reload the shaders if a file changed.
@@ -2229,6 +2370,15 @@ impl Garden {
         }
         // Talking: through the lines and choices.
         if screen {
+        } else if let Some(c) = &mut self.card {
+            // The ending card: a key (once it's up) closes it.
+            if c.out.is_none()
+                && c.t > 2.5
+                && (self.input.pressed(ctx, Act::Talk) || self.input.pressed(ctx, Act::Attack))
+            {
+                c.out = Some(0.0);
+            }
+        } else if self.show.is_some() {
         } else if self.talk.is_some() {
             self.talking(ctx);
         } else {
@@ -2248,6 +2398,9 @@ impl Garden {
                 self.camera.zoom_lag = 1.2;
                 self.set_shot(shot);
             }
+        }
+        if ctx.pressed(Key::F(3)) {
+            self.debug = !self.debug;
         }
         if typed('c') {
             self.cinematic = !self.cinematic;
@@ -2367,11 +2520,72 @@ impl Garden {
                 (c.ground_right(), c.ground_forward())
             }
         };
-        self.advance(dt, ahead * fw + right * rt);
+        let walk = if self.show.is_some() || self.card.is_some() { Vec3::ZERO } else { ahead * fw + right * rt };
+        self.advance(dt, walk);
+    }
+
+    /// The title's scene: on a GPU, up to three times as fine as the
+    /// window's grid (nine glyphs to a cell, while each keeps 3 × 6 pixels
+    /// at least), in a layer under it; else in the grid. `NG_TITLE_FINE`
+    /// (1..=4) forces the fineness.
+    fn draw_title(&mut self, ctx: &Ctx, s: &mut Grid) {
+        let window = (s.width(), s.height());
+        let (Some(gpu), Some(px)) = (ctx.gpu(), ctx.layer_px()) else {
+            ctx.set_backdrop(None);
+            return title::draw(s, self.clock, 1, window);
+        };
+        // A window cell in pixels, and a layer cell at fineness `k`.
+        let win_cell = (px.0 / window.0.max(1) as u32, px.1 / window.1.max(1) as u32);
+        let fine = |k: u32| (win_cell.0 / k, win_cell.1 / k);
+        let env = std::env::var("NG_TITLE_FINE").ok().and_then(|v| v.parse::<u32>().ok());
+        let k =
+            env.unwrap_or_else(|| (1..=3).rev().find(|&k| fine(k).0 >= 3 && fine(k).1 >= 6).unwrap_or(1)).clamp(1, 4);
+        if k == 1 {
+            ctx.set_backdrop(None);
+            return title::draw(s, self.clock, 1, window);
+        }
+        let cell = (fine(k).0.max(2), fine(k).1.max(4));
+        let key = (k << 24) | (cell.0 << 12) | cell.1;
+        if self.title_layer.as_ref().is_none_or(|(had, ..)| *had != key) {
+            let font = aengine::font::FontSpec::default_px(cell.1 as f32 * 0.82).cell(cell.0, cell.1);
+            self.title_layer = aengine::render::GridLayer::new(gpu, &font).ok().map(|l| (key, l, Grid::new(1, 1)));
+        }
+        let Some((_, layer, fine)) = &mut self.title_layer else {
+            ctx.set_backdrop(None);
+            return title::draw(s, self.clock, 1, window);
+        };
+        let (cols, rows) = (window.0 * k as i32, window.1 * k as i32);
+        if (fine.width(), fine.height()) != (cols, rows) {
+            *fine = Grid::new(cols, rows);
+        }
+        title::draw(fine, self.clock, k as i32, window);
+        ctx.set_backdrop(Some(layer.draw(gpu, fine)));
+        s.fill(s.rect(), Cell::TRANSPARENT);
     }
 
     fn draw_all(&mut self, ctx: &Ctx, s: &mut Grid) {
         s.fill(s.rect(), Cell::TRANSPARENT);
+        // The title is a scene of its own, drawn in the grid: no 3D frame.
+        if self.card.as_ref().is_some_and(|c| c.t >= 1.0 && c.out.is_none_or(|o| o < 1.0)) {
+            self.draw_title(ctx, s);
+            let t = self.card.as_ref().map_or(0.0, |c| c.t);
+            let below = title::Layout::new(s.width(), s.height(), self.clock).below();
+            title::line(s, below + 3, self.tr("end.lit"), rgb(255, 205, 130));
+            title::line(s, below + 5, self.tr("end.walk"), rgb(150, 156, 176));
+            if t > 2.5 {
+                let go = format!("{}  {}", self.input.hint("play", Act::Talk, false), self.tr("end.go"));
+                title::line(s, below + 10, &go, rgb(96, 102, 124));
+            }
+            return;
+        }
+        if self.story.screens.has(&Screen::Title) {
+            self.draw_title(ctx, s);
+            if self.story.open() {
+                s.blit(&self.story.overlay, Point::ZERO, aengine::core::Blend::Over);
+            }
+            return;
+        }
+        // (After the title: it needs no GPU, the rest does.)
         if let Some(e) = &self.error {
             s.print(pt(2, 1), e, Rgba::WHITE, rgb(120, 20, 20));
             return;
@@ -2390,7 +2604,7 @@ impl Garden {
             Some(i) => format!("{}%", (SCALES[i] * 100.0).round()),
         };
         let status = format!(
-            " night garden · [#fff]{}[/] fps · resolution [#8cf]{resolution}[/] · view [#8cf]{}[/] · shot [#8cf]{}[/] · walking [#8cf]{walk}[/] · \
+            " Lanterns · [#fff]{}[/] fps · resolution [#8cf]{resolution}[/] · view [#8cf]{}[/] · shot [#8cf]{}[/] · walking [#8cf]{walk}[/] · \
              fox [#8cf]{}[/] · {}k glyph sprites · {} lights",
             ctx.fps().round(),
             self.view.name(),
@@ -2433,11 +2647,15 @@ impl Garden {
             },
             self.sounds.as_ref().map_or("none", |s| s.talk.name()),
         );
-        let bar = Rect::new(0, 0, s.width(), 3);
-        s.fill(bar, Cell::new(' ', Rgba::WHITE, Rgba::new(0, 0, 0, 160)));
-        s.print_markup(pt(1, 0), &status, rgb(170, 180, 200), Rgba::TRANSPARENT);
-        s.print_markup(pt(1, 1), &keys, rgb(140, 150, 170), Rgba::TRANSPARENT);
-        s.print_markup(pt(1, 2), &look, rgb(120, 130, 150), Rgba::TRANSPARENT);
+        // The title shows the garden and its menu, nothing else.
+        let title = self.story.screens.has(&Screen::Title);
+        if self.debug && !title {
+            let bar = Rect::new(0, 0, s.width(), 3);
+            s.fill(bar, Cell::new(' ', Rgba::WHITE, Rgba::new(0, 0, 0, 160)));
+            s.print_markup(pt(1, 0), &status, rgb(170, 180, 200), Rgba::TRANSPARENT);
+            s.print_markup(pt(1, 1), &keys, rgb(140, 150, 170), Rgba::TRANSPARENT);
+            s.print_markup(pt(1, 2), &look, rgb(120, 130, 150), Rgba::TRANSPARENT);
+        }
         if let Some((text, at, failed)) = &self.shader_note
             && (*failed || self.t - at < 3.0)
         {
@@ -2456,7 +2674,9 @@ impl Garden {
             format!(" {}", self.story.strings.fmt("quest.wolf_doing", &[("doing", &doing)]))
         });
         let quest = format!(" [#fc8]◆[/] {}{wolf} ", self.quest_line());
-        s.print_markup(pt(1, s.height() - 1), &quest, rgb(215, 205, 185), Rgba::new(0, 0, 0, 160));
+        if !title {
+            s.print_markup(pt(1, s.height() - 1), &quest, rgb(215, 205, 185), Rgba::new(0, 0, 0, 160));
+        }
         if let Some((text, at)) = &self.note
             && self.t - at < 4.5
         {
@@ -2564,6 +2784,12 @@ impl Garden {
         let moon_dir = Vec3::new(0.12, -0.17, 1.0).normalize();
         let light_dir = Vec3::new(0.12, -0.5, 1.0).normalize();
         r.lights = vec![Light::Directional { dir: light_dir, color: Vec3::new(0.36, 0.44, 0.7) }];
+        // The sky's own faint light from the meadow side: the slope up to
+        // the ruin faces away from the moon, and was all but black.
+        r.lights.push(Light::Directional {
+            dir: Vec3::new(-0.15, -0.55, -1.0).normalize(),
+            color: Vec3::new(0.15, 0.18, 0.29),
+        });
         let fire = self.land.ground(RUIN.x, RUIN.y) + Vec3::Y * 0.08;
         let flicker = 1.0 + 0.12 * (t * 13.0).sin() * (t * 7.3).cos() + 0.06 * (t * 23.0).sin();
         r.lights.push(Light::Point {
@@ -2604,8 +2830,8 @@ impl Garden {
                 let flick = 1.0 + 0.06 * (t * 11.0 + i as f32 * 2.0).sin();
                 r.lights.push(Light::Point {
                     pos: lamp,
-                    color: Vec3::new(2.0, 1.25, 0.5) * self.lit[i] * flick,
-                    range: 6.0,
+                    color: Vec3::new(2.0, 1.25, 0.5) * self.lit[i] * flick * flare(self.lit[i]),
+                    range: 6.0 + 2.0 * (flare(self.lit[i]) - 1.0),
                 });
             }
         }
@@ -2907,7 +3133,7 @@ impl Garden {
                 let at = self.land.ground(p.x, p.y) + Vec3::new(0.0, 1.5, 0.0);
                 sparks.push(GlyphSprite {
                     glyph: 0,
-                    ..GlyphSprite::new(at, 0.1 * self.lit[i], Vec3::new(2.6, 1.7, 0.6))
+                    ..GlyphSprite::new(at, 0.1 * self.lit[i] * flare(self.lit[i]), Vec3::new(2.6, 1.7, 0.6))
                 });
             }
         }
@@ -3010,15 +3236,36 @@ impl Garden {
 aengine::profile::count_heap!();
 
 fn main() -> std::io::Result<()> {
-    let config =
-        Config {
-            title: "a.engine · night garden".into(), cols: 160, rows: 50, fit_window: true, ..Default::default()
-        };
+    let config = Config { title: "Lanterns".into(), cols: 160, rows: 50, fit_window: true, ..Default::default() };
     let mut garden = Garden::new();
     garden.open_sound();
     // The language and talk sound chosen in an earlier run; the title.
     garden.load_settings();
-    garden.story.screens.push(Screen::Title);
+    // `NG_AT=wren|den|fire|hill|slain`: start there, past the title (to
+    // try a part of the game, or film it): `den` on the hunt, `hill` on
+    // the slope up to the ruin, `slain` by Wren with the wolf down.
+    match std::env::var("NG_AT").as_deref() {
+        Ok(at @ ("wren" | "den" | "fire" | "hill" | "slain")) => {
+            let xz = match at {
+                "wren" | "slain" => RUIN + KEEPER_SPOT + Vec2::new(1.4, 0.6),
+                "den" => WOLF_DEN + Vec2::new(5.0, -1.0),
+                "hill" => RUIN.lerp(TRAIL[0], 0.45),
+                _ => RUIN + Vec2::new(2.0, 2.0),
+            };
+            garden.teleport(garden.land.ground(xz.x, xz.y) + Vec3::Y * 0.1);
+            if at == "den" || at == "slain" {
+                garden.deed(Deed::Hunt);
+            }
+            if at == "slain" {
+                garden.quest = Quest::Slain;
+                garden.reach("wolf", "slain");
+                if let Some(w) = garden.wolf.take() {
+                    garden.sim.world.despawn(w.entity);
+                }
+            }
+        }
+        _ => garden.story.screens.push(Screen::Title),
+    }
     // Controls rebound in an earlier run (ignored if unreadable).
     if let Some(text) = controls_file().and_then(|f| std::fs::read_to_string(f).ok())
         && let Err(e) = garden.input.load(&text)
@@ -3489,13 +3736,30 @@ mod tests {
         g.commands(cmds);
         assert_eq!(g.quest, Quest::Done);
         assert_eq!(g.story.journal.stage("wolf"), Some("done"));
+        // Not while she's still talking.
         g.advance(1.0 / 60.0, Vec3::ZERO);
+        assert!(g.lit == [0.0; 4] && g.show.is_none());
+        // Done talking: the camera cuts out over the meadow, and they light.
+        g.talk = None;
+        for _ in 0..(SHOW_LEAD * 60.0) as usize + 2 {
+            g.advance(1.0 / 60.0, Vec3::ZERO);
+        }
+        assert!(g.show.is_some() && g.camera.goal_distance > 10.0, "watching from above");
         assert!(g.lit[0] > 0.0 && g.lit[1] == 0.0, "one after another");
         assert!(g.pops.iter().any(|p| p.text == "lit"), "\"lit\" pops up over it");
         for _ in 0..60 * 6 {
             g.advance(1.0 / 60.0, Vec3::ZERO);
         }
         assert_eq!(g.lit, [1.0; 4]);
+        // Then the ending card; once it covers the screen, the camera is
+        // back on the figure.
+        for _ in 0..(SHOW_TAIL * 60.0) as usize + 2 {
+            g.advance(1.0 / 60.0, Vec3::ZERO);
+        }
+        assert!(g.card.is_some(), "the ending card");
+        g.card.as_mut().unwrap().t = 1.0;
+        g.advance(1.0 / 60.0, Vec3::ZERO);
+        assert!(g.show.is_none() && g.camera.goal_distance < 10.0);
         let lit = g.cues.iter().filter(|c| matches!(c, sound::Cue::Lit { .. })).count();
         assert_eq!(lit, 4, "each lights with a chime");
         assert!(g.mood().done);
@@ -3596,7 +3860,10 @@ mod tests {
         g.story.screens.push(Screen::Title);
         drive(&mut g, 3, vec![]);
         let text = g.story.overlay.to_text();
-        assert!(text.contains("night garden") && text.contains("▸ new game") && !text.contains("continue"), "{text}");
+        assert!(
+            text.contains("three nights ago") && text.contains("•  new game  •") && !text.contains("continue"),
+            "{text}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -22,7 +22,11 @@ cargo run --release -p ae_cli -- pack my_game --archive
 This builds with the `dist` profile (optimized across crates, stripped)
 and writes `dist/my_game-linux/` with the executable, `assets/`, the
 licenses and a README, plus a `.tar.gz`. `--example` packs an example
-(`pack night_garden --example`).
+(`pack night_garden --example`), and `--name` ships it under a name of
+its own: `pack night_garden --example --name lanterns` writes
+`dist/lanterns-linux/lanterns` (on macOS `Lanterns.app`). The project's
+CI packs Lanterns this way on all three systems, and on a version tag
+(`v*`) attaches the archives to a GitHub release.
 
 For other systems, add the Rust target and pass it:
 

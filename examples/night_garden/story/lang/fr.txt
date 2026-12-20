@@ -2,7 +2,7 @@
 
 who.Wren = Wren, la gardienne des lanternes
 
-title.name = jardin de nuit
+title.name = Lanternes
 title.sub = les lanternes se sont éteintes il y a trois nuits
 title.continue = continuer
 title.new = nouvelle partie
@@ -57,6 +57,9 @@ note.wolf_falls = Le loup d'ombre s'effondre. Retourne le dire à Wren.
 note.dragged = Le loup te traîne à terre...
 note.wake = Tu te réveilles près du feu. Wren a pansé tes blessures.
 note.lit = En bas de la prairie, les lanternes brillent à nouveau.
+end.lit = les lanternes brillent à nouveau
+end.walk = la prairie est à toi
+end.go = continuer
 
 quest.wolf.title = Le loup d'ombre
 quest.wolf.asked = Wren, la gardienne des lanternes, t'a demandé de chasser le loup d'ombre qui a éteint les lanternes de la prairie. Il a sa tanière dans la prairie ouest. Quand il se tapit et que ses yeux flamboient, écarte-toi ; frappe pendant qu'il reprend son souffle.

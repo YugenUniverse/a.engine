@@ -3,7 +3,7 @@
 
 who.Wren = Wren, the lantern keeper
 
-title.name = night garden
+title.name = Lanterns
 title.sub = the lanterns went out three nights ago
 title.continue = continue
 title.new = new game
@@ -58,6 +58,9 @@ note.wolf_falls = The shade-wolf falls. Go back and tell Wren.
 note.dragged = The wolf drags you down...
 note.wake = You wake by the fire. Wren has bound your wounds.
 note.lit = Down the meadow, the lanterns are lit again.
+end.lit = the lanterns are lit again
+end.walk = the meadow is yours to walk
+end.go = continue
 
 
 note.mended = Wren binds your wounds.

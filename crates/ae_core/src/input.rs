@@ -228,4 +228,9 @@ impl Event {
     pub fn press(key: Key) -> Event {
         Event::Key(KeyEvent { key, mods: Mods::empty(), state: KeyState::Pressed })
     }
+
+    /// Shorthand for a plain key release (scripted input).
+    pub fn release(key: Key) -> Event {
+        Event::Key(KeyEvent { key, mods: Mods::empty(), state: KeyState::Released })
+    }
 }

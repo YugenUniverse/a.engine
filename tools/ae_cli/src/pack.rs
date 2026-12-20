@@ -12,6 +12,7 @@ pub const HELP: &str = "\
 ae pack <name> [options]         a game + its assets, ready to ship
 
   --example       <name> is an example (default: a binary of the package)
+  --name N        ship it as N (folder, executable, app; default: <name>)
   --target T      a Rust target (default: this machine), e.g.
                   x86_64-pc-windows-gnu, aarch64-apple-darwin
   --bin FILE      an already built executable (no cargo build)
@@ -65,6 +66,7 @@ pub fn pack(args: &[String]) -> Result<(), String> {
     let mut out = PathBuf::from("dist");
     let mut archive = false;
     let mut console = false;
+    let mut ship: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{a} needs a value"));
@@ -76,6 +78,7 @@ pub fn pack(args: &[String]) -> Result<(), String> {
             "--out" => out = value()?.into(),
             "--archive" => archive = true,
             "--console" => console = true,
+            "--name" => ship = Some(value()?),
             s if s.starts_with('-') => return Err(format!("unknown option {s}\n\n{HELP}")),
             s if name.is_none() => name = Some(s.to_string()),
             s => return Err(format!("one game at a time ({s:?})")),
@@ -87,6 +90,7 @@ pub fn pack(args: &[String]) -> Result<(), String> {
         Some(b) => b,
         None => build(&name, example, target.as_deref(), platform)?,
     };
+    let name = ship.unwrap_or(name);
     let assets = assets.is_dir().then_some(assets.as_path());
     let dir = layout(&name, platform, &bin, assets, &out)?;
     if platform == Platform::Windows && !console {

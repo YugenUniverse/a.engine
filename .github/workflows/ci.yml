@@ -4,14 +4,18 @@
 # - test: every test on Linux (GPU tests on Mesa's software Vulkan, and
 #   required to run), Windows and macOS (GPU tests run where the runner
 #   has an adapter and skip where it hasn't).
-# - package: `ae pack` on each system, the package run from another
-#   folder; the archives are kept as build artifacts.
+# - package: Lanterns (the night_garden example) packed with `ae pack` on
+#   each system, the package run from another folder; the archives are
+#   kept as build artifacts.
 # - web: `ae web` for the 2D examples; the pages are kept as artifacts.
+# - release: on a version tag (`v*`), once everything passed, a GitHub
+#   release with the three archives attached.
 name: CI
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -110,24 +114,25 @@ jobs:
       - if: runner.os == 'Linux'
         uses: ./.github/actions/linux-deps
       - uses: Swatinem/rust-cache@v2
-      - name: Pack the crypt
+      - name: Pack Lanterns
         shell: bash
-        run: cargo run --release -p ae_cli -- pack crypt --example --archive --out "$RUNNER_TEMP/dist"
+        run: cargo run --release -p ae_cli -- pack night_garden --example --name lanterns --archive --out "$RUNNER_TEMP/dist"
       - name: Run the package from another folder
         shell: bash
         run: |
           cd "$RUNNER_TEMP"
           case "$RUNNER_OS" in
-            Linux)   exe=dist/crypt-linux/crypt ;;
-            Windows) exe=dist/crypt-windows/crypt.exe ;;
-            macOS)   exe="dist/crypt-macos/Crypt.app/Contents/MacOS/crypt" ;;
+            Linux)   exe=dist/lanterns-linux/lanterns ;;
+            Windows) exe=dist/lanterns-windows/lanterns.exe ;;
+            macOS)   exe="dist/lanterns-macos/Lanterns.app/Contents/MacOS/lanterns" ;;
           esac
+          # (Headless: no GPU, so its title screen, which needs none.)
           AE_HEADLESS=30 "$exe" > run.txt
           cat run.txt
-          test -s run.txt
+          grep -q "new game" run.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: crypt-${{ runner.os }}
+          name: lanterns-${{ runner.os }}
           path: |
             ${{ runner.temp }}/dist/*.zip
             ${{ runner.temp }}/dist/*.tar.gz
@@ -160,3 +165,24 @@ jobs:
           name: web
           path: ${{ runner.temp }}/web
           if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, test, package, web]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lanterns-*
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l dist
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
+            --title "Lanterns $GITHUB_REF_NAME" --notes-file .github/release-notes.md

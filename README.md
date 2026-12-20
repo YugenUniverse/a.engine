@@ -12,6 +12,20 @@ GitHub as it is; `mdbook serve docs/book` shows it as a site.
 See [docs/ROADMAP.md](docs/ROADMAP.md) for the deep dive, the milestone plan and
 how cameras and zoom work (2D now, 3D in M3).
 
+## Lanterns
+
+![Lanterns: the title, Wren by the fire, the shade-wolf, the lanterns lit again](docs/media/lanterns.gif)
+
+**Lanterns** is the engine's flagship: a small third-person game drawn
+entirely in letters. The meadow's lanterns went out three nights ago;
+Wren keeps the last fire on the hill. Download it for Linux, Windows or
+macOS from the [releases](https://github.com/YugenUniverse/a.engine/releases),
+or run it from source:
+
+```sh
+cargo run --release --example night_garden
+```
+
 ## Try it
 
 ```sh
@@ -20,7 +34,7 @@ cargo run --example tutorial5             # Delve: the small roguelike the book 
 cargo run --example colors                # colors, box styles, blocks, braille
 cargo run --example rogue_demo            # playable roguelike (M2 showcase)
 cargo run --release --example ascii_shader [model.obj]   # 3D scene in every ASCII mode, GPU by default (g: CPU)
-cargo run --release --example night_garden               # the M4 style test: a lantern-bearer walks a grassy hill to a mossy ruin round a fire under a glyph moon; follow camera from wide to close; arrows/wasd walk, 1 2 3 shots, c cinematic (GPU window)
+cargo run --release --example night_garden               # Lanterns (above): walk the meadow, talk to Wren, drive off the shade-wolf, light the lanterns again (GPU window)
 cargo run --release --example model_viewer [model.glb]  # M5: a glTF model with skeletal animation (the Khronos Fox by default) in a million-blade meadow; 1 2 3 / tab clips, n pack of foxes, t look, l grass LOD (GPU window)
 cargo run --release --example meadow                     # night meadow: grass and a pond by a bonfire on one fluid field, crossing winds rolling in waves, a walking @ trampling, fireflies, glyph fire; x: crosswind, p: stone, e: shockwave (GPU window)
 cargo run --release --example bench3d                    # CPU vs GPU 3D → ASCII timings
@@ -72,7 +86,7 @@ In any game, Ctrl + wheel or Ctrl + `=` / `-` / `0` changes the font zoom in the
 | `--gpu`, `--term`, `AE_BACKEND=gpu\|term` | choose the backend |
 | `AE_FONT=…` | `default`, `default:20`, `8x8`, `6x8`, `4x6`, `my.ttf:18`, `cp437_sheet.png`, plus optional `@WxH` cell size |
 | `AE_HEADLESS=N` | run N frames with no output (fixed time step) and print the last frame as text |
-| `AE_KEYS="5:Right 9:a"` | with `AE_HEADLESS`: press keys on given frames (scripted tests) |
+| `AE_KEYS="5:Right 9:+w 40:-w 60:shot"` | scripted input on given frames, any backend: a tap, `+`/`-` to hold and let go, `shot` to save that frame (at `AE_SNAPSHOT`, numbered) |
 | `AE_SNAPSHOT=out.png` | save the last frame as a PNG when the program ends |
 | `AE_EXIT_AFTER=N` | quit after N frames (smoke tests) |
 | `AE_COLOR=truecolor\|256` | terminal color mode |

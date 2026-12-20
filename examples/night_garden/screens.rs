@@ -442,9 +442,25 @@ impl Garden {
         for k in ["title.new", "menu.settings", "menu.controls", "menu.quit"] {
             items.push((k, self.tr(k).to_string()));
         }
-        let title = self.tr("title.name").to_string();
+        // Under the wordmark (`title::draw`): the line, then the words, no
+        // box; the button gives focus and clicks, the look is the title's.
+        let lay = crate::title::Layout::new(area.w, area.h, self.clock);
         let sub = self.tr("title.sub").to_string();
-        match Self::menu(f, area, &title, &sub, &items) {
+        let g = f.grid();
+        let x = (area.w - sub.chars().count() as i32) / 2;
+        g.print(pt(x, lay.below() + 2), &sub, rgb(126, 118, 104), Rgba::TRANSPARENT);
+        let mut picked = None;
+        for (i, (key, text)) in items.iter().enumerate() {
+            let y = lay.below() + 5 + 2 * i as i32;
+            let len = text.chars().count() as i32;
+            let r = Rect::new((area.w - len) / 2 - 4, y, len + 8, 1);
+            if f.button(r, id(key), text) {
+                picked = Some(*key);
+            }
+            let focused = f.is_focused(id(key));
+            crate::title::menu_row(f.grid(), y, text, focused, self.clock);
+        }
+        match picked {
             Some("title.continue") => {
                 if self.load() {
                     self.story.screens.reset(Screen::Play);

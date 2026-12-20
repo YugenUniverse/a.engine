@@ -17,7 +17,7 @@ pub mod headless;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod terminal;
 
-pub use gpu::{GpuContext, Layer, PostFx};
+pub use gpu::{GpuContext, GridLayer, Layer, PostFx};
 
 /// Anything that can show a grid and report input.
 pub trait Backend {
