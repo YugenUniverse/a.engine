@@ -309,6 +309,12 @@ struct GpuMesh {
     uv_axes: (Vec3, Vec3),
     /// Bounds in the mesh's own space, for culling.
     bounds: (Vec3, Vec3),
+    /// Its bounds as uploaded (meshes bent on the GPU are never culled,
+    /// but their size on screen still picks their detail).
+    extent: (Vec3, Vec3),
+    /// Coarser triangle lists after the full one in the index buffer:
+    /// (first index, index count, error in mesh units), finest first.
+    lods: Vec<(u32, u32, f32)>,
 }
 
 fn vertex_raw(v: &ae_raster::Vertex) -> VertexRaw {
@@ -346,6 +352,8 @@ impl LetterSizer {
 
 struct DrawCmd {
     mesh: MeshId,
+    /// The index range drawn: the full mesh or one of its levels of detail.
+    indices: std::ops::Range<u32>,
     first_instance: u32,
     count: u32,
     double_sided: bool,
@@ -390,6 +398,11 @@ pub struct Gpu3D {
     /// instance that may cast a shadow into view (inside the shadow
     /// map's reach) is kept.
     pub cull: bool,
+    /// How far, in render pixels, a mesh's corners may move when it is
+    /// drawn small (meshes uploaded with levels of detail,
+    /// [`Gpu3D::upload_with_lods`]): each draw takes the coarsest level
+    /// within it for its nearest instance. 0 = always full detail.
+    pub lod_pixels: f32,
     /// `draw_instanced`'s culled list, kept for its memory.
     cull_scratch: Vec<Mat4>,
     /// Distance fog (`None` = clear air).
@@ -915,6 +928,7 @@ impl Gpu3D {
             fog: None,
             stats: Stats::default(),
             cull: true,
+            lod_pixels: 2.0,
             cull_scratch: Vec::new(),
             view: Rect::new(0, 0, 1, 1),
             sub: (1, 1),
@@ -1036,7 +1050,17 @@ impl Gpu3D {
 
     /// Put a mesh on the GPU. Keep the id; draw it any number of times.
     pub fn upload(&mut self, mesh: &Mesh) -> MeshId {
-        let gpu = self.make_mesh(mesh);
+        let gpu = self.make_mesh(mesh, &[]);
+        self.meshes.push(Some(gpu));
+        MeshId(self.meshes.len() as u32 - 1)
+    }
+
+    /// Upload a mesh with coarser versions of itself
+    /// ([`ae_raster::Mesh::lods`]) for when it is drawn small: each draw
+    /// picks the coarsest whose error stays within
+    /// [`Gpu3D::lod_pixels`] on screen.
+    pub fn upload_with_lods(&mut self, mesh: &Mesh, lods: &[ae_raster::MeshLod]) -> MeshId {
+        let gpu = self.make_mesh(mesh, lods);
         self.meshes.push(Some(gpu));
         MeshId(self.meshes.len() as u32 - 1)
     }
@@ -1058,17 +1082,28 @@ impl Gpu3D {
                 m.bounds = bounds;
             }
         } else {
-            self.meshes[id.0 as usize] = Some(self.make_mesh(mesh));
+            self.meshes[id.0 as usize] = Some(self.make_mesh(mesh, &[]));
         }
     }
 
-    fn make_mesh(&self, mesh: &Mesh) -> GpuMesh {
+    fn make_mesh(&self, mesh: &Mesh, lod_lists: &[ae_raster::MeshLod]) -> GpuMesh {
         use wgpu::util::DeviceExt;
         let verts: Vec<VertexRaw> = mesh.vertices.iter().map(vertex_raw).collect();
         let n = verts.len() as u32;
         // Drop triangles with bad indices instead of letting the GPU read garbage.
-        let indices: Vec<u32> =
-            mesh.indices.as_chunks::<3>().0.iter().filter(|t| t.iter().all(|&i| i < n)).flatten().copied().collect();
+        let good = |list: &[u32]| -> Vec<u32> {
+            list.as_chunks::<3>().0.iter().filter(|t| t.iter().all(|&i| i < n)).flatten().copied().collect()
+        };
+        let mut indices = good(&mesh.indices);
+        let full = indices.len() as u32;
+        let mut lods = Vec::new();
+        for l in lod_lists {
+            let list = good(&l.indices);
+            if !list.is_empty() {
+                lods.push((indices.len() as u32, list.len() as u32, l.error));
+                indices.extend_from_slice(&list);
+            }
+        }
         let dummy = [VertexRaw::zeroed()];
         let vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ae mesh vertices"),
@@ -1086,10 +1121,12 @@ impl Gpu3D {
             vertices,
             vertex_count: n,
             indices: ibuf,
-            index_count: indices.len() as u32,
+            index_count: full,
             uv_scale: mesh.uv_world_scale(),
             uv_axes: mesh.uv_axes(),
-            bounds: if mesh.vertices.is_empty() { (Vec3::ZERO, Vec3::ZERO) } else { mesh.bounds() },
+            bounds: mesh.bounds(),
+            extent: mesh.bounds(),
+            lods,
         }
     }
 
@@ -1425,7 +1462,7 @@ impl Gpu3D {
             self.draw_instanced(mesh, &flipped, material);
             return;
         }
-        let (uv_scale, uv_axes, tris) = (gm.uv_scale, gm.uv_axes, gm.index_count as usize / 3);
+        let (uv_scale, uv_axes, full) = (gm.uv_scale, gm.uv_axes, gm.index_count);
         let mat = self.materials.len() as u32;
         let fit = material.glyphs.and_then(|g| self.glyph_atlas.range(g.set)).map(|(first, count, aspect)| {
             // Object scale from the first instance, along each UV direction
@@ -1494,6 +1531,13 @@ impl Gpu3D {
         let (lo, hi) = ((bounds.0 + bounds.1) * 0.5, (bounds.1 - bounds.0).length() * 0.5);
         let eye = self.camera.position;
         let mut near = f32::MAX;
+        // Levels of detail: the largest any instance stands on screen
+        // (world scale over distance), from the mesh's size as uploaded.
+        let lod_sphere = self.mesh_ref(mesh).filter(|g| !g.lods.is_empty() && self.lod_pixels > 0.0).map(|g| {
+            ((g.extent.0 + g.extent.1) * 0.5, (g.extent.1 - g.extent.0).length() * 0.5)
+        });
+        let mut lod_scale = 0.0f32;
+        let ortho = matches!(self.camera.projection, ae_raster::Projection::Orthographic { .. });
         for m in models {
             let n = Mat3::from_mat4(*m).inverse().transpose();
             let c = |v: Vec3| [v.x, v.y, v.z, 0.0];
@@ -1501,6 +1545,14 @@ impl Gpu3D {
             // From outside, the nearest point of its bounding sphere; from
             // inside (the sky around the camera), the nearest of its far wall.
             near = near.min((m.transform_point3(lo).distance(eye) - hi * scale).abs());
+            if let Some(&(lc, lr)) = lod_sphere.as_ref() {
+                let s = if ortho {
+                    scale
+                } else {
+                    scale / (m.transform_point3(lc).distance(eye) - lr * scale).max(1e-3)
+                };
+                lod_scale = lod_scale.max(s);
+            }
             self.instances.push(InstanceRaw {
                 model: m.to_cols_array_2d(),
                 normal: [c(n.x_axis), c(n.y_axis), c(n.z_axis)],
@@ -1508,11 +1560,13 @@ impl Gpu3D {
                 letters: letters.as_ref().map_or([0.0; 3], |l| l.place(m.transform_point3(lo), hi * scale)),
             });
         }
+        let indices = self.lod_range(mesh, full, lod_sphere.is_some(), lod_scale);
         self.stats.draws += 1;
         self.stats.instances += models.len();
-        self.stats.triangles += tris * models.len();
+        self.stats.triangles += indices.len() / 3 * models.len();
         self.draws.push(DrawCmd {
             mesh,
+            indices,
             first_instance: first,
             count: models.len() as u32,
             double_sided: material.double_sided,
@@ -1525,6 +1579,21 @@ impl Gpu3D {
             near,
         });
         self.cull_scratch = visible;
+    }
+
+    /// The index range to draw a mesh with: its coarsest level whose error
+    /// stays within [`Gpu3D::lod_pixels`], `scale` being the largest world
+    /// scale over distance among the draw's instances.
+    fn lod_range(&self, mesh: MeshId, full: u32, has_lods: bool, scale: f32) -> std::ops::Range<u32> {
+        let whole = 0..full;
+        let Some(g) = self.mesh_ref(mesh).filter(|_| has_lods) else { return whole };
+        // Render pixels a mesh unit spans: `scale` is world scale over
+        // distance (perspective) or the world scale (orthographic).
+        let px = match self.camera.projection {
+            ae_raster::Projection::Perspective { fov_y } => self.size.1 as f32 / (2.0 * (fov_y * 0.5).tan()) * scale,
+            ae_raster::Projection::Orthographic { height } => self.size.1 as f32 / height.max(1e-6) * scale,
+        };
+        g.lods.iter().rev().find(|l| l.2 * px <= self.lod_pixels).map_or(whole, |&(first, count, _)| first..first + count)
     }
 
     fn upload_frame(&mut self) {
@@ -2108,7 +2177,7 @@ impl Gpu3D {
             let start = d.first_instance as u64 * stride;
             pass.set_vertex_buffer(1, self.instances_buf.slice(start..start + d.count as u64 * stride));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..d.count);
+            pass.draw_indexed(d.indices.clone(), 0, 0..d.count);
         }
     }
 

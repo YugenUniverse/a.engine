@@ -81,7 +81,8 @@ impl Gpu3D {
             let ids = match (&shared[m], skin) {
                 (Some(ids), None) => ids.clone(),
                 _ => {
-                    let ids: Vec<MeshId> = model.meshes[m].primitives.iter().map(|p| self.upload(&p.mesh)).collect();
+                    let ids: Vec<MeshId> =
+                        model.meshes[m].primitives.iter().map(|p| self.upload_part(&p.mesh)).collect();
                     if skin.is_none() {
                         shared[m] = Some(ids.clone());
                     }
@@ -140,11 +141,26 @@ impl Gpu3D {
             for (k, prim) in part.prims.iter_mut().enumerate() {
                 let Some((src, _)) = &prim.skin else { continue };
                 let src = src.clone();
-                prim.mesh = self.upload(&model.meshes[part.mesh].primitives[k].mesh);
+                prim.mesh = self.upload_part(&model.meshes[part.mesh].primitives[k].mesh);
+                self.never_cull(prim.mesh);
                 prim.skin = Some((src.clone(), self.skin_target(&src, prim.mesh)));
             }
         }
         copy
+    }
+
+    /// A model's primitive, with levels of detail when it has enough
+    /// triangles to spare: clustered at 1/96, 1/48 and 1/24 of its size
+    /// (a character far off is drawn with a few thousand triangles, not
+    /// tens of thousands, in its shadow too).
+    fn upload_part(&mut self, mesh: &ae_raster::Mesh) -> MeshId {
+        if mesh.triangle_count() < 512 {
+            return self.upload(mesh);
+        }
+        let (lo, hi) = mesh.bounds();
+        let size = (hi - lo).length();
+        let lods = mesh.lods(&[size / 96.0, size / 48.0, size / 24.0]);
+        self.upload_with_lods(mesh, &lods)
     }
 
     fn skin_target(&mut self, src: &SkinSource, mesh: MeshId) -> SkinTarget {

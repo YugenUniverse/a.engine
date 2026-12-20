@@ -27,7 +27,7 @@ pub use camera::{Camera3D, FlyCam, Follow, Orbit, Projection, Ray};
 pub use camera_rigs::{CameraBlend, CameraPath, FirstPerson, Isometric, ShotKey, blend_cameras};
 pub use glam;
 pub use lighting::{Fog, Shadow, ShadowMap};
-pub use mesh::{Mesh, Vertex};
+pub use mesh::{Mesh, MeshLod, Vertex};
 pub use render::{
     FieldSurface, GlyphMapping, GlyphSetId, Light, Material, Raster, Renderer3D, Splat, SplatLayer, Stats,
     SurfaceGlyphs,

@@ -7,6 +7,15 @@ use std::path::Path;
 
 use glam::{Mat3, Mat4, Vec2, Vec3};
 
+/// A coarser triangle list over a mesh's own vertices ([`Mesh::lods`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshLod {
+    /// Three indices per triangle, into the mesh's vertices.
+    pub indices: Vec<u32>,
+    /// How far (in the mesh's units) a corner may stand from where it was.
+    pub error: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 /// A corner of a triangle.
 pub struct Vertex {
@@ -125,6 +134,99 @@ impl Mesh {
             area += w;
         }
         if area <= 0.0 { (Vec3::ZERO, Vec3::ZERO) } else { (au / area, av / area) }
+    }
+
+    /// Coarser versions of this mesh for drawing it small (levels of
+    /// detail): each is a triangle list over the *same* vertices (so a
+    /// skinned mesh still bends with its weights), made by clustering
+    /// corners on a grid of `cell` world units and keeping one corner per
+    /// cluster. `cells` are the grid sizes, finest first; a level that
+    /// saves less than a quarter of the triangles of the one before it is
+    /// left out. Corners facing apart (more than ~90°) never merge, so thin
+    /// parts keep both sides. Each level's `error` is how far a corner may
+    /// have moved, for choosing it by size on screen.
+    pub fn lods(&self, cells: &[f32]) -> Vec<MeshLod> {
+        let mut out: Vec<MeshLod> = Vec::new();
+        let mut last = self.triangle_count();
+        for &cell in cells {
+            if cell <= 0.0 || last < 64 {
+                continue;
+            }
+            let indices = self.clustered(cell);
+            let tris = indices.len() / 3;
+            if tris * 4 > last * 3 {
+                continue;
+            }
+            last = tris;
+            out.push(MeshLod { indices, error: cell * 3f32.sqrt() });
+        }
+        out
+    }
+
+    fn clustered(&self, cell: f32) -> Vec<u32> {
+        use std::collections::HashMap;
+        // The cluster of each corner: its grid cell and the axis its
+        // normal leans along most (so a sheet's two sides stay apart).
+        let key = |v: &Vertex| {
+            let c = (v.pos / cell).floor().as_ivec3();
+            let n = v.normal;
+            let a = n.abs();
+            let side = if a.x >= a.y && a.x >= a.z {
+                if n.x >= 0.0 { 0 } else { 1 }
+            } else if a.y >= a.z {
+                if n.y >= 0.0 { 2 } else { 3 }
+            } else if n.z >= 0.0 {
+                4
+            } else {
+                5
+            };
+            (c, side as u8)
+        };
+        let mut clusters: HashMap<(glam::IVec3, u8), (Vec3, u32, u32)> = HashMap::new();
+        let keys: Vec<_> = self.vertices.iter().map(key).collect();
+        for (v, k) in self.vertices.iter().zip(&keys) {
+            let e = clusters.entry(*k).or_insert((Vec3::ZERO, 0, u32::MAX));
+            e.0 += v.pos;
+            e.1 += 1;
+        }
+        // One corner stands for each cluster: the one nearest its middle.
+        let mut best: HashMap<(glam::IVec3, u8), f32> = HashMap::new();
+        for (i, (v, k)) in self.vertices.iter().zip(&keys).enumerate() {
+            let e = clusters.get_mut(k).expect("every key was counted");
+            let d = v.pos.distance_squared(e.0 / e.1 as f32);
+            let b = best.entry(*k).or_insert(f32::MAX);
+            if d < *b {
+                *b = d;
+                e.2 = i as u32;
+            }
+        }
+        let n = self.vertices.len() as u32;
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for t in self.indices.as_chunks::<3>().0 {
+            if t.iter().any(|&i| i >= n) {
+                continue;
+            }
+            let r = t.map(|i| clusters[&keys[i as usize]].2);
+            if r[0] == r[1] || r[1] == r[2] || r[0] == r[2] {
+                continue;
+            }
+            // Folded over (facing away from where it was, or from its
+            // corners' normals): left out rather than shown from behind.
+            let v = |i: u32| &self.vertices[i as usize];
+            let p = |i: u32| v(i).pos;
+            let was = (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0]));
+            let now = (p(r[1]) - p(r[0])).cross(p(r[2]) - p(r[0]));
+            if now.dot(was) <= 0.0 || now.dot(v(r[0]).normal + v(r[1]).normal + v(r[2]).normal) <= 0.0 {
+                continue;
+            }
+            // The same triangle twice (as clusters fold): once is enough.
+            let m = r.iter().position(|x| x == r.iter().min().expect("three")).expect("found");
+            if seen.insert([r[m], r[(m + 1) % 3], r[(m + 2) % 3]]) {
+                out.extend_from_slice(&r);
+            }
+        }
+        out
     }
 
     /// Axis-aligned bounds (min, max); zero for an empty mesh.
@@ -518,6 +620,45 @@ fn grid_indices(out: &mut Vec<u32>, cols: u32, rows: u32) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn levels_of_detail_cluster_over_the_same_vertices() {
+        use super::*;
+        let m = Mesh::sphere(1.0, 64, 32);
+        let lods = m.lods(&[0.05, 0.1, 0.2, 0.2]);
+        assert!(lods.len() >= 2, "{} levels", lods.len());
+        let mut last = m.triangle_count();
+        for l in &lods {
+            let tris = l.indices.len() / 3;
+            assert!(tris * 4 <= last * 3, "each level saves a quarter: {tris} after {last}");
+            assert!(tris > 0);
+            last = tris;
+            assert!(l.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
+            // Still a closed ball round the middle: every corner kept is
+            // on the sphere, and the triangles face out.
+            for t in l.indices.as_chunks::<3>().0 {
+                let [a, b, c] = t.map(|i| m.vertices[i as usize].pos);
+                assert!(t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
+                let f = (b - a).cross(c - a).dot(a + b + c);
+                assert!(f >= -1e-6, "a triangle turned inside out: {f} {a} {b} {c} level err {}", l.error);
+            }
+        }
+        assert!(lods.windows(2).all(|w| w[0].error < w[1].error));
+        // A sheet's two sides never fold into one.
+        let mut sheet = Mesh::plane(2.0, 32);
+        let back = Mesh {
+            vertices: sheet.vertices.iter().map(|v| Vertex { normal: -v.normal, ..*v }).collect(),
+            indices: sheet.indices.clone(),
+        };
+        sheet.merge(&back);
+        for l in sheet.lods(&[0.3]) {
+            for t in l.indices.as_chunks::<3>().0 {
+                let n = t.map(|i| sheet.vertices[i as usize].normal.y.signum());
+                assert!(n[0] == n[1] && n[1] == n[2], "a triangle across both sides");
+            }
+        }
+        assert!(Mesh::default().lods(&[0.1]).is_empty());
+    }
 
     #[test]
     fn planes_through_lines_are_fine_only_where_asked() {
