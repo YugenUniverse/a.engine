@@ -154,12 +154,19 @@ impl Model {
     /// little of that moment's lowest point; moments with every foot in the
     /// air (the gallop's flight) don't count. The speed is their backward
     /// motion along the model's forward axis (+z), median over the loop.
+    /// Every skinned mesh counts (a body's face, its clothes and boots:
+    /// the feet are whichever is lowest), each bent by its own skin.
     pub fn stride(&self, clip: usize) -> Stride {
         let model = self;
-        let Some(node) = model.nodes.iter().find(|n| n.skin.is_some() && n.mesh.is_some()) else {
+        let skinned: Vec<(usize, usize)> = model
+            .nodes
+            .iter()
+            .filter_map(|n| Some((n.skin?, n.mesh?)))
+            .filter(|&(s, m)| s < model.skins.len() && m < model.meshes.len())
+            .collect();
+        if skinned.is_empty() {
             return Stride::default();
-        };
-        let (skin, prims) = (node.skin.unwrap(), &model.meshes[node.mesh.unwrap()].primitives);
+        }
         let Some(anim) = model.animations.get(clip) else { return Stride::default() };
         let (lo, hi) = model.bounds();
         let height = (hi.y - lo.y).max(1e-6);
@@ -170,10 +177,13 @@ impl Model {
         let dt = anim.duration / STEPS as f32;
         // Every part of the body (the feet are usually not the first).
         let at = |t: f32| {
-            let joints = anim.pose(model, t).skin_matrices(model, skin);
+            let world = anim.pose(model, t).world(model);
             let mut all = Mesh::default();
-            for p in prims {
-                all.merge(&skin_mesh(p, &joints));
+            for &(skin, mesh) in &skinned {
+                let joints = Pose::skin_matrices_from(model, skin, &world);
+                for p in &model.meshes[mesh].primitives {
+                    all.merge(&skin_mesh(p, &joints));
+                }
             }
             all
         };

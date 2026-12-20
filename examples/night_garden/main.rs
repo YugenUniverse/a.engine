@@ -55,7 +55,7 @@ use wolf::{WOLF_HP, WOLF_SCALE, Wolf, crouch_pose, eye_spots, shade_wolf};
 use aengine::ai::{Curve, Fsm, Noise, Noticeable, Perception, Senses, Utility, add_perception, consider};
 use aengine::app::actions::{Binding, InputMap};
 use aengine::asset::humanoid::clips;
-use aengine::asset::{Held, Humanoid, Model, Play, Player, Pose};
+use aengine::asset::{Model, Play, Player, Pose};
 use aengine::core::{PadAxis, PadButton};
 use aengine::fx::Shake;
 use aengine::gpu3d::{
@@ -107,7 +107,7 @@ const CARD_HOLD: f32 = 14.0;
 /// With the wolf near, the figure hurries (runs).
 const ALERT_SPEED: f32 = 2.6;
 const ALERT_RANGE: f32 = 10.0;
-/// The body's clips (see `Humanoid::build`).
+/// The body's clips (the order `folk` puts them in).
 const IDLE_CLIP: usize = 0;
 const WALK: usize = 1;
 /// The trail (xz): up from the meadow, in through the gap, round the fire,
@@ -697,7 +697,7 @@ impl Figure {
     }
 }
 
-/// Wren: her body (a Humanoid in a keeper's colors), playing idle, and
+/// Wren: her body (folk in a keeper's colors), playing idle, and
 /// where she faces (the fire, or whoever talks to her).
 struct Keeper {
     entity: Entity,
@@ -792,7 +792,7 @@ fn sky_dome() -> Mesh {
     m
 }
 
-/// A standing Humanoid's clip: talking (with its hands), stepping round
+/// A standing figure's clip: talking (with its hands), stepping round
 /// on the spot while it turns faster than about 45°/s, or idle, breaking
 /// a long idle (`rest`, s) with a fidget.
 fn stand(player: &mut Player, model: &Model, turn: f32, rest: &mut f32, talking: bool, dt: f32) {
@@ -862,6 +862,149 @@ fn pose_world(model: &Model, pose: &Pose) -> Vec<Mat4> {
 }
 
 /// Turn node `i` by `q` in model space (about its own joint).
+/// A recolouring of a texture's colours (`folk`).
+type Dye = fn(Vec3) -> Vec3;
+
+/// A figure from the folk models (assets/models/folk, see its CREDITS):
+/// a body, the clothes on it and its hair, coloured its own way
+/// (`dye` recolours the clothes' texture, `hair` tints the hair), with the
+/// animation library's clips in the order the game plays them ([`clips`]).
+/// The body is hidden where the clothes cover it, and the hair where it
+/// would poke out of a hood.
+fn folk(body: &str, clothes: &[(&str, Dye)], hair: &str, hair_tint: Vec3) -> Model {
+    let load = |name: &str| {
+        let path = aengine::asset_path!("models/folk").join(name);
+        Model::load(&path).unwrap_or_else(|e| panic!("a folk model (assets/models/folk): {e}"))
+    };
+    let library = load("animations.glb");
+    let animated = |n: &str| {
+        let mut m = load(n);
+        m.add_animations_from(&library);
+        m
+    };
+    let (mut body, mut hair) = (animated(body), animated(hair));
+    let mut pieces: Vec<Model> = clothes.iter().map(|(n, _)| animated(n)).collect();
+    // (Compared as they'll stand once worn: on the body's bones.)
+    hair.stand_on(&body);
+    for piece in &mut pieces {
+        piece.stand_on(&body);
+    }
+    for piece in &pieces {
+        body.hide_under(piece, 0.03, Some("Idle_Loop"));
+        hair.hide_under(piece, 0.035, Some("Idle_Loop"));
+    }
+    for (piece, (_, dye)) in pieces.iter_mut().zip(clothes) {
+        for t in &mut piece.textures {
+            let px: Vec<u8> = t
+                .rgba()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| {
+                    let c = dye(Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32) / 255.0) * 255.0;
+                    [c.x as u8, c.y as u8, c.z as u8, p[3]]
+                })
+                .collect();
+            *t = Texture::new(t.width(), t.height(), px);
+        }
+    }
+    // The hair, and the body's own hair material (its brows).
+    for m in hair.materials.iter_mut().chain(body.materials.iter_mut().filter(|m| m.name.contains("Hair"))) {
+        m.material.color *= hair_tint;
+    }
+    for piece in &pieces {
+        body.wear(piece);
+    }
+    body.wear(&hair);
+    let order = [
+        "Idle_Loop",
+        "Walk_Loop",
+        "Jog_Fwd_Loop",
+        "Sword_Attack",
+        "Hit_Chest",
+        "Death01",
+        "Idle_Talking_Loop",
+        "Walk_Loop",
+        "Idle_Loop",
+    ];
+    body.animations =
+        order.iter().map(|n| body.animation(n).cloned().expect("a clip of the folk animations")).collect();
+    body
+}
+
+/// Wren: the peasant's clothes in slate under a ranger's hood dyed to
+/// match, long silver hair framing her face. (The hood also covers where
+/// her shoulders meet the collar: the shirt was made for a flatter-
+/// shouldered body, and bare skin stood out over it there.)
+fn wren_folk() -> Model {
+    folk(
+        "woman.glb",
+        &[("peasant_woman.glb", slate), ("hood_woman.glb", slate_greens)],
+        "hair_long.glb",
+        Vec3::new(0.95, 0.95, 0.95),
+    )
+}
+
+/// A ranger's greens dyed Wren's slate blue.
+fn slate_greens(c: Vec3) -> Vec3 {
+    let k = hsv(c);
+    let w = band(k.x, 0.18, 0.5, 0.04) * smooth(0.15, 0.3, k.y);
+    c.lerp(from_hsv(Vec3::new(0.6, k.y * 0.45, k.z * 1.1)), w)
+}
+
+/// Hue (0..1), saturation, value of a colour, and back.
+fn hsv(c: Vec3) -> Vec3 {
+    let (max, min) = (c.max_element(), c.min_element());
+    let d = max - min;
+    let h = if d < 1e-6 {
+        0.0
+    } else if max == c.x {
+        ((c.y - c.z) / d).rem_euclid(6.0)
+    } else if max == c.y {
+        (c.z - c.x) / d + 2.0
+    } else {
+        (c.x - c.y) / d + 4.0
+    };
+    Vec3::new(h / 6.0, if max > 0.0 { d / max } else { 0.0 }, max)
+}
+
+fn from_hsv(c: Vec3) -> Vec3 {
+    let (h, s, v) = (c.x.rem_euclid(1.0) * 6.0, c.y, c.z);
+    let f = |n: f32| {
+        let k = (n + h) % 6.0;
+        v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)
+    };
+    Vec3::new(f(5.0), f(3.0), f(1.0))
+}
+
+/// The hero's clothes: the ranger's greens turned to the rust red of the
+/// old road.
+fn rust(c: Vec3) -> Vec3 {
+    let k = hsv(c);
+    let w = band(k.x, 0.18, 0.5, 0.04) * smooth(0.15, 0.3, k.y);
+    c.lerp(from_hsv(Vec3::new(0.02, (k.y * 0.85).min(0.75), k.z * 0.95)), w)
+}
+
+/// Wren's clothes: the peasant's dark brown cloth dyed slate blue (the
+/// light leather and linen stay; soft edges, so no flecks of brown are
+/// left where the cloth's shading crosses a line).
+fn slate(c: Vec3) -> Vec3 {
+    let k = hsv(c);
+    let w = band(k.x, 0.0, 0.16, 0.04) * smooth(0.08, 0.22, k.y) * (1.0 - smooth(0.4, 0.6, k.z));
+    c.lerp(from_hsv(Vec3::new(0.6, k.y * 0.45, k.z * 1.15)), w)
+}
+
+/// 0 to 1 as `x` goes from `a` to `b`, eased.
+fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 1 inside `lo..hi`, easing to 0 over `soft` outside it.
+fn band(x: f32, lo: f32, hi: f32, soft: f32) -> f32 {
+    smooth(lo - soft, lo + soft, x) * (1.0 - smooth(hi - soft, hi + soft, x))
+}
+
 fn turn_bone(model: &Model, pose: &mut Pose, i: usize, q: Quat) {
     let world = pose_world(model, pose);
     let parent = model.nodes[i].parent.map_or(Quat::IDENTITY, |p| world[p].to_scale_rotation_translation().1);
@@ -1300,7 +1443,7 @@ struct Garden {
     /// Words that pop up where something happened (a blow, a bite, a
     /// lantern lit) and float up, fading.
     pops: Vec<Pop>,
-    /// The figure's body (`ae_asset::Humanoid`, made in code), its walk
+    /// The figure's body (folk: see [`folk`]), its walk
     /// clip's ground speed, and the player fading between its clips.
     body: Model,
     walk_speed: f32,
@@ -1510,13 +1653,7 @@ impl Garden {
         camera.track(start, None);
         camera.snap();
         camera.zoom_to(SHOTS[1]);
-        let body = Humanoid {
-            robe: Some((Vec3::new(0.55, 0.22, 0.15), Vec3::new(0.8, 0.68, 0.5))),
-            shirt: Vec3::new(0.45, 0.2, 0.14),
-            hair: Some(Vec3::new(0.24, 0.15, 0.1)),
-            ..Humanoid::default()
-        }
-        .build();
+        let body = folk("man.glb", &[("ranger_man.glb", rust)], "hair_parted.glb", Vec3::new(0.42, 0.27, 0.16));
         let walk_speed = body.stride(WALK).speed.max(0.1);
         let run_speed = body.stride(clips::RUN).speed.max(0.1);
         let mut body = body;
@@ -1526,17 +1663,7 @@ impl Garden {
         player.play(&body, 0, IDLE_CLIP, Play::default());
         let World3 { sim, walker, keeper, ground, rubble, fox, posts } = build_world(&land, start);
         let fox = Fox::new(fox);
-        let wren = Humanoid {
-            height: 1.6,
-            robe: Some((Vec3::new(0.18, 0.24, 0.3), Vec3::new(0.62, 0.58, 0.45))),
-            shirt: Vec3::new(0.22, 0.26, 0.3),
-            hair: Some(Vec3::new(0.75, 0.74, 0.72)),
-            // Hooded, with a staff: her shape tells her from the figure.
-            hood: Some(Vec3::new(0.3, 0.32, 0.36)),
-            held: Some(Held::Staff(Vec3::new(0.4, 0.3, 0.2))),
-            ..Humanoid::default()
-        }
-        .build();
+        let wren = wren_folk();
         let mut wren_player = Player::new();
         wren_player.play(&wren, 0, IDLE_CLIP, Play::default());
         let keeper = Keeper {
@@ -1850,7 +1977,9 @@ impl Garden {
         } else if walking || speed > 0.25 * WALK_SPEED {
             // (Only the rate changes while it walks on.)
             if run {
-                let pace = (speed / self.run_speed).clamp(0.5, 1.6);
+                // (The folk's run is paced for ~6 m/s; the figure hurries at
+                // 2.6, so it plays slower, feet still with the ground.)
+                let pace = (speed / self.run_speed).clamp(0.3, 1.6);
                 self.player.play(&self.body, 0, clips::RUN, Play::default().fade(0.25).speed(pace));
             } else {
                 self.player.play(&self.body, 0, WALK, Play::default().fade(0.3).speed(rate));
@@ -2814,9 +2943,10 @@ impl Garden {
         // (Down, its Fall clip lays it on its back.)
         let place =
             Mat4::from_translation(me) * Mat4::from_rotation_y(self.figure.facing.x.atan2(self.figure.facing.z));
-        // The lantern hangs below the right hand.
-        let hand = pose.world(&self.body)[self.body.node("hand.r").unwrap_or(0)];
-        let lantern = (place * hand).transform_point3(Vec3::new(0.0, -0.1, 0.0)) - Vec3::Y * 0.1;
+        // The lantern hangs below the right hand (straight down, whichever
+        // way the hand bone's own axes point).
+        let hand = pose.world(&self.body)[self.body.node("hand_r").unwrap_or(0)];
+        let lantern = (place * hand).transform_point3(Vec3::ZERO) - Vec3::Y * 0.2;
         let feet = Vec2::new(me.x, me.z);
         r.push_field(FieldPush::radial(feet, 0.4, 6.0).on(FieldLayers::GRASS));
         let glow = 1.0 + 0.05 * (t * 17.0).sin();
@@ -3091,7 +3221,7 @@ impl Garden {
             );
         }
 
-        // The figure: made and animated in code (ae_asset::Humanoid), in
+        // The figure (folk: see `folk`), in
         // fine cloth glyphs, a lantern in hand. A faint glow of its own,
         // so it reads against the moonlit sky.
         // (Not through its own eyes: its light still lights the way.)

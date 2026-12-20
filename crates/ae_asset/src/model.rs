@@ -299,6 +299,234 @@ impl Model {
         world
     }
 
+    /// Each primitive's mesh where it stands at rest, in model space
+    /// (skinned ones bent by the first skin at rest), by mesh and
+    /// primitive.
+    pub fn rest_meshes(&self) -> Vec<Vec<ae_raster::Mesh>> {
+        self.posed_meshes(&crate::Pose::rest(self))
+    }
+
+    /// Each primitive's mesh as `pose` bends it (see [`Model::rest_meshes`]).
+    pub fn posed_meshes(&self, pose: &crate::Pose) -> Vec<Vec<ae_raster::Mesh>> {
+        let world = self.world_transforms();
+        let posed = pose.world(self);
+        self.meshes
+            .iter()
+            .enumerate()
+            .map(|(mi, mesh)| {
+                let node = self.nodes.iter().position(|n| n.mesh == Some(mi));
+                // The skin its node bends it with (the first if none says).
+                let skin = node.and_then(|n| self.nodes[n].skin).or((!self.skins.is_empty()).then_some(0));
+                let joints = skin.map_or(Vec::new(), |s| crate::Pose::skin_matrices_from(self, s, &posed));
+                mesh.primitives
+                    .iter()
+                    .map(|p| {
+                        if p.skin.is_some() && !joints.is_empty() {
+                            crate::skin_mesh(p, &joints)
+                        } else {
+                            let mut m = p.mesh.clone();
+                            if let Some(n) = node {
+                                m.transform(world[n]);
+                            }
+                            m
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Hides what `cover` covers: drops each triangle whose corners all
+    /// have `cover` close over them (within `reach` out along the surface,
+    /// or twice that in: clothes made for a slimmer body). For a body
+    /// under clothes on the same skeleton: skin that can't be seen can't
+    /// poke through either (stand the clothes on the body's bones first,
+    /// [`Model::stand_on`], if they were made on another body). They are compared at rest, or at the
+    /// start of the clip named `pose` if both have it (clothes made on a
+    /// body with other bone lengths line up only when a clip sets the bones
+    /// for both). Unused vertices go too. Returns how many triangles went.
+    pub fn hide_under(&mut self, cover: &Model, reach: f32, pose: Option<&str>) -> usize {
+        let cloth = Surface::new(&cover.posed_meshes(&pose_in(cover, pose)), reach);
+        let at = self.posed_meshes(&pose_in(self, pose));
+        let mut gone = 0;
+        for (mesh, at) in self.meshes.iter_mut().zip(at) {
+            for (prim, at) in mesh.primitives.iter_mut().zip(at) {
+                // Covered: the cover over it (within `reach` out), or just
+                // under it (within twice that in).
+                let covered: Vec<bool> = at
+                    .vertices
+                    .iter()
+                    .map(|v| {
+                        let n = v.normal.normalize_or_zero();
+                        n != Vec3::ZERO
+                            && (cloth.hit(v.pos, n * reach).is_some() || cloth.hit(v.pos, -n * reach * 2.0).is_some())
+                    })
+                    .collect();
+                let before = prim.mesh.indices.len();
+                let kept: Vec<u32> = prim
+                    .mesh
+                    .indices
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .filter(|t| !t.iter().all(|&i| covered[i as usize]))
+                    .flatten()
+                    .copied()
+                    .collect();
+                gone += (before - kept.len()) / 3;
+                prim.mesh.indices = kept;
+                // Vertices no triangle uses go too (they'd still be bent
+                // every frame).
+                let mut to = vec![u32::MAX; prim.mesh.vertices.len()];
+                let mut next = 0;
+                for i in &mut prim.mesh.indices {
+                    if to[*i as usize] == u32::MAX {
+                        to[*i as usize] = next;
+                        next += 1;
+                    }
+                    *i = to[*i as usize];
+                }
+                let mut order = vec![0; next as usize];
+                for (old, &new) in to.iter().enumerate().filter(|(_, n)| **n != u32::MAX) {
+                    order[new as usize] = old;
+                }
+                prim.mesh.vertices = order.iter().map(|&o| prim.mesh.vertices[o]).collect();
+                if let Some(w) = &mut prim.skin {
+                    *w = order.iter().map(|&o| w[o]).collect();
+                }
+            }
+        }
+        gone
+    }
+
+    /// Takes `body`'s bones where they stand: each node named like one of
+    /// `body`'s takes that node's local transform. Clothes made on another
+    /// body then stand as they will once worn ([`Model::wear`] bends them
+    /// by the wearer's bones), to compare them with it
+    /// ([`Model::hide_under`]). Returns how many nodes matched.
+    pub fn stand_on(&mut self, body: &Model) -> usize {
+        let by_name: std::collections::HashMap<&str, &Node> = body.nodes.iter().map(|n| (n.name.as_str(), n)).collect();
+        let mut matched = 0;
+        for n in &mut self.nodes {
+            if let Some(b) = by_name.get(n.name.as_str()) {
+                n.transform = b.transform;
+                matched += 1;
+            }
+        }
+        matched
+    }
+
+    /// Puts on `piece` (clothes, hair: a model skinned to a skeleton with
+    /// the same bone names): its meshes, materials and textures join this
+    /// model's, bending with this model's bones of the same names, so one
+    /// pose moves both. Bones the piece has and this model lacks hold it
+    /// to the first node. Returns how many meshes came over.
+    pub fn wear(&mut self, piece: &Model) -> usize {
+        let by_name: std::collections::HashMap<&str, usize> =
+            self.nodes.iter().enumerate().map(|(i, n)| (n.name.as_str(), i)).collect();
+        let (tex0, mat0, mesh0, skin0) =
+            (self.textures.len(), self.materials.len(), self.meshes.len(), self.skins.len());
+        self.textures.extend(piece.textures.iter().cloned());
+        self.materials.extend(
+            piece.materials.iter().map(|m| ModelMaterial { texture: m.texture.map(|t| t + tex0), ..m.clone() }),
+        );
+        self.meshes.extend(
+            piece.meshes.iter().map(|m| ModelMesh {
+                primitives: m
+                    .primitives
+                    .iter()
+                    .map(|p| Primitive { material: p.material.map(|i| i + mat0), ..p.clone() })
+                    .collect(),
+                ..m.clone()
+            }),
+        );
+        let skins: Vec<Skin> = piece
+            .skins
+            .iter()
+            .map(|s| Skin {
+                joints: s
+                    .joints
+                    .iter()
+                    .map(|&j| piece.nodes.get(j).and_then(|n| by_name.get(n.name.as_str()).copied()).unwrap_or(0))
+                    .collect(),
+                ..s.clone()
+            })
+            .collect();
+        self.skins.extend(skins);
+        let mut added = 0;
+        for n in piece.nodes.iter().filter(|n| n.mesh.is_some()) {
+            self.roots.push(self.nodes.len());
+            self.nodes.push(Node {
+                name: n.name.clone(),
+                parent: None,
+                children: Vec::new(),
+                transform: Transform::default(),
+                mesh: n.mesh.map(|m| m + mesh0),
+                skin: n.skin.map(|s| s + skin0),
+            });
+            added += 1;
+        }
+        added
+    }
+
+    /// Takes the clips of `library`, a model on the same skeleton (an
+    /// animation pack for a character pack, say), matching its nodes to
+    /// this model's by name; what moves nodes this model lacks is left
+    /// out, and a clip with nothing left is skipped. Returns how many
+    /// clips came over.
+    ///
+    /// The clips turn this model's bones; their lengths stay this model's
+    /// (the library's body has its own proportions: taken as they are, a
+    /// longer neck would be squashed to the library's). So a channel that
+    /// holds a bone at one place, or keeps its scale, is left out; one
+    /// that moves it (the hips bobbing, a root travelling) comes over
+    /// scaled by how this bone's rest offset compares to the library's.
+    pub fn add_animations_from(&mut self, library: &Model) -> usize {
+        let by_name: std::collections::HashMap<&str, usize> =
+            self.nodes.iter().enumerate().map(|(i, n)| (n.name.as_str(), i)).collect();
+        let mut added = 0;
+        for clip in &library.animations {
+            let channels: Vec<_> = clip
+                .channels
+                .iter()
+                .filter_map(|c| {
+                    let to = *by_name.get(library.nodes.get(c.node)?.name.as_str())?;
+                    let values = match &c.values {
+                        ChannelValues::Translation(v) => {
+                            let (lo, hi) = v.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+                            if (hi - lo).max_element() < 1e-3 {
+                                return None; // a bone length: this model's own
+                            }
+                            let (mine, theirs) = (
+                                self.nodes[to].transform.translation.length(),
+                                library.nodes[c.node].transform.translation.length(),
+                            );
+                            let k = if theirs > 1e-6 && mine > 1e-6 { mine / theirs } else { 1.0 };
+                            ChannelValues::Translation(v.iter().map(|&p| p * k).collect())
+                        }
+                        ChannelValues::Scale(v) if v.iter().all(|s| s.abs_diff_eq(Vec3::ONE, 1e-4)) => return None,
+                        other => other.clone(),
+                    };
+                    Some(Channel { node: to, values, ..c.clone() })
+                })
+                .collect();
+            if channels.is_empty() {
+                continue;
+            }
+            let events = clip
+                .events
+                .iter()
+                .map(|e| AnimEvent {
+                    node: e.node.and_then(|n| by_name.get(library.nodes.get(n)?.name.as_str()).copied()),
+                    ..e.clone()
+                })
+                .collect();
+            self.animations.push(Animation { channels, events, ..clip.clone() });
+            added += 1;
+        }
+        added
+    }
+
     /// The animation with this name.
     pub fn animation(&self, name: &str) -> Option<&Animation> {
         self.animations.iter().find(|a| a.name == name)
@@ -439,6 +667,87 @@ fn mesh(m: &gltf::Mesh, buffers: &[gltf::buffer::Data]) -> Result<ModelMesh, Str
     Ok(ModelMesh { name, primitives })
 }
 
+/// `pose` (a clip's name: its start) if `m` has it, else rest.
+fn pose_in(m: &Model, pose: Option<&str>) -> crate::Pose {
+    match pose.and_then(|c| m.animation(c)) {
+        Some(a) => a.pose(m, 0.0),
+        None => crate::Pose::rest(m),
+    }
+}
+
+/// Triangles in a grid, to cast short segments against.
+struct Surface {
+    tris: Vec<[Vec3; 3]>,
+    /// Each triangle's outward side (its corners' normals).
+    facing: Vec<Vec3>,
+    grid: std::collections::HashMap<ae_raster::glam::IVec3, Vec<u32>>,
+    cell: f32,
+}
+
+impl Surface {
+    fn new(meshes: &[Vec<Mesh>], reach: f32) -> Self {
+        let mut s =
+            Surface { tris: Vec::new(), facing: Vec::new(), grid: Default::default(), cell: (reach * 2.0).max(1e-3) };
+        for m in meshes.iter().flatten() {
+            for t in m.indices.as_chunks::<3>().0 {
+                let v = t.map(|i| m.vertices[i as usize]);
+                let tri = v.map(|v| v.pos);
+                let (lo, hi) = (s.key(tri[0].min(tri[1]).min(tri[2])), s.key(tri[0].max(tri[1]).max(tri[2])));
+                for x in lo.x..=hi.x {
+                    for y in lo.y..=hi.y {
+                        for z in lo.z..=hi.z {
+                            s.grid.entry(ae_raster::glam::IVec3::new(x, y, z)).or_default().push(s.tris.len() as u32);
+                        }
+                    }
+                }
+                s.tris.push(tri);
+                s.facing.push((v[0].normal + v[1].normal + v[2].normal).normalize_or_zero());
+            }
+        }
+        s
+    }
+
+    fn key(&self, p: Vec3) -> ae_raster::glam::IVec3 {
+        (p / self.cell).floor().as_ivec3()
+    }
+
+    /// Where along the segment from `o` along `d` (0 to 1) it first crosses
+    /// a triangle, and which way that triangle faces.
+    fn hit(&self, o: Vec3, d: Vec3) -> Option<(f32, Vec3)> {
+        let mut first: Option<(f32, Vec3)> = None;
+        let (lo, hi) = (self.key(o.min(o + d)), self.key(o.max(o + d)));
+        for x in lo.x..=hi.x {
+            for y in lo.y..=hi.y {
+                for z in lo.z..=hi.z {
+                    for &i in self.grid.get(&ae_raster::glam::IVec3::new(x, y, z)).map_or(&[][..], |v| v) {
+                        let [a, b, c] = self.tris[i as usize];
+                        let (e1, e2) = (b - a, c - a);
+                        let pv = d.cross(e2);
+                        let det = e1.dot(pv);
+                        if det.abs() < 1e-12 {
+                            continue;
+                        }
+                        let tv = o - a;
+                        let u = tv.dot(pv) / det;
+                        let qv = tv.cross(e1);
+                        let v = d.dot(qv) / det;
+                        let t = e2.dot(qv) / det;
+                        if u >= 0.0
+                            && v >= 0.0
+                            && u + v <= 1.0
+                            && (0.0..=1.0).contains(&t)
+                            && first.is_none_or(|f| t < f.0)
+                        {
+                            first = Some((t, self.facing[i as usize]));
+                        }
+                    }
+                }
+            }
+        }
+        first
+    }
+}
+
 fn animation(a: &gltf::Animation, buffers: &[gltf::buffer::Data]) -> Animation {
     use gltf::animation::util::ReadOutputs;
     let mut channels = Vec::new();
@@ -533,6 +842,64 @@ mod tests {
     fn short_attributes_are_an_error() {
         let gltf = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":48,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":12}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5126,"count":1,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1}}]}],"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}"#;
         assert!(Model::from_slice(gltf.as_bytes()).is_err());
+    }
+
+    /// A body from one file dressed from another and animated from a
+    /// third, all on one skeleton by bone names.
+    #[test]
+    fn dressing_and_animating_by_bone_names() {
+        let library = Model::load(asset("folk/animations.glb")).unwrap();
+        let mut body = Model::load(asset("folk/man.glb")).unwrap();
+        let mut clothes = Model::load(asset("folk/ranger_man.glb")).unwrap();
+        assert!(body.animations.is_empty());
+        let clips = body.add_animations_from(&library);
+        assert_eq!(clips, library.animations.len());
+        clothes.add_animations_from(&library);
+        // Each clip moves this body's own bones.
+        let walk = body.animation("Walk_Loop").unwrap();
+        let foot = body.node("foot_l").unwrap();
+        assert!(walk.channels.iter().any(|c| c.node == foot));
+        assert!(walk.channels.iter().all(|c| c.node < body.nodes.len()));
+
+        // Hiding: the skin under the clothes goes, the face and hands stay.
+        let count =
+            |m: &Model| m.meshes.iter().flat_map(|m| &m.primitives).map(|p| p.mesh.triangle_count()).sum::<usize>();
+        let before = count(&body);
+        let gone = body.hide_under(&clothes, 0.03, Some("Idle_Loop"));
+        assert!(gone > before / 5 && gone < before * 9 / 10, "{gone} of {before}");
+        assert_eq!(count(&body), before - gone);
+        // Only what's left is kept, vertices too, still matched to their weights.
+        for p in body.meshes.iter().flat_map(|m| &m.primitives) {
+            let n = p.mesh.vertices.len();
+            assert!(p.mesh.indices.iter().all(|&i| (i as usize) < n));
+            let mut used = vec![false; n];
+            p.mesh.indices.iter().for_each(|&i| used[i as usize] = true);
+            assert!(used.iter().all(|&u| u));
+            assert_eq!(p.skin.as_ref().map_or(n, Vec::len), n);
+        }
+
+        // Wearing: one model, its pose bends the clothes with the body.
+        let (meshes, skins) = (body.meshes.len(), body.skins.len());
+        assert_eq!(body.wear(&clothes), clothes.nodes.iter().filter(|n| n.mesh.is_some()).count());
+        assert_eq!(body.meshes.len(), meshes + clothes.meshes.len());
+        assert_eq!(body.skins.len(), skins + clothes.skins.len());
+        let hand = body.node("hand_r").unwrap();
+        assert!(body.skins[skins..].iter().all(|s| s.joints.contains(&hand)));
+        let walk = body.animation("Walk_Loop").unwrap();
+        let (a, b) = (walk.pose(&body, 0.0), walk.pose(&body, walk.duration / 2.0));
+        let low = |pose: &crate::Pose| {
+            let ms = body.posed_meshes(pose);
+            let clothes = &ms[meshes..];
+            clothes.iter().flatten().flat_map(|m| &m.vertices).map(|v| v.pos.z).sum::<f32>()
+        };
+        // Its stride is measured on every skinned mesh: the first is the
+        // brows, the feet are the boots (it read 0 m/s from the brows).
+        let walk_clip = body.animations.iter().position(|a| a.name == "Walk_Loop").unwrap();
+        let st = body.stride(walk_clip);
+        assert!(st.speed > 0.8 && st.speed < 1.3, "{st:?}");
+        assert!(st.ground.abs() < 0.03, "{st:?}");
+        // (The clothes' legs swing with the body's walk.)
+        assert!((low(&a) - low(&b)).abs() > 1.0, "{} {}", low(&a), low(&b));
     }
 
     #[test]

@@ -745,6 +745,9 @@ pub struct Runner<G> {
     last: Instant,
     overlay: profiler::Overlay,
     print_profile: bool,
+    /// Every frame one frame's time, however long it really took
+    /// (`AE_FIXED_STEP`: filming with `AE_KEYS` shots, smooth however slow).
+    fixed_step: bool,
 }
 
 impl<G: Game> Runner<G> {
@@ -771,6 +774,7 @@ impl<G: Game> Runner<G> {
             last: Instant::now(),
             overlay,
             print_profile,
+            fixed_step: env("AE_FIXED_STEP").is_some_and(|v| v != "0"),
             config,
             game,
             screen,
@@ -792,7 +796,7 @@ impl<G: Game> Runner<G> {
         if events.iter().any(|e| matches!(e, Event::Key(k) if k.key == Key::F(3) && k.state == KeyState::Pressed)) {
             self.overlay.toggle();
         }
-        let dt = if backend.fixed_step() {
+        let dt = if backend.fixed_step() || self.fixed_step {
             self.frame_time.as_secs_f32()
         } else {
             (now - self.last).as_secs_f32().min(0.25)

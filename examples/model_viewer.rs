@@ -197,6 +197,16 @@ impl Viewer {
     /// Take a model (first or reloaded): measure its clips, find its
     /// footsteps, start everyone on the clip playing (or the walk).
     fn set_model(&mut self, mut m: Model) {
+        // `AE_ANIMS=library.glb`: clips from an animation pack on the
+        // same skeleton.
+        if let Some(lib) = std::env::var_os("AE_ANIMS") {
+            match Model::load(&lib) {
+                Ok(lib) => {
+                    m.add_animations_from(&lib);
+                }
+                Err(e) => eprintln!("AE_ANIMS: {e}"),
+            }
+        }
         // Footstep events in every clip (from where the feet land).
         for c in 0..m.animations.len() {
             m.mark_footsteps(c);
