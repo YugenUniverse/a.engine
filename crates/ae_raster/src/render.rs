@@ -517,6 +517,20 @@ impl ClipVert {
 /// A frame is `begin`, any number of `draw`s (queued), then `end`, which
 /// renders the shadow map (if any) and the scene. Read the result with
 /// [`Renderer3D::raster`].
+///
+/// **Frozen** (since 2026-12-20). It stays as the reference the GPU
+/// renderer (`ae_gpu3d::Gpu3D`) is tested against, the renderer where
+/// there is no GPU, and `donut3d`'s and `ascii_shader`'s CPU mode, but new
+/// look features are made on the GPU only. What it draws: meshes with
+/// materials (color, texture, emissive, specular, cut-outs, surface glyphs,
+/// terrain splat), directional and point lights, a shadow map, fog. What
+/// only the GPU draws: glyph sprites and sprite fields (grass, moss),
+/// particles, the ground field (water, pushed grass, its light), hybrid
+/// frames (painted surfaces, letters of an object's own size, fine
+/// letters), bloom and the pixel layer, the characters' rim light and
+/// the letters' kept hue, levels of detail and skinning on the GPU. In a
+/// terminal, 3D goes through `Gpu3D` too: it makes a headless device of
+/// its own.
 #[derive(Clone, Debug)]
 pub struct Renderer3D {
     raster: Raster,

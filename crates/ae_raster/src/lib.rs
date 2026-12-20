@@ -1,7 +1,9 @@
 //! a.engine raster → ASCII.
 //!
 //! - [`Renderer3D`]: a small software rasterizer (meshes, lights, depth) into a
-//!   [`Raster`], sized for a rectangle of grid cells.
+//!   [`Raster`], sized for a rectangle of grid cells. Frozen: the reference
+//!   the GPU renderer is tested against and the no-GPU fallback; new look
+//!   features are GPU only (see its docs).
 //! - [`Camera3D`] / [`Orbit`]: 3D cameras (perspective or orthographic) and picking.
 //! - [`Mesh`]: primitives (cube, sphere, torus, cylinder, plane) and OBJ loading.
 //! - [`ascii`]: pixels → glyphs (ramp, edges, half blocks, quadrants, braille,
